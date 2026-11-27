@@ -1,0 +1,1335 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>相机缺陷检测</title>
+<style>
+:root { font: 15px system-ui, sans-serif; color: #e8edf3; background: #111821; color-scheme: dark }
+* { box-sizing: border-box }
+body { margin: 0 }
+.shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh }
+.sidebar { position: sticky; top: 0; align-self: start; min-height: 100vh; padding: 24px 16px; background: #18232f; border-right: 1px solid #354555 }
+.sidebar h1 { padding: 0 8px }
+.sidebar nav { display: grid; gap: 6px }
+.sidebar nav a { padding: 9px 11px; border: 1px solid transparent; border-radius: 5px; color: #d6e1eb; text-decoration: none }
+.sidebar nav a:hover { background: #233343 }
+.sidebar nav a[aria-current="page"] { background: #293d54; border-color: #537295; color: #fff }
+.content { width: 100%; min-width: 0; padding: 24px 28px }
+
+h1, h2 { margin: 0 0 14px }
+h1 { font-size: 21px }
+h2 { font-size: 18px }
+.panel { background: #18232f; border: 1px solid #354555; border-radius: 8px; padding: 16px; margin-bottom: 14px }
+.grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0 }
+label { display: grid; gap: 4px }
+.row label { display: flex; align-items: center; gap: 6px }
+input, select, button { font: inherit; color: inherit; background: #233343; border: 1px solid #4a6177; border-radius: 5px; padding: 6px 8px; min-width: 0 }
+label[data-sdk-status="write"] { color: #a9f5e8 }
+label[data-sdk-status="write"] > input,
+label[data-sdk-status="write"] > select { background: #193d43; border-color: #57d2c3; color: #e8edf3 }
+.sdk-status { justify-self: start; border-radius: 4px; padding: 2px 6px; font-size: 12px; line-height: 1.35 }
+label[data-sdk-status="write"] .sdk-status { color: #a9f5e8; background: #204746 }
+label[data-sdk-status="keep"] .sdk-status { color: #b9c7d6; background: #2b3744 }
+button { cursor: pointer }
+button:hover { background: #304b65 }
+button:disabled { opacity: .55; cursor: default }
+.danger { color: #ffb9b9; border-color: #a45b66 }
+.defect-position { font-size: 13px; color: #bdc9d6 }
+#pipeline-status { margin-top: 20px }
+#pipeline-status h3 { margin: 0 0 8px; font-size: 16px }
+#pipeline-status td { font-variant-numeric: tabular-nums }
+#pipeline-status .label { display: block; color: #bdc9d6 }
+table { width: 100%; border-collapse: collapse }
+td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; vertical-align: top }
+.scroll { overflow-x: auto }
+p { margin: 8px 0 }
+#notice { color: #ffcf85; min-height: 1.3em }
+a { color: #9bcfff }
+.stats { font-variant-numeric: tabular-nums; line-height: 1.7 }
+[hidden] { display: none !important }
+@media(max-width: 760px) {
+  .shell { display: block }
+  .sidebar { position: static; min-height: auto; padding: 16px; border-right: 0; border-bottom: 1px solid #354555 }
+  .sidebar nav { display: flex; flex-wrap: wrap }
+  .content { padding: 14px }
+}
+.coverage-band { position: relative; height: 2em; margin: 6px 0; background: #252b34 }
+.coverage-band span { position: absolute; text-align: center; line-height: 2em; overflow: hidden; border: 1px solid #949dae; color: white }
+.camera-switch {
+  position: relative; display: inline-block; flex: none; width: 44px; height: 24px;
+  padding: 0; border-radius: 999px; background: #43515e; touch-action: pan-y;
+}
+.camera-switch::after {
+  content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+  border-radius: 50%; background: #f2f6fa;
+  transform: translateX(var(--switch-offset, 0px)); transition: transform .12s ease;
+}
+.camera-switch[aria-checked="true"] { background: #237b64 }
+.camera-switch[aria-checked="true"]::after { transform: translateX(var(--switch-offset, 20px)) }
+.camera-switch[data-dragging]::after { transition: none }
+.camera-switch:focus-visible { outline: 2px solid #80ddfc; outline-offset: 2px }
+</style>
+</head>
+<body>
+<div class="shell">
+<aside class="sidebar">
+  <h1>相机缺陷检测</h1>
+  <nav id="main-nav" aria-label="主菜单">
+    <a href="#cameras-page" aria-current="page">设备配置</a>
+    <a href="#camera-run-page">MVS 相机</a>
+    <a href="#camera-layout-page">相机布局</a>
+    <a href="#recipe-page">缺陷检测配置</a>
+    <a href="#results-page">检测结果</a>
+    <a href="#demo-page">300 mm 仿真工位</a>
+    <a href="#production-demo-page">3000 mm 压测工位</a>
+  </nav>
+</aside>
+<main class="content">
+<p id="notice" role="status"></p>
+<section class="panel" id="cameras-page" aria-labelledby="cameras-title">
+  <h2 id="cameras-title" tabindex="-1">设备配置</h2>
+  <div class="row"><button id="discover">发现设备</button><select id="devices" aria-label="发现的设备"><option value="">手动配置</option></select></div>
+  <div class="scroll" id="discovery-details" hidden>
+    <table><thead><tr><th>设备</th><th>地址 / 接口</th><th>扫描 / 行频</th><th>当前分辨率</th><th>最大分辨率</th><th>标定 FOV</th></tr></thead><tbody id="device-info"></tbody></table>
+  </div>
+  <form id="camera">
+    <p id="sdk-hint">高亮参数会在启动实体相机采集时通过 SDK 下发。</p>
+    <div class="grid">
+      <label>名称<input name="name" required maxlength="100"></label>
+      <label>传输方式<select name="mode"><option value="gige">GigE Vision</option><option value="card">采集卡</option><option value="virtual_line">线阵仿真</option></select></label>
+      <label id="camera-sensor">检测成像<select name="sensor_mode"><option value="auto">随设备</option><option value="mono">黑白</option><option value="color">彩色</option></select></label>
+      <label id="scan-row">扫描类型<select name="scan_type"><option value="area">面阵</option><option value="line">线阵</option></select></label>
+      <label id="ip-row">GigE IP<input name="ip" placeholder="192.168.10.20"></label>
+      <label data-hardware>相机序列号<input name="serial"></label>
+      <label id="interface-row" hidden>采集卡接口 ID<input name="interface"></label>
+      <label data-hardware>像素格式<select name="pixel_format">
+        <option>Auto</option><option>Mono8</option><option>BayerRG8</option><option>BayerBG8</option>
+        <option>BayerGR8</option><option>BayerGB8</option><option>RGB8</option><option>BGR8</option><option>RGB8Packed</option><option>BGR8Packed</option>
+      </select></label>
+      <label>标定 FOV 宽（mm）<input name="fov_width_mm" type="number" min="0.001" max="100000" step="any"></label>
+      <label>标定 FOV 高（mm）<input name="fov_height_mm" type="number" min="0.001" max="100000" step="any"></label>
+      <label>工位排号<input name="station_row" type="number" min="0" max="99" value="0"></label>
+      <label>横向原点 X（mm）<input name="position_x_mm" type="number" step="any" value="0"></label>
+      <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" step="any" value="0"></label>
+      <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required></label>
+      <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required></label>
+      <label data-hardware id="area-fps">帧率（0 保留设备值）<input name="fps" type="number" min="0" max="240" step="any" value="0" required></label>
+      <label data-hardware>曝光 μs（0 保留设备值）<input name="exposure_us" type="number" min="0" max="10000000" step="any" value="0" required></label>
+      <label data-hardware>增益（−1 保留设备值）<input name="gain" type="number" min="-1" max="100" step="any" value="-1" required></label>
+    </div>
+    <div id="virtual-line-fields" class="grid" hidden>
+      <label id="tracking-row" hidden>连续卷长估算<select name="continuous_position"><option value="false">关闭</option><option value="true">按连续帧累计</option></select></label>
+      <label id="hardware-line-clock" hidden>线阵时钟<select name="line_clock"><option value="internal">内部行频</option><option value="device">保留相机触发／编码器</option></select></label>
+      <label data-virtual>帧触发（TriggerMode）<select name="trigger_mode"><option value="Off">Off · 自由运行</option><option value="On">On · 手动帧触发</option></select></label>
+      <label>行宽（px）<input name="line_width" type="number" min="128" max="4096" value="1024"></label>
+      <label>帧高（行）<input name="line_height" type="number" min="128" max="8192" value="768" required></label>
+      <label id="line-rate-row">行频（行/s）<input name="line_rate" type="number" min="10" max="100000" value="768" required></label>
+      <label>每行移动距离（mm）<input name="line_pitch_mm" type="number" min="0.000001" max="1000" step="any" placeholder="选填，优先用于计算视野高"></label>
+      <label data-virtual>仿真视角<select name="line_view">
+        <option value="full">黑白 · 全幅</option><option value="left">黑白 · 左半幅</option>
+        <option value="right">黑白 · 右半幅</option><option value="color">彩色 · 全幅</option>
+      </select></label>
+      <label data-virtual>白色面巾纸样例<select name="line_sample">
+        <option value="cycle">轮播 · 良品／异物／破损</option>
+        <option value="clean">良品</option>
+        <option value="contaminated">黑点与头发丝</option>
+        <option value="torn">边缘破损</option>
+        <option value="stained">异色脏污</option>
+      </select></label>
+      <output id="line-period" aria-live="polite"></output>
+      <a data-virtual href="/api/samples/white-tissue" target="_blank" rel="noopener">查看面巾纸底图</a>
+    </div>
+    <div class="row">
+      <button type="submit">保存相机及配方</button>
+      <button id="clear-camera" type="button">新建配置</button>
+      <a href="#recipe-page">配置缺陷检测 →</a>
+    </div>
+  </form>
+  <div class="scroll"><table><thead><tr><th>相机</th><th>绑定</th><th>帧分辨率 / FOV</th><th>状态</th><th>操作</th></tr></thead><tbody id="cameras"></tbody></table></div>
+  <div id="pipeline-status">
+    <h3>采集与保存统计</h3>
+    <p id="pipeline-empty">启动相机后显示本次连接的统计。</p>
+    <div class="scroll" id="pipeline-grid" hidden>
+      <table><thead><tr><th>相机</th><th>传输</th><th>采集 → 检测</th><th>检测 → JPEG</th><th>落库</th></tr></thead>
+      <tbody id="pipeline-rows"></tbody></table>
+    </div>
+  </div>
+</section>
+<section class="panel" id="camera-run-page" aria-labelledby="camera-run-title" hidden>
+  <h2 id="camera-run-title" tabindex="-1">MVS 相机</h2>
+  <div class="row"><span id="mvs-layout-name"></span><a href="#camera-layout-page">切换布局 →</a></div>
+  <p id="mvs-layout-unavailable" hidden></p>
+  <form id="mvs-workcell">
+    <div class="grid">
+      <label>走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
+      <label>纵向搭接（%）<input name="overlap_percent" type="number" min="0" max="75" step=".1" value="10" required></label>
+      <label>面阵帧率策略<select name="use_planned_fps"><option value="false">按各相机配置</option><option value="true">启动时下发计算帧率</option></select></label>
+      <label>每路检测线程<input name="detect_threads" type="number" min="1" max="4" value="1" required></label>
+      <label>每路写盘线程<input name="writer_threads" type="number" min="1" max="4" value="1" required></label>
+    </div>
+    <div class="row">
+      <button type="submit">保存工位参数</button>
+      <button id="mvs-start-all" type="button" disabled>启动全部</button>
+      <button id="mvs-stop-all" type="button" disabled>停止全部</button>
+    </div>
+  </form>
+  <p id="mvs-settings-status"></p>
+  <p id="camera-run-empty">暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
+  <div id="mvs-coverage"></div>
+  <div class="scroll" id="camera-run-grid" hidden>
+    <table><thead><tr><th>相机 / 工位排</th><th>绑定 / 状态</th><th>分辨率 / 横向覆盖</th><th>物方像素 X / Y</th><th>纵向 FOV / 下游距离</th>
+      <th>计算 / 配置 / 下发 / 实测采集 FPS</th><th>检测 / 输出 FPS</th><th>采集 / 检测 / 写盘线程</th>
+      <th>源 / 帧池 / 检测队列 / 写盘丢帧</th><th>检测 / 写盘 P95 · P99</th><th>操作</th></tr></thead><tbody id="camera-run-rows"></tbody></table>
+  </div>
+  <h3>本次检测结果</h3>
+  <p id="mvs-batch"></p>
+  <p>面阵卷长按主机收帧时间和设定速度估算，彩色排扣除下游距离。重复观测保留各自的记录。</p>
+  <canvas id="mvs-map" width="720" height="170" style="width:100%;max-width:720px" role="img" aria-label="MVS 缺陷位置图，横轴为估算卷长，纵轴为幅宽。"></canvas>
+  <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
+  <h3>估算纵向覆盖缺口</h3>
+  <div class="scroll"><table><thead><tr><th>相机</th><th>卷长起点（mm）</th><th>卷长终点（mm）</th></tr></thead><tbody id="mvs-gaps"></tbody></table></div>
+</section>
+<section class="panel" id="camera-layout-page" aria-labelledby="camera-layout-title" hidden>
+  <h2 id="camera-layout-title" tabindex="-1">相机布局</h2>
+  <div class="row">
+    <label>采集布局<select id="layout-selection"><option value="">所有已启用的 MVS 相机</option></select></label>
+    <button id="layout-activate" type="button">应用布局</button>
+    <a href="#camera-run-page">打开 MVS 相机 →</a>
+  </div>
+  <p id="layout-active"></p>
+  <form id="layout-form">
+    <div class="grid">
+      <label>编辑布局<select id="layout-edit"><option value="">新建布局</option></select></label>
+      <label>布局名称<input name="name" maxlength="80" required></label>
+      <label>布局模式<select name="profile"><option value="three">三路 · 2 黑白 + 1 彩色</option><option value="seven">七路 · 4 黑白 + 3 彩色</option></select></label>
+      <label>纸幅宽度（mm）<input name="web_width_mm" type="number" min=".1" max="100000" step=".1" value="300" required></label>
+      <label>横向搭接（mm）<input name="overlap_mm" type="number" min="0" max="1000" step=".1" value="2" required></label>
+      <label>纵向搭接（%）<input name="overlap_percent" type="number" min="0" max="75" step=".1" value="10" required></label>
+      <label>彩色排下游距离（mm）<input name="color_offset_mm" type="number" min="0" max="10000" step=".1" value="300" required></label>
+    </div>
+    <h3>第一排 · 黑白</h3>
+    <div class="grid" id="layout-mono"></div>
+    <h3>第二排 · 彩色</h3>
+    <div class="grid" id="layout-color"></div>
+    <p>同一组内每台相机只能使用一次。可先保存未配齐的布局，接齐相机后再应用。采集期间不能切换布局。</p>
+    <button type="submit">保存布局</button>
+  </form>
+</section>
+<section class="panel" id="recipe-page" aria-labelledby="recipe-title" hidden>
+  <h2 id="recipe-title" tabindex="-1">缺陷检测配置</h2>
+  <p id="recipe-target">回放配方。可在相机页选择要配置的相机。</p>
+  <form id="recipe">
+    <div class="row"><button type="button" id="recipe-doc">应用产线文档阈值</button></div>
+    <p>物理阈值大于 0 时，需要相机的横向和纵向 FOV 标定。黑点、头发丝和破损的物理阈值设为 0 时，使用对应的像素阈值。</p>
+    <p id="recipe-effective"></p>
+    <div class="row">
+      <label><input type="checkbox" name="black_spot" checked>黑点</label>
+      <label><input type="checkbox" name="hair" checked>头发丝</label>
+      <label><input type="checkbox" name="damage">破损</label>
+      <label><input type="checkbox" name="color_stain">异色脏污</label>
+    </div>
+    <div class="grid">
+      <label>黑点最小等效直径（mm）<input name="spot_mm" type="number" min="0" max="100" step="any" value="0"></label>
+      <label>头发丝最小长度（mm）<input name="hair_mm" type="number" min="0" max="10000" step="any" value="0"></label>
+      <label>破损最小面积（mm²）<input name="damage_mm2" type="number" min="0" max="1000000" step="any" value="0"></label>
+      <label>异色最小 ΔE76<input name="delta_e" type="number" min="0.001" max="200" step="any" value="5" required></label>
+      <label>异色最小面积（mm²，0 不限制面积）<input name="stain_area_mm2" type="number" min="0" max="1000000" step="any" value="0" required></label>
+      <label>暗残差阈值<input name="contrast" type="number" min="1" max="255" value="20" required></label>
+      <label>黑点最小面积 px²<input name="min_area" type="number" min="1" max="100000" value="8" required></label>
+      <label>头发丝最小长度 px<input name="hair_length" type="number" min="2" max="10000" value="24" required></label>
+      <label>破损最小面积 px²<input name="damage_area" type="number" min="1" max="1000000" value="80" required></label>
+    </div>
+    <div class="row">
+      <label>破损／异色良品参考图<input type="file" id="reference-file" accept="image/*"></label>
+      <button type="button" id="upload-reference">上传参考图</button><span id="reference-status">未设置参考图</span>
+    </div>
+    <div class="row"><button type="button" id="save-recipe" disabled>保存到当前相机</button></div>
+    <div class="row"><label>待检图片<input type="file" id="replay-file" accept="image/*"></label><button type="submit">执行回放检测</button></div>
+  </form>
+</section>
+<section class="panel" id="results-page" aria-labelledby="results-title" hidden>
+  <h2 id="results-title" tabindex="-1">检测结果</h2>
+  <div class="row"><select id="camera-filter" aria-label="相机筛选"><option value="">所有来源</option></select>
+    <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option>NG</option><option value="INCOMPLETE">未完成</option></select>
+    <button id="refresh">刷新</button><button id="clear-results" class="danger">清除全部历史</button></div>
+  <p class="stats" id="stats"></p>
+  <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
+  <div class="row" aria-label="结果分页">
+    <button id="previous-page">上一页</button>
+    <span id="page-summary" aria-live="polite"></span>
+    <button id="next-page">下一页</button>
+    <label>每页<select id="page-size"><option>20</option><option selected>30</option><option>50</option><option>100</option></select></label>
+  </div>
+</section>
+<section class="panel" id="demo-page" aria-labelledby="demo-title" hidden>
+  <h2 id="demo-title" tabindex="-1">300 mm 仿真工位</h2>
+  <p id="demo-constraint" hidden></p>
+  <p id="demo-production-note" hidden>七路按产线使用 4 × 16K Mono8 和 3 × 8K 彩色。三路以相同相机像素覆盖整幅，横向分辨率较低，可用于验证较低负载。默认按线频连续组帧。设定纵向搭接会增加重复处理的图像量。</p>
+  <form id="demo-form">
+    <div class="grid">
+      <label>相机预设<select name="profile"><option value="three">三路 · 2 黑白 + 1 彩色</option><option value="seven">七路 · 4 黑白 + 3 彩色</option></select></label>
+      <label>走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
+      <label>帧高（px）<input name="height" type="number" min="256" max="4096" value="2048" required></label>
+      <label>横向搭接（mm）<input name="overlap_mm" type="number" min="0" max="20" step=".1" value="2" required></label>
+      <label>纵向搭接（%）<input name="overlap_percent" type="number" min="0" max="75" step=".1" value="10" required></label>
+      <label>彩色排下游距离（mm）<input name="color_offset_mm" type="number" min="0" max="5000" step=".1" value="300" required></label>
+      <label>黑白帧率（FPS，0 自动）<input name="fps_mono" type="number" min="0" max="240" step=".1" value="0" required aria-describedby="demo-fps-mono"><output id="demo-fps-mono"></output></label>
+      <label>彩色帧率（FPS，0 自动）<input name="fps_color" type="number" min="0" max="240" step=".1" value="0" required aria-describedby="demo-fps-color"><output id="demo-fps-color"></output></label>
+      <label>每路采集线程<input name="capture_threads" type="number" min="1" max="4" step="1" value="1" required></label>
+      <label>每路检测线程<input name="detect_threads" type="number" min="1" max="4" step="1" value="1" required></label>
+      <label>每路写盘线程<input name="writer_threads" type="number" min="1" max="4" step="1" value="1" required></label>
+      <label>检测附加耗时（ms）<input name="detect_delay_ms" type="number" min="0" max="2000" value="0" required></label>
+      <label>写盘附加耗时（ms）<input name="write_delay_ms" type="number" min="0" max="2000" value="0" required></label>
+      <label>每 N 帧模拟丢 1 帧（0 关闭）<input name="drop_every" type="number" min="0" max="10000" value="0" required></label>
+    </div>
+    <p>计算值随表单参数更新。运行中可立即应用线程数，其他参数在下次启动时生效。</p>
+    <div class="row"><button type="submit">计算覆盖</button><button type="button" id="demo-start">启动仿真</button><button type="button" id="demo-apply-threads" disabled>应用线程数</button><button type="button" id="demo-stop" disabled>停止仿真</button></div>
+  </form>
+  <p id="demo-summary"></p>
+  <div id="demo-coverage"></div>
+  <div class="scroll"><table><thead><tr><th>相机 / 状态</th><th>分辨率 / 横向采样</th><th>等效行频</th><th>横向覆盖 X</th><th>纵向 FOV / 半像素曝光上限</th><th>最低 / 目标 / 采集 FPS</th><th>检测 / 输出 FPS</th><th>线程（采集 / 检测 / 写盘）</th><th>缺帧（源 / 帧池 / 检测队列 / 写盘队列）</th><th>检测 P95 / P99</th><th>写盘 P95 / P99</th><th>最近 NG 局部图</th></tr></thead><tbody id="demo-rows"></tbody></table></div>
+  <h3>当前卷缺陷定位</h3>
+  <p id="demo-roll"></p>
+  <canvas id="demo-map" width="720" height="170" style="width:100%;max-width:720px" role="img" aria-label="缺陷位置图，横轴为卷长，纵轴为幅宽。具体坐标见下表。"></canvas>
+  <div class="scroll"><table><thead><tr><th>缺陷</th><th>横向 X（mm）</th><th>卷长 Y（mm）</th><th>来源（相机 / 帧）</th><th>证据</th></tr></thead><tbody id="demo-defects"></tbody></table></div>
+  <h3>各相机的纵向覆盖缺口</h3>
+  <p>按已完成检测并输出结果的帧计算。搭接帧覆盖的区间不会列作缺口。统计窗口取当前卷最近 3000 条记录。</p>
+  <div class="scroll"><table><thead><tr><th>相机</th><th>起点（mm）</th><th>终点（mm）</th></tr></thead><tbody id="demo-gaps"></tbody></table></div>
+</section>
+</main>
+</div>
+<script type="module">
+const byId = id => document.getElementById(id);
+const cameraForm = byId('camera'), recipeForm = byId('recipe');
+const types = {black_spot:'黑点', hair:'头发丝', damage:'破损', color_stain:'异色脏污'};
+const sensorLabels = {auto:'随设备', mono:'黑白', color:'彩色'};
+const tissueKinds = {area_roll:'300 mm 面阵仿真',clean:'良品样例', contaminated:'黑点与头发丝样例', torn:'破损样例', stained:'异色脏污样例'};
+const states = {stopped:'已停止', connecting:'连接中', capturing:'采集中', reconnecting:'重连中', waiting_trigger:'等待触发', assembling:'正在组帧'};
+let edit = null, reference = '', devices = [];
+let resultPage = 1, snapshot = null, pageInfo = null, renderedResults = "";
+const lossLabels = {frame_gaps:'SDK 帧号缺口', incomplete:'残帧', convert_errors:'转换失败',
+  pool_drops:'帧池已满', capture_drops:'检测队列已满', writer_drops:'写盘队列已满'};
+let refreshVersion = 0;
+const menu = [...byId('main-nav').querySelectorAll('a')];
+
+function menuPanel(link) {
+  return byId(link.hash === '#production-demo-page' ? 'demo-page' : link.hash.slice(1));
+}
+
+function showPage(focus = false) {
+  const selected = menu.find(link => link.hash === location.hash) ?? menu[0];
+  const panel = menuPanel(selected);
+  for (const link of menu) {
+    const active = link === selected;
+    const section = menuPanel(link);
+    section.hidden = section !== panel;
+    if (active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  if (focus) {
+    panel.querySelector('h2').focus();
+    window.scrollTo(0, 0);
+  }
+}
+function navigate(page) {
+  location.hash = page;
+  showPage();
+}
+window.addEventListener('hashchange', () => showPage(true));
+showPage();
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail));
+  return result;
+}
+const json = (method, data) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+function notice(message = '') { byId('notice').textContent = message; }
+function on(id, event, callback) {
+  byId(id).addEventListener(event, async e => {
+    e.preventDefault();
+    try { notice(); await callback(e); } catch (error) { notice(error.message); }
+  });
+}
+function setReference(value) {
+  reference = value;
+  byId('reference-status').textContent = value ? '已设置参考图' : '未设置参考图';
+}
+function readRecipe() {
+  const values = Object.fromEntries(new FormData(recipeForm));
+  for (const key of Object.keys(types)) values[key] = recipeForm.elements[key].checked && !recipeForm.elements[key].disabled;
+  for (const key of ['contrast','min_area','hair_length','damage_area','spot_mm','hair_mm','damage_mm2','delta_e','stain_area_mm2']) values[key] = Number(values[key]);
+  return {...values, reference};
+}
+function showRecipeThresholds() {
+  const r = readRecipe();
+  const enabled = [];
+  if (r.black_spot) enabled.push(r.spot_mm > 0 ? '黑点等效直径 ≥ ' + r.spot_mm + ' mm' :
+    '黑点面积 ≥ ' + r.min_area + ' px²');
+  if (r.hair) enabled.push(r.hair_mm > 0 ? '头发丝长度 ≥ ' + r.hair_mm + ' mm' :
+    '头发丝长度 ≥ ' + r.hair_length + ' px');
+  if (r.damage) enabled.push(r.damage_mm2 > 0 ? '破损面积 ≥ ' + r.damage_mm2 + ' mm²' :
+    '破损面积 ≥ ' + r.damage_area + ' px²');
+  if (r.color_stain) enabled.push('异色 ΔE76 ≥ ' + r.delta_e +
+    (r.stain_area_mm2 > 0 ? ' 且面积 ≥ ' + r.stain_area_mm2 + ' mm²' : ''));
+  byId('recipe-effective').textContent = enabled.length ? '当前有效阈值 · ' + enabled.join('；') : '请选择检测类型';
+}
+
+const sdkFields = ['line_width', 'line_height', 'line_clock', 'line_rate',
+  'pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height'];
+
+function updateSdkFields() {
+  const fields = cameraForm.elements;
+  const hardware = fields.mode.value !== 'virtual_line';
+  const line = fields.scan_type.value === 'line';
+  const internal = fields.line_clock.value === 'internal';
+  const writes = {
+    line_width: line, line_height: line, line_clock: line && internal, line_rate: line && internal,
+    pixel_format: fields.pixel_format.value !== '' && fields.pixel_format.value !== 'Auto',
+    exposure_us: Number(fields.exposure_us.value) > 0,
+    gain: fields.gain.value !== '' && Number(fields.gain.value) >= 0,
+    area_width: Number(fields.area_width.value) > 0,
+    area_height: Number(fields.area_height.value) > 0,
+    fps: !line && Number(fields.fps.value) > 0,
+  };
+  byId('sdk-hint').hidden = !hardware;
+  for (const key of sdkFields) {
+    const field = fields[key];
+    const label = field.closest('label');
+    let badge = label.querySelector('.sdk-status');
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = `sdk-${key}`;
+      badge.className = 'sdk-status';
+      label.append(badge);
+    }
+    const applicable = hardware && (['line_width', 'line_height', 'line_clock', 'line_rate'].includes(key)
+      ? line && (key !== 'line_rate' || internal) : !['fps', 'area_width', 'area_height'].includes(key) || !line);
+    badge.hidden = !applicable;
+    if (!applicable) {
+      delete label.dataset.sdkStatus;
+      field.removeAttribute('aria-describedby');
+      continue;
+    }
+    field.setAttribute('aria-describedby', badge.id);
+    label.dataset.sdkStatus = writes[key] ? 'write' : 'keep';
+    badge.textContent = writes[key] ? (key === 'line_clock' ? 'SDK 下发 · 配置触发' : 'SDK 下发') : 'SDK · 保留设备值';
+  }
+}
+
+function modeFields() {
+  const elements = cameraForm.elements;
+  const mode = elements.mode.value;
+  const simulated = mode === 'virtual_line';
+  const line = simulated || elements.scan_type.value === 'line';
+  const internal = simulated || elements.line_clock.value === 'internal';
+  byId('ip-row').hidden = mode !== 'gige';
+  byId('interface-row').hidden = mode !== 'card';
+  byId('scan-row').hidden = simulated;
+  byId('camera-sensor').hidden = simulated;
+  byId('tracking-row').hidden = !line || simulated;
+  byId('virtual-line-fields').hidden = !line;
+  byId('hardware-line-clock').hidden = !line || simulated;
+  byId('line-rate-row').hidden = !internal;
+  cameraForm.querySelectorAll('[data-hardware]').forEach(field => { field.hidden = simulated; });
+  cameraForm.querySelectorAll('[data-virtual]').forEach(field => { field.hidden = !simulated; });
+  byId('area-fps').hidden = line;
+  cameraForm.querySelectorAll('[data-area]').forEach(label => {
+    label.hidden = line;
+    label.querySelector('input').disabled = line;
+  });
+  if (simulated && !elements.name.value) elements.name.value = '线阵仿真';
+  for (const field of ['line_width', 'line_height', 'line_pitch_mm']) elements[field].disabled = !line;
+  elements.trigger_mode.disabled = elements.line_sample.disabled = elements.line_view.disabled = !simulated;
+  elements.continuous_position.disabled = !line || simulated;
+  const sensor = simulated ? (elements.line_view.value === 'color' ? 'color' : 'mono') : elements.sensor_mode.value;
+  recipeForm.elements.color_stain.disabled = sensor === 'mono';
+  for (const key of ['black_spot', 'hair', 'damage']) recipeForm.elements[key].disabled = sensor === 'color';
+  for (const option of elements.line_sample.options) {
+    option.disabled = option.value === 'stained' ? sensor !== 'color'
+      : ['contaminated', 'torn'].includes(option.value) && sensor === 'color';
+  }
+  if (elements.line_sample.selectedOptions[0]?.disabled) elements.line_sample.value = 'cycle';
+  elements.line_clock.disabled = !line || simulated;
+  elements.line_rate.disabled = !line || !internal;
+  updateLinePeriod();
+  updateSdkFields();
+  showRecipeThresholds();
+}
+function updateLinePeriod() {
+  const height = Number(cameraForm.elements.line_height.value);
+  const rate = Number(cameraForm.elements.line_rate.value);
+  const pitch = Number(cameraForm.elements.line_pitch_mm.value);
+  const terms = [];
+  if (height && rate && !cameraForm.elements.line_rate.disabled) terms.push(`理论组帧耗时 ${(height / rate).toFixed(3)} s`);
+  if (height && pitch) terms.push(`视野高 ${(height * pitch).toFixed(2)} mm`);
+  byId('line-period').textContent = terms.join(' · ');
+}
+function setEditing(config) {
+  edit = config;
+  byId('save-recipe').disabled = !edit;
+  byId('recipe-target').textContent = edit ?
+    `当前相机：${edit.name}` : '回放配方。可在相机页选择要配置的相机。';
+}
+function loadCamera(config) {
+  setEditing(config);
+  for (const field of cameraForm.elements) {
+    if (field.name) field.value = config[field.name] ?? field.defaultValue ?? "";
+  }
+  for (const [name, value] of Object.entries(config.recipe)) {
+    if (name === 'reference') setReference(value);
+    else if (name in types) recipeForm.elements[name].checked = value;
+    else recipeForm.elements[name].value = value;
+  }
+  modeFields();
+  cameraForm.scrollIntoView({block:'nearest'});
+}
+function cell(row, text) {
+  const td = row.insertCell();
+  td.textContent = text;
+  return td;
+}
+function resolution(width, height) {
+  return width && height ? `${width} × ${height} px` : '未读取';
+}
+function fov(camera) {
+  const height = camera.effective_height_mm ?? camera.fov_height_mm;
+  return camera.fov_width_mm && height ?
+    `${camera.fov_width_mm} × ${Number(height.toFixed(2))} mm` : '未标定';
+}
+function button(parent, text, callback) {
+  const btn = document.createElement('button');
+  btn.textContent = text;
+  btn.addEventListener('click', async () => {
+    try { notice(); await callback(); } catch (error) { notice(error.message); }
+  });
+  parent.append(btn);
+}
+function metricsCell(row, values) {
+  const item = cell(row, '');
+  for (const [label, value] of values) {
+    const line = document.createElement('span');
+    line.className = 'label';
+    line.textContent = `${label} ${value}`;
+    item.append(line);
+  }
+}
+function renderPipeline(cameras) {
+  const seen = cameras.filter(c => c.metrics?.queue_limit);
+  const rows = byId('pipeline-rows');
+  rows.replaceChildren();
+  byId('pipeline-grid').hidden = !seen.length;
+  byId('pipeline-empty').hidden = !!seen.length;
+  for (const c of seen) {
+    const m = c.metrics;
+    const row = rows.insertRow();
+    cell(row, c.name);
+    metricsCell(row, [['收到', m.received], ['帧号缺口', m.frame_gaps], ['残帧 / 丢包', `${m.incomplete} / ${m.lost_packets}`],
+      ['SDK 取帧失败', m.sdk_errors]]);
+    metricsCell(row, [['队列 / 峰值', `${m.capture_depth}/${m.queue_limit} / ${m.capture_peak}`],
+      ['帧池容量 / 丢帧', `${m.frame_pool} / ${m.pool_drops}`], ['转换失败 / 队列丢帧', `${m.convert_errors} / ${m.capture_drops}`],
+      ['检测完成 / 失败', `${m.detected} / ${m.detection_errors}`]]);
+    metricsCell(row, [['队列 / 峰值', `${m.writer_depth}/${m.queue_limit} / ${m.writer_peak}`],
+      ['已输出 / 队列丢弃', `${m.output} / ${m.writer_drops}`], ['JPEG 失败的记录', m.write_errors], ['超上限省略的局部图', m.evidence_omitted]]);
+    metricsCell(row, [['结果已保存', c.db_saved], ['SQLite 写入失败', c.db_errors]]);
+  }
+}
+function resetPage() {
+  resultPage = 1;
+  snapshot = null;
+}
+function cameraAction(target, camera, action, label) {
+  button(target, label, async () => {
+    await api('/api/cameras/' + camera.id + '/' + action, {method:'POST'});
+    await Promise.all([refresh(), refreshMvsCell()]);
+  });
+}
+
+let draggingCameraSwitch = false;
+function cameraEnableSwitch(target, camera) {
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'camera-switch';
+  toggle.setAttribute('role', 'switch');
+  toggle.setAttribute('aria-label', '启用 ' + camera.name);
+  toggle.setAttribute('aria-checked', String(camera.enabled));
+  toggle.disabled = camera.state !== 'stopped';
+  if (toggle.disabled) toggle.title = '停止采集后可更改启用状态';
+  const status = document.createElement('span');
+  status.textContent = camera.enabled ? '已启用' : '未启用';
+  target.append(toggle, status);
+
+  async function change(enabled) {
+    if (enabled === camera.enabled || toggle.disabled) return;
+    toggle.disabled = true;
+    try {
+      await api('/api/cameras/' + camera.id + '/enabled', json('PATCH', {enabled}));
+      await refresh();
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      toggle.disabled = false;
+    }
+  }
+  let startX, skipClick = false;
+  toggle.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    skipClick = false;
+    startX = event.clientX;
+    draggingCameraSwitch = true;
+    toggle.dataset.dragging = '';
+    toggle.setPointerCapture(event.pointerId);
+  });
+  toggle.addEventListener('pointermove', event => {
+    if (startX == null) return;
+    const offset = (camera.enabled ? 20 : 0) + event.clientX - startX;
+    toggle.style.setProperty('--switch-offset', Math.max(0, Math.min(20, offset)) + 'px');
+  });
+  toggle.addEventListener('pointerup', event => {
+    if (startX == null) return;
+    const distance = event.clientX - startX;
+    startX = null;
+    draggingCameraSwitch = false;
+    if (Math.abs(distance) >= 8) {
+      skipClick = true;
+      change(distance > 0);
+    }
+  });
+  toggle.addEventListener('lostpointercapture', () => {
+    delete toggle.dataset.dragging;
+    toggle.style.removeProperty('--switch-offset');
+    startX = null;
+    draggingCameraSwitch = false;
+  });
+  toggle.addEventListener('click', event => {
+    if (skipClick && event.detail > 0) {
+      skipClick = false;
+      return;
+    }
+    change(!camera.enabled);
+  });
+}
+
+function renderCameraConfigs(cameras) {
+  const cameraTable = byId('cameras');
+  cameraTable.replaceChildren();
+  for (const c of cameras) {
+    const row = cameraTable.insertRow();
+    cell(row, `#${c.camera_number} · ${c.name}` + (c.station_row ? ` · 第 ${c.station_row} 排` : ''));
+    const virtual = c.mode === 'virtual_line';
+    const binding = c.mode === 'gige' ? [c.ip,c.serial].filter(Boolean).join(' / ') : c.interface + ' / ' + c.serial;
+    const line = c.scan_type === 'line';
+    const label = virtual ? `线阵仿真 · TriggerMode ${c.trigger_mode} · ${c.line_rate} 行/s`
+      : line ? `线阵 · ${binding} · ${c.line_clock === 'internal' ? c.line_rate + ' 行/s' : '设备时钟'}` : binding;
+    cell(row, label + (c.sensor_mode && c.sensor_mode !== 'auto' ? ' · ' + sensorLabels[c.sensor_mode] : ''));
+    cell(row, resolution(...(c.frame_size ?? (line ? [c.line_width, c.line_height] : [c.area_width || null, c.area_height || null]))) + ' / ' + fov(c));
+    cell(row, states[c.state] + (c.error ? ' · ' + c.error : ''));
+    const actions = cell(row, '');
+    actions.className = 'row';
+    button(actions, '编辑', () => loadCamera(c));
+    cameraEnableSwitch(actions, c);
+    if (virtual && c.enabled && c.state === 'waiting_trigger') {
+      button(actions, '触发一帧', async () => {
+        await api('/api/cameras/' + c.id + '/trigger', {method:'POST'});
+        resetPage();
+        await refresh();
+      });
+    }
+    if (virtual && c.enabled) {
+      const action = c.state === 'stopped' ? 'start' : 'stop';
+      cameraAction(actions, c, action, action === 'start' ? '启动' : '停止');
+    }
+  }
+}
+
+async function refresh() {
+  const version = ++refreshVersion;
+  const camera = byId('camera-filter').value;
+  const filter = new URLSearchParams({camera_id:camera, verdict:byId('verdict').value,
+    page:resultPage, limit:byId('page-size').value});
+  if (snapshot !== null) filter.set('through', snapshot);
+  const [cameras, page, stats] = await Promise.all([
+    api('/api/cameras'), api('/api/results/page?' + filter), api('/api/stats?' + new URLSearchParams({camera_id:camera}))
+  ]);
+  if (version !== refreshVersion) return;
+  pageInfo = page;
+  resultPage = page.page;
+  if (resultPage === 1) snapshot = null;
+  renderPipeline(cameras);
+  byId('camera-filter').replaceChildren(new Option('所有来源', ''), ...cameras.map(c => new Option(c.name, c.id)));
+  byId('camera-filter').value = camera;
+  if (!draggingCameraSwitch) renderCameraConfigs(cameras);
+  byId('stats').textContent = `OK ${stats.counts.OK} · NG ${stats.counts.NG} · 未完成 ${stats.counts.INCOMPLETE} · NG率 ${(stats.ng_rate * 100).toFixed(1)}% · ` +
+    Object.entries(types).map(([kind,name]) => `${name} ${stats.defects[kind] || 0}`).join(' · ');
+  const displayKey = page.items.map(row => row.id).join(',');
+  if (displayKey !== renderedResults) {
+    renderedResults = displayKey;
+    const table = byId('results');
+    table.replaceChildren();
+    for (const r of page.items) {
+      const row = table.insertRow();
+      cell(row, new Date(r.created_at).toLocaleString());
+      const cameraLabel = r.camera_number ? `相机 #${r.camera_number} · ` : '';
+      const station = r.station_row ? ` · 第 ${r.station_row} 排` : '';
+      const origin = cell(row, cameraLabel + r.camera_name + (r.frame !== undefined ? ` / 第 ${r.frame} 帧` : '') +
+        station + (r.sample_kind ? ' · ' + (r.workcell === 3000 && r.sample_kind === 'area_roll' ? '3000 mm 线扫负载仿真' : tissueKinds[r.sample_kind]) : ''));
+      if (r.session && r.frame !== undefined) {
+        const session = document.createElement('div');
+        session.className = 'defect-position';
+        session.textContent = '会话 ' + r.session.slice(0, 8);
+        session.title = r.session;
+        origin.append(session);
+      }
+      cell(row, r.verdict === 'INCOMPLETE' ? '未完成' : r.verdict);
+      const loss = r.losses && Object.entries(r.losses)
+        .map(([key, count]) => `${lossLabels[key] ?? key} ${count}`).join(' · ');
+      const detail = cell(row, loss || (r.reason === 'detection_failed' ? '检测失败' : r.reason) ||
+        (r.defects.length ? '' : '—'));
+      if (r.evidence_error || r.evidence_omitted) {
+        const note = document.createElement('div');
+        note.textContent = r.evidence_error ? '部分缺陷图未能保存' : `局部图超上限，省略 ${r.evidence_omitted} 张`;
+        detail.append(note);
+      }
+      for (const defect of r.defects) {
+        const item = document.createElement('div');
+        const measures = [];
+        if (defect.diameter_mm != null) measures.push(`直径 ${defect.diameter_mm.toFixed(2)} mm`);
+        if (defect.length_mm != null) measures.push(`长度 ${defect.length_mm.toFixed(2)} mm`);
+        if (defect.area_mm2 != null) measures.push(`面积 ${defect.area_mm2.toFixed(2)} mm²`);
+        if (defect.delta_e != null) measures.push(`ΔE76 ${defect.delta_e.toFixed(2)}`);
+        item.textContent = `${types[defect.type] ?? defect.type} · ${measures.length ? measures.join(' · ') : defect.area + ' px²'}`;
+        const position = document.createElement('div');
+        position.className = 'defect-position';
+        const cx = (defect.x + defect.width / 2).toFixed(1);
+        const cy = (defect.y + defect.height / 2).toFixed(1);
+        position.textContent = `中心 (${cx}, ${cy}) px`;
+        if (defect.center_mm) position.textContent += ` · 帧内 X ${defect.center_mm[0].toFixed(2)} / Y ${defect.center_mm[1].toFixed(2)} mm`;
+        if (defect.cross_mm != null) {
+          const distance = document.createElement('div');
+          distance.className = 'defect-position';
+          distance.textContent = `工位横向 X ${defect.cross_mm.toFixed(2)} mm`;
+          if (defect.longitudinal_mm != null) {
+            const label = r.position_scope === 'host_estimate' ? '主机估算卷长' : r.position_scope === 'shared_roll' ? '共用卷长' : r.position_scope === 'simulation_session' ? '仿真卷长' : '会话估算卷长';
+            distance.textContent += ` · ${label} Y ${defect.longitudinal_mm.toFixed(2)} mm`;
+          }
+          item.append(distance);
+        }
+        if (defect.crop_mm) position.textContent += ` · 局部图 ${defect.crop_mm.map(n => n.toFixed(1)).join(' × ')} mm`;
+        item.append(position);
+        if (defect.image) {
+          const evidence = document.createElement('div');
+          appendImageLink(evidence, defect.image, '查看缺陷局部图');
+          item.append(evidence);
+        }
+        detail.append(item);
+      }
+    }
+  }
+  byId('page-summary').textContent = `第 ${page.page} / ${page.pages} 页，共 ${page.total} 条`;
+  byId('previous-page').disabled = page.page <= 1;
+  byId('next-page').disabled = page.page >= page.pages;
+}
+for (const field of ['mode', 'scan_type', 'line_clock', 'sensor_mode', 'line_view']) cameraForm.elements[field].addEventListener('change', modeFields);
+for (const field of ['pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateSdkFields);
+for (const field of ['line_rate', 'line_height', 'line_pitch_mm']) cameraForm.elements[field].addEventListener('input', updateLinePeriod);
+on('discover', 'click', async () => {
+  devices = await api('/api/devices/discovered');
+  byId('devices').replaceChildren(new Option('手动配置', ''), ...devices.map((d,i) =>
+    new Option([d.camera_number ? '#' + d.camera_number : '', d.mode === 'virtual_line' ? d.model : d.serial, d.ip || d.interface].filter(Boolean).join(' / '), String(i))));
+  const table = byId('device-info');
+  table.replaceChildren();
+  for (const device of devices) {
+    const row = table.insertRow();
+    cell(row, [device.camera_number ? '#' + device.camera_number : '', device.serial, device.model].filter(Boolean).join(' / '));
+    cell(row, device.ip || device.interface || (device.mode === 'virtual_line' ? '本地仿真' : '—'));
+    const scan = device.scan_type === 'line' ? `线阵 · ${device.line_rate ? device.line_rate + ' 行/s' : '设备时钟'}`
+      : device.scan_type === 'area' ? '面阵' : '未配置';
+    cell(row, scan + (device.sensor_mode && device.sensor_mode !== 'auto' ? ' · ' + sensorLabels[device.sensor_mode] : ''));
+    const dimensions = cell(row, resolution(device.width, device.height));
+    if (device.query_error && !device.width) dimensions.textContent += ' · ' + device.query_error;
+    cell(row, resolution(device.width_max, device.height_max));
+    cell(row, fov(device));
+  }
+  byId('discovery-details').hidden = !devices.length;
+  notice(devices.length ? `发现 ${devices.length} 台设备` : '未发现设备');
+});
+on('devices', 'change', async () => {
+  const key = byId('devices').value;
+  if (key === '') return;
+  const device = devices[Number(key)];
+  if (device.camera_id) {
+    const cameras = await api('/api/cameras');
+    const registered = cameras.find(camera => camera.id === device.camera_id);
+    if (registered) { loadCamera(registered); return; }
+  }
+  setEditing(null);
+  cameraForm.reset();
+  for (const field of ['mode','serial','ip','interface']) cameraForm.elements[field].value = device[field];
+  cameraForm.elements.name.value = device.serial || device.ip;
+  cameraForm.elements.fov_width_mm.value = device.fov_width_mm ?? '';
+  cameraForm.elements.fov_height_mm.value = device.fov_height_mm ?? '';
+  modeFields();
+});
+async function saveCamera() {
+  if (!cameraForm.checkValidity()) {
+    navigate('cameras-page');
+    cameraForm.reportValidity();
+    return;
+  }
+  if (!recipeForm.checkValidity()) {
+    navigate('recipe-page');
+    recipeForm.reportValidity();
+    return;
+  }
+  const body = Object.fromEntries(new FormData(cameraForm));
+  for (const key of ['fps','exposure_us','gain','area_width','area_height','line_width','line_height','line_rate','station_row','position_x_mm','position_y_mm']) {
+    if (key in body) body[key] = Number(body[key]);
+  }
+  for (const key of ['fov_width_mm','fov_height_mm','line_pitch_mm']) body[key] = body[key] ? Number(body[key]) : null;
+  if ('continuous_position' in body) body.continuous_position = body.continuous_position === 'true';
+  body.recipe = readRecipe();
+  const path = edit ? `/api/cameras/${edit.id}?revision=${edit.revision}` : '/api/cameras';
+  setEditing(await api(path, json(edit ? 'PUT' : 'POST', body)));
+  notice('配置已保存');
+  await refresh();
+}
+on('camera', 'submit', saveCamera);
+on('save-recipe', 'click', saveCamera);
+recipeForm.addEventListener('input', showRecipeThresholds);
+on('recipe-doc', 'click', () => {
+  const preset = {spot_mm:.20, hair_mm:5, damage_mm2:1, delta_e:5, stain_area_mm2:1};
+  for (const [key, value] of Object.entries(preset)) recipeForm.elements[key].value = value;
+  showRecipeThresholds();
+  notice(edit ? '已填入文档阈值，保存后用于当前相机' : '已填入文档阈值，使用毫米阈值前请填写 FOV');
+});
+on('clear-camera', 'click', () => { setEditing(null); cameraForm.reset(); modeFields(); });
+on('upload-reference', 'click', async () => {
+  const file = byId('reference-file').files[0];
+  if (!file) throw new Error('请先选择参考图');
+  setReference((await api('/api/references', {method:'POST', body:file})).reference);
+});
+on('recipe', 'submit', async () => {
+  const file = byId('replay-file').files[0];
+  if (!file) throw new Error('请先选择待检图片');
+  const params = new URLSearchParams(readRecipe());
+  const fields = cameraForm.elements;
+  const width = Number(fields.fov_width_mm.value);
+  const pitch = fields.line_pitch_mm.disabled ? 0 : Number(fields.line_pitch_mm.value);
+  const height = pitch ? pitch * Number(fields.line_height.value) : Number(fields.fov_height_mm.value);
+  if (width && height) {
+    params.set('fov_width_mm', width);
+    params.set('fov_height_mm', height);
+  }
+  const result = await api('/api/replay?' + params, {method:'POST', body:file});
+  resetPage();
+  notice(`回放完成 · ${result.verdict} · ${result.defects.length} 个缺陷`);
+  await refresh();
+});
+for (const [id, event] of [['refresh','click'], ['verdict','change'], ['camera-filter','change'], ['page-size','change']]) {
+  on(id, event, () => { resetPage(); return refresh(); });
+}
+on('previous-page', 'click', () => {
+  if (resultPage > 1) resultPage--;
+  return refresh();
+});
+on('next-page', 'click', () => {
+  if (!pageInfo || resultPage >= pageInfo.pages) return;
+  snapshot ??= pageInfo.through;
+  resultPage++;
+  return refresh();
+});
+on('clear-results', 'click', async () => {
+  if (!window.confirm('清除所有相机和图片回放的历史检测记录及关联证据图？此操作不可撤销。')) return;
+  const button = byId('clear-results');
+  button.disabled = true;
+  try {
+    const result = await api('/api/results?confirm=true', {method:'DELETE'});
+    resetPage();
+    notice(`已清除 ${result.deleted} 条记录`);
+    await refresh();
+  } finally {
+    button.disabled = false;
+  }
+});
+modeFields();
+refresh().catch(error => notice(error.message));
+setInterval(() => { if (!document.hidden) refresh().catch(error => notice(error.message)); }, 3000);
+const demoForm = byId('demo-form');
+let demoPlan = null;
+let activeDemoRoll = null;
+let demoWorkcell;
+const demoDrafts = new Map();
+const demoThreadFields = ['capture_threads', 'detect_threads', 'writer_threads'];
+let demoCalculation = 0;
+let demoTimer;
+
+function readDemo() {
+  const values = Object.fromEntries([...new FormData(demoForm)].map(([key, value]) => [key, key === 'profile' ? value : Number(value)]));
+  return {...values, workcell: demoWorkcell};
+}
+
+async function calculateDemo(showGeometry = false) {
+  clearTimeout(demoTimer);
+  const version = ++demoCalculation;
+  const outputs = [byId('demo-fps-mono'), byId('demo-fps-color')];
+  if (!demoForm.matches(':valid')) {
+    outputs.forEach(output => { output.textContent = '—'; });
+    return;
+  }
+  const values = readDemo();
+  const plan = await api('/api/demo/plan', json('POST', values));
+  if (version !== demoCalculation) return;
+  for (const [index, output] of outputs.entries()) {
+    const camera = plan.cameras.find(c => c.row === index + 1);
+    const manual = values[index === 0 ? 'fps_mono' : 'fps_color'] > 0;
+    const warning = camera.meets_target ? '' : ' · 低于覆盖要求';
+    const digits = demoWorkcell === 3000 ? 2 : 1;
+    output.textContent = `最低 ${camera.min_fps.toFixed(2)} · ${manual ? '手动目标' : '自动目标'} ${camera.fps.toFixed(digits)} FPS${warning}`;
+  }
+  if (showGeometry && !activeDemoRoll) {
+    demoPlan = plan;
+    renderDemoGeometry(plan.cameras);
+  }
+}
+
+function appendImageLink(cell, url, label) {
+  if (!url) return;
+  if (cell.childElementCount) cell.append(' · ');
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = label;
+  cell.append(link);
+}
+
+function renderDemoGeometry(cameras) {
+  const num = value => (value == null ? '—' : value.toFixed(2));
+  const rows = byId('demo-rows');
+  const coverage = byId('demo-coverage');
+  rows.replaceChildren();
+  coverage.replaceChildren();
+  for (const rowNumber of [1, 2]) {
+    const band = document.createElement('div');
+    band.className = 'coverage-band';
+    band.setAttribute('aria-label', rowNumber === 1 ? '第一排黑白相机' : '第二排彩色相机');
+    cameras.filter(camera => camera.row === rowNumber).forEach((c, index) => {
+      const span = document.createElement('span');
+      const left = Math.max(0, c.x_mm);
+      const right = Math.min(demoWorkcell, c.right_mm);
+      span.style.left = (100 * left / demoWorkcell) + '%';
+      span.style.width = (100 * (right - left) / demoWorkcell) + '%';
+      span.style.background = ['#254f70', '#3f416f', '#285953', '#664e35'][index];
+      span.textContent = c.name;
+      band.append(span);
+    });
+    coverage.append(band);
+  }
+  for (const c of cameras) {
+    const row = rows.insertRow();
+    const m = c.metrics || {};
+    cell(row, c.name + (c.state ? ' / ' + states[c.state] : '') + (c.error ? ' / ' + c.error : ''));
+    cell(row, c.width + ' × ' + c.height + ' / ' + num(c.pitch_um) + ' µm/px');
+    cell(row, c.line_hz == null ? '—' : num(c.line_hz / 1000) + ' kHz');
+    cell(row, num(c.x_mm) + '–' + num(c.right_mm) + ' mm');
+    cell(row, num(c.fov_height_mm) + ' mm / ' + num(c.exposure_limit_us) + ' µs');
+    cell(row, [c.min_fps, c.fps, c.actual_fps].map(num).join(' / ') +
+      (c.gap_mm ? ' · 每步缺口 ' + num(c.gap_mm) + ' mm' : c.meets_target ? '' : ' · 搭接不足'));
+    cell(row, [c.actual_detect_fps, c.actual_output_fps].map(num).join(' / '));
+    cell(row, c.threads?.join(' / ') ?? '—');
+    cell(row, [m.frame_gaps, m.pool_drops, m.capture_drops, m.writer_drops].map(v => v ?? '—').join(' / '));
+    cell(row, [m.detect_p95_ms, m.detect_p99_ms].map(num).join(' / ') + ' ms');
+    cell(row, [m.write_p95_ms, m.write_p99_ms].map(num).join(' / ') + ' ms');
+    const preview = row.insertCell();
+    if (c.latest_ng) appendImageLink(preview, c.latest_ng.image, '查看局部图 · 帧 ' + c.latest_ng.frame);
+    else preview.textContent = c.state ? '暂无 NG 图' : '—';
+  }
+  const bandwidth = cameras.reduce((sum, c) => sum + c.mb_s, 0);
+  const physical = cameras.reduce((sum, c) => sum + c.input_mb_s, 0);
+  const rates = demoWorkcell === 3000
+    ? ' · 线扫原始输入 ' + num(physical / 1000) + ' GB/s · 目标送检 ' + num(bandwidth / 1000) + ' GB/s'
+    : ' · 目标原始数据率 ' + num(bandwidth) + ' MB/s';
+  byId('demo-summary').textContent = '总检测宽度 ' + demoWorkcell + ' mm' + rates;
+}
+
+function drawDemoMap(defects, canvasId = 'demo-map', webWidth = demoWorkcell) {
+  const canvas = byId(canvasId);
+  canvas.hidden = defects.length === 0;
+  if (canvas.hidden) return;
+  const ctx = canvas.getContext('2d');
+  const start = defects[0].y;
+  const end = Math.max(defects.at(-1).y, start + 100);
+  const {width, height} = canvas;
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#111e2b';
+  ctx.fillRect(48, 8, width - 70, height - 32);
+  ctx.font = '13px sans-serif';
+  ctx.fillStyle = '#d8e6f5';
+  ctx.fillText('0 mm', 4, 18);
+  ctx.fillText(String(webWidth), 9, height - 24);
+  ctx.fillText(start.toFixed(0) + ' mm', 48, height - 5);
+  ctx.textAlign = 'right';
+  ctx.fillText(end.toFixed(0) + ' mm', width - 20, height - 5);
+  ctx.textAlign = 'left';
+  const colors = {black_spot:'#90cbff', hair:'#fbcf75', damage:'#ff8080', color_stain:'#a6e8a7'};
+  for (const d of defects) {
+    ctx.fillStyle = colors[d.type];
+    ctx.beginPath();
+    ctx.arc(48 + (width - 70) * (d.y - start) / (end - start), 8 + (height - 32) * d.x / webWidth, 4, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+}
+
+async function refreshDemo() {
+  if (byId('demo-page').hidden) return;
+  const workcell = demoWorkcell;
+  const status = await api('/api/demo?workcell=' + workcell);
+  if (workcell !== demoWorkcell || byId('demo-page').hidden) return;
+  const constraint = byId('demo-constraint');
+  constraint.hidden = !status.active_elsewhere;
+  constraint.textContent = status.active_elsewhere ? status.active_elsewhere + ' mm 工位正在运行，停止后可启动本工位。' : '';
+  if (status.active && status.roll_id !== activeDemoRoll && status.requested_threads) {
+    demoThreadFields.forEach((key, i) => { demoForm.elements[key].value = status.requested_threads[i]; });
+  }
+  activeDemoRoll = status.active ? status.roll_id : null;
+  byId('demo-apply-threads').disabled = !status.active;
+  byId('demo-start').disabled = status.active || Boolean(status.active_elsewhere);
+  byId('demo-stop').disabled = !status.active;
+  if (status.active || (!demoPlan && status.cameras.length)) renderDemoGeometry(status.cameras);
+  else if (demoPlan) renderDemoGeometry(demoPlan.cameras);
+  byId('demo-roll').textContent = status.roll_id ? '卷号 ' + status.roll_id : '尚未启动';
+  drawDemoMap(status.defects);
+  const defects = byId('demo-defects');
+  defects.replaceChildren();
+  for (const d of [...status.defects].reverse()) {
+    const row = defects.insertRow();
+    cell(row, types[d.type] ?? d.type);
+    cell(row, d.x.toFixed(2));
+    cell(row, d.y.toFixed(2));
+    cell(row, d.sources.map(source => '#' + source.camera_number + ' / ' + source.frame).join('，'));
+    const evidence = row.insertCell();
+    appendImageLink(evidence, d.image, '查看 NG 局部图');
+  }
+  const gaps = byId('demo-gaps');
+  gaps.replaceChildren();
+  for (const g of [...status.gaps].reverse()) {
+    const row = gaps.insertRow();
+    cell(row, '#' + g.camera_number);
+    cell(row, g.begin_mm.toFixed(2));
+    cell(row, g.end_mm.toFixed(2));
+  }
+}
+
+on('demo-form', 'submit', () => calculateDemo(true));
+demoForm.addEventListener('input', () => {
+  ++demoCalculation;
+  clearTimeout(demoTimer);
+  demoTimer = setTimeout(() => calculateDemo().catch(error => notice(error.message)), 160);
+});
+on('demo-start', 'click', async () => {
+  if (!demoForm.reportValidity()) return;
+  await api('/api/demo/start', json('POST', readDemo()));
+  demoPlan = null;
+  await refreshDemo();
+});
+on('demo-apply-threads', 'click', async () => {
+  const fields = demoThreadFields.map(key => demoForm.elements[key]);
+  if (fields.some(field => !field.reportValidity())) return;
+  const values = Object.fromEntries(fields.map(field => [field.name, Number(field.value)]));
+  await api('/api/demo/threads?' + new URLSearchParams({roll_id:activeDemoRoll}), json('POST', values));
+  notice('已提交线程调整。相机表会显示实际生效的线程数。');
+  await refreshDemo();
+});
+on('demo-stop', 'click', async () => {
+  await api('/api/demo/stop', {method:'POST'});
+  await refreshDemo();
+});
+function openDemo() {
+  if (byId('demo-page').hidden) return;
+  const workcell = location.hash === '#production-demo-page' ? 3000 : 300;
+  if (workcell !== demoWorkcell) {
+    if (demoWorkcell) demoDrafts.set(demoWorkcell, readDemo());
+    demoWorkcell = workcell;
+    demoPlan = null;
+    activeDemoRoll = null;
+    demoForm.reset();
+    const production = workcell === 3000;
+    const defaults = production ? {profile:'seven', speed_m_min:150, overlap_mm:20, overlap_percent:0} : {};
+    for (const [name, value] of Object.entries(demoDrafts.get(workcell) ?? defaults)) {
+      if (demoForm.elements[name]) demoForm.elements[name].value = value;
+    }
+    for (const name of ['fps_mono','fps_color']) demoForm.elements[name].max = production ? 500 : 240;
+    byId('demo-title').textContent = production ? '3000 mm 压测工位' : '300 mm 仿真工位';
+    byId('demo-production-note').hidden = !production;
+    for (const id of ['demo-rows','demo-coverage','demo-defects','demo-gaps']) byId(id).replaceChildren();
+    byId('demo-summary').textContent = '';
+    byId('demo-roll').textContent = '';
+    drawDemoMap([]);
+  }
+  (async () => {
+    await refreshDemo();
+    if (workcell === demoWorkcell && !byId('demo-page').hidden) await calculateDemo(!byId('demo-rows').rows.length);
+  })().catch(error => notice(error.message));
+}
+window.addEventListener('hashchange', openDemo);
+openDemo();
+setInterval(() => { if (!document.hidden) refreshDemo().catch(error => notice(error.message)); }, 2000);
+const mvsForm = byId('mvs-workcell');
+let loadedMvsSettings = false;
+let mvsRefreshVersion = 0;
+const mvsNumber = value => value == null ? '—' : Number(value).toFixed(2);
+
+function renderMvsCameras(cameras, layout, unavailable) {
+  byId('mvs-layout-name').textContent = layout
+    ? layout.name + ' · 幅宽 ' + layout.web_width_mm + ' mm · 横向搭接 ' + layout.overlap_mm +
+      ' mm · 纵向搭接 ' + layout.overlap_percent + '% · 下游 ' + layout.color_offset_mm + ' mm'
+    : '采集范围 · 所有已启用的 MVS 相机';
+  const webWidth = layout?.web_width_mm ?? 300;
+  const position = c => c.layout_position ?? c;
+  const warning = byId('mvs-layout-unavailable');
+  warning.hidden = !layout || !unavailable.length;
+  warning.textContent = warning.hidden ? '' : '全部启动前请启用布局成员：' + unavailable.join('、');
+  byId('camera-run-empty').hidden = cameras.length > 0;
+  byId('camera-run-grid').hidden = cameras.length === 0;
+  byId('mvs-start-all').disabled = !cameras.some(c => c.state === 'stopped') || Boolean(layout && unavailable.length);
+  byId('mvs-stop-all').disabled = !cameras.some(c => c.state !== 'stopped');
+  const table = byId('camera-run-rows');
+  const coverage = byId('mvs-coverage');
+  table.replaceChildren();
+  coverage.replaceChildren();
+  for (const number of [1, 2]) {
+    const placed = cameras.filter(c => position(c).station_row === number && position(c).fov_width_mm != null);
+    if (!placed.length) continue;
+    const band = document.createElement('div');
+    band.className = 'coverage-band';
+    band.setAttribute('aria-label', '第 ' + number + ' 排，幅宽 ' + webWidth + ' mm');
+    for (const [index, c] of placed.entries()) {
+      const p = position(c);
+      const left = Math.max(0, p.position_x_mm);
+      const right = Math.min(webWidth, p.position_x_mm + p.fov_width_mm);
+      if (right <= left) continue;
+      const span = document.createElement('span');
+      span.style.left = (100 * left / webWidth) + '%';
+      span.style.width = (100 * (right - left) / webWidth) + '%';
+      span.style.background = ['#254f70', '#3f416f', '#285953'][index % 3];
+      span.textContent = c.name;
+      band.append(span);
+    }
+    coverage.append(band);
+  }
+  for (const c of cameras) {
+    const row = table.insertRow();
+    const m = c.metrics || {};
+    const p = position(c);
+    const span = p.fov_width_mm == null ? '—' :
+      mvsNumber(p.position_x_mm) + '–' + mvsNumber(p.position_x_mm + p.fov_width_mm) + ' mm';
+    const size = c.frame_size ?? (c.scan_type === 'line' ? [c.line_width, c.line_height] : [c.area_width, c.area_height]);
+    cell(row, '#' + c.camera_number + ' · ' + c.name + (p.station_row ? ' · 第 ' + p.station_row + ' 排' : ''));
+    cell(row, [c.ip, c.interface, c.serial, states[c.state], c.error].filter(Boolean).join(' · '));
+    cell(row, resolution(...size) + ' / ' + span);
+    const pixel = [(size[0] && p.fov_width_mm) ? 1000 * p.fov_width_mm / size[0] : null,
+                   (size[1] && c.effective_height_mm) ? 1000 * c.effective_height_mm / size[1] : null];
+    cell(row, pixel.map(mvsNumber).join(' / ') + ' µm/px');
+    cell(row, mvsNumber(c.effective_height_mm) + ' / ' + mvsNumber(p.position_y_mm) + ' mm');
+    const rate = [c.planned_fps, c.fps || null, c.command_fps || null, c.actual_fps].map(mvsNumber).join(' / ');
+    cell(row, rate + (c.planned_fps && c.command_fps > 0 && c.command_fps < c.planned_fps ? ' · 低于搭接要求' : ''));
+    cell(row, [c.actual_detect_fps, c.actual_output_fps].map(mvsNumber).join(' / '));
+    cell(row, c.threads?.join(' / ') ?? '—');
+    cell(row, [m.frame_gaps, m.pool_drops, m.capture_drops, m.writer_drops].map(v => v ?? '—').join(' / '));
+    cell(row, [m.detect_p95_ms, m.detect_p99_ms].map(mvsNumber).join(' · ') + ' / ' +
+              [m.write_p95_ms, m.write_p99_ms].map(mvsNumber).join(' · ') + ' ms');
+    const actions = cell(row, '');
+    actions.className = 'row';
+    const action = c.state === 'stopped' ? 'start' : 'stop';
+    cameraAction(actions, c, action, action === 'start' ? '启动' : '停止');
+    if (c.state === 'stopped') button(actions, '编辑参数', () => {
+      navigate('cameras-page');
+      loadCamera(c);
+    });
+  }
+}
+
+function renderMvsResults(status) {
+  const counts = status.recent_counts;
+  byId('mvs-batch').textContent = status.batch ? '采集批次 ' + status.batch +
+    ' · 最近 3000 条内 OK ' + counts.OK + ' / NG ' + counts.NG + ' / 未完成 ' + counts.INCOMPLETE +
+    ' · 下表显示最近 30 条异常' : '尚未启动采集';
+  drawDemoMap(status.defects, 'mvs-map', status.layout?.web_width_mm ?? 300);
+  const table = byId('mvs-results');
+  table.replaceChildren();
+  for (const result of status.results) {
+    const row = table.insertRow();
+    cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
+    cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
+    const details = cell(row, result.reason || '');
+    const evidence = cell(row, '');
+    for (const d of result.defects) {
+      const item = document.createElement('div');
+      item.textContent = (types[d.type] ?? d.type) + (d.cross_mm == null ? '' : ' · X ' + mvsNumber(d.cross_mm) +
+        (d.longitudinal_mm == null ? '' : ' / 估算 Y ' + mvsNumber(d.longitudinal_mm)) + ' mm');
+      details.append(item);
+      appendImageLink(evidence, d.image, '查看局部图');
+    }
+  }
+  const gaps = byId('mvs-gaps');
+  gaps.replaceChildren();
+  for (const g of [...status.gaps].reverse()) {
+    const row = gaps.insertRow();
+    cell(row, '#' + g.camera_number);
+    cell(row, mvsNumber(g.begin_mm));
+    cell(row, mvsNumber(g.end_mm));
+  }
+}
+
+async function refreshMvsCell() {
+  if (byId('camera-run-page').hidden) return;
+  const version = ++mvsRefreshVersion;
+  const status = await api('/api/camera-run');
+  if (version !== mvsRefreshVersion || byId('camera-run-page').hidden) return;
+  if (!loadedMvsSettings) {
+    for (const [key, value] of Object.entries(status.settings)) mvsForm.elements[key].value = String(value);
+    loadedMvsSettings = true;
+  }
+  for (const field of mvsForm.elements) {
+    if (field.name || field.type === 'submit') field.disabled = status.active;
+  }
+  mvsForm.elements.overlap_percent.disabled = status.active || Boolean(status.layout);
+  byId('mvs-settings-status').textContent = status.active
+    ? '停止全部采集后可修改工位参数。'
+    : status.layout ? '纵向搭接取自当前布局（' + status.effective_overlap_percent + '%）。请到相机布局调整。'
+    : '参数在下次启动时生效。横向搭接由各相机视野和横向安装位置决定。';
+  renderMvsCameras(status.cameras, status.layout, status.unavailable);
+  renderMvsResults(status);
+}
+
+on('mvs-workcell', 'submit', async () => {
+  const values = Object.fromEntries([...mvsForm.elements].filter(field => field.name).map(({name, value}) =>
+    [name, name === 'use_planned_fps' ? value === 'true' : Number(value)]));
+  await api('/api/camera-run/settings', json('PUT', values));
+  notice('工位参数已保存');
+  await refreshMvsCell();
+});
+for (const action of ['start', 'stop']) {
+  on('mvs-' + action + '-all', 'click', async () => {
+    await api('/api/camera-run/' + action, {method:'POST'});
+    await refreshMvsCell();
+  });
+}
+function pollMvsCell() { refreshMvsCell().catch(error => notice(error.message)); }
+window.addEventListener('hashchange', pollMvsCell);
+pollMvsCell();
+setInterval(() => { if (!document.hidden) pollMvsCell(); }, 2000);
+const layoutForm = byId('layout-form');
+let savedLayouts = [];
+let layoutCameras = [];
+let layoutSlots = [];
+const layoutGeometryFields = ['web_width_mm','overlap_mm','overlap_percent','color_offset_mm'];
+
+function writeLayoutGeometry(layout = {}) {
+  const seven = layoutForm.elements.profile.value === 'seven';
+  const defaults = seven ? [3000,20,0,300] : [300,2,10,300];
+  layoutGeometryFields.forEach((key, i) => { layoutForm.elements[key].value = layout[key] ?? defaults[i]; });
+}
+
+function showLayoutGeometry() {
+  const width = Number(layoutForm.elements.web_width_mm.value);
+  const overlap = Number(layoutForm.elements.overlap_mm.value);
+  const colorOffset = Number(layoutForm.elements.color_offset_mm.value);
+  for (const kind of ['mono', 'color']) {
+    const slots = layoutSlots.filter(item => item.kind === kind);
+    const panel = width / slots.length;
+    slots.forEach(({geometry}, ordinal) => {
+      const left = Math.max(0, ordinal * panel - overlap / 2);
+      const right = Math.min(width, (ordinal + 1) * panel + overlap / 2);
+      geometry.textContent = '横向 ' + mvsNumber(left) + '–' + mvsNumber(right) +
+        ' mm · 下游 ' + mvsNumber(kind === 'color' ? colorOffset : 0) + ' mm';
+    });
+  }
+}
+
+function renderLayoutSlots(selections = {mono: [], color: []}) {
+  const seven = layoutForm.elements.profile.value === 'seven';
+  layoutSlots = [];
+  for (const [kind, count, container] of [['mono', seven ? 4 : 2, 'layout-mono'], ['color', seven ? 3 : 1, 'layout-color']]) {
+    const group = byId(container);
+    group.replaceChildren();
+    for (let i = 0; i < count; ++i) {
+      const label = document.createElement('label');
+      label.textContent = (kind === 'mono' ? '黑白 ' : '彩色 ') + (i + 1);
+      const select = document.createElement('select');
+      select.append(new Option('选择 MVS 相机', ''));
+      for (const c of layoutCameras) {
+        if ((c.sensor_mode === 'auto' || c.sensor_mode === kind) && !(kind === 'color' && c.pixel_format === 'Mono8')) {
+          select.append(new Option('#' + c.camera_number + ' · ' + c.name + (c.enabled ? '' : '（未启用）'), c.id));
+        }
+      }
+      const value = selections[kind][i];
+      if (value && ![...select.options].some(option => option.value === value)) {
+        select.append(new Option('原绑定不可用，请重新选择', value));
+      }
+      select.value = value || '';
+      const geometry = document.createElement('small');
+      layoutSlots.push({kind, select, geometry});
+      label.append(select, geometry);
+      group.append(label);
+    }
+  }
+  showLayoutGeometry();
+}
+
+function loadLayoutEditor(id) {
+  const layout = savedLayouts.find(item => item.id === id);
+  layoutForm.elements.name.value = layout?.name ?? '';
+  layoutForm.elements.profile.value = layout?.profile ?? 'three';
+  writeLayoutGeometry(layout ?? {});
+  const monoCount = layout?.profile === 'seven' ? 4 : 2;
+  renderLayoutSlots({mono:layout?.cameras.slice(0, monoCount) ?? [], color:layout?.cameras.slice(monoCount) ?? []});
+}
+
+async function refreshLayouts(editorId = byId('layout-edit').value) {
+  if (byId('camera-layout-page').hidden) return;
+  const data = await api('/api/camera-layouts');
+  savedLayouts = data.layouts;
+  layoutCameras = data.cameras;
+  const used = savedLayouts.find(layout => layout.selected);
+  const target = byId('layout-selection');
+  target.replaceChildren(new Option('所有已启用的 MVS 相机', ''), ...savedLayouts.map(layout =>
+    new Option(layout.name + (layout.cameras.includes(null) ? '（未配齐）' : ''), layout.id)));
+  target.value = used?.id ?? '';
+  byId('layout-active').textContent = '当前采集范围 · ' + (used?.name ?? '所有已启用的 MVS 相机');
+  const editor = byId('layout-edit');
+  editor.replaceChildren(new Option('新建布局', ''), ...savedLayouts.map(layout => new Option(layout.name, layout.id)));
+  editor.value = savedLayouts.some(layout => layout.id === editorId) ? editorId : '';
+  loadLayoutEditor(editor.value);
+}
+
+byId('layout-edit').addEventListener('change', event => loadLayoutEditor(event.target.value));
+layoutForm.elements.profile.addEventListener('change', () => {
+  const selections = {mono: [], color: []};
+  for (const {kind, select} of layoutSlots) selections[kind].push(select.value);
+  if (!byId('layout-edit').value) writeLayoutGeometry();
+  renderLayoutSlots(selections);
+});
+for (const key of layoutGeometryFields) layoutForm.elements[key].addEventListener('input', showLayoutGeometry);
+on('layout-form', 'submit', async () => {
+  const id = byId('layout-edit').value;
+  const body = {name:layoutForm.elements.name.value, profile:layoutForm.elements.profile.value,
+    cameras:layoutSlots.map(({select}) => select.value || null),
+    ...Object.fromEntries(layoutGeometryFields.map(key => [key, Number(layoutForm.elements[key].value)]))};
+  const saved = await api('/api/camera-layouts' + (id ? '/' + id : ''), json(id ? 'PUT' : 'POST', body));
+  await refreshLayouts(saved.id);
+  notice('布局已保存');
+});
+on('layout-activate', 'click', async () => {
+  await api('/api/camera-layout-selection', json('PUT', {layout_id:byId('layout-selection').value || null}));
+  await refreshLayouts();
+  notice('采集范围已更新');
+});
+window.addEventListener('hashchange', () => refreshLayouts().catch(error => notice(error.message)));
+refreshLayouts().catch(error => notice(error.message));
+</script>
+</body>
+</html>

@@ -1,0 +1,1221 @@
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include "pipeline.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+#include <unistd.h>
+#include <poll.h>
+
+#ifdef WITH_MVS
+#include <MvCameraControl.h>
+#endif
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+volatile std::sig_atomic_t stopped = 0;
+FILE* protocol = nullptr;
+
+static void send_result(const std::string& line) {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (std::fputs(line.c_str(), protocol) < 0 || std::fputc('\n', protocol) == EOF ||
+        std::fflush(protocol) != 0)
+        throw std::runtime_error("Result pipe closed");
+}
+
+struct Recipe {
+    std::string enabled;
+    int contrast, min_area, hair_length, damage_area;
+    cv::Mat reference_mask, color_reference;
+    double spot_mm = 0, hair_mm = 0, damage_mm2 = 0, delta_e = 5;
+
+    bool transmitted = false;
+    double stain_area_mm2 = 0;
+
+    bool has(char type) const { return enabled.find(type) != std::string::npos; }
+};
+
+static cv::Mat gray(const cv::Mat& image) {
+    if (image.empty() || image.depth() != CV_8U)
+        throw std::runtime_error("Expected a nonempty 8-bit image");
+    if (image.channels() == 1) return image;
+    cv::Mat output;
+    cv::cvtColor(image, output, image.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY);
+    return output;
+}
+
+static cv::Mat silhouette(const cv::Mat& image) {
+    cv::Mat mask;
+    cv::threshold(image, mask, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    const auto foreground = size_t(cv::countNonZero(mask));
+    if (!foreground || foreground == mask.total())
+        throw std::runtime_error("Damage detection needs a bright product against a dark background");
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    mask.setTo(0);
+    cv::drawContours(mask, contours, -1, cv::Scalar(255), cv::FILLED);
+    return mask;
+}
+
+static cv::Mat lab(const cv::Mat& image) {
+    if (image.empty() || image.depth() != CV_8U || (image.channels() != 3 && image.channels() != 4))
+        throw std::runtime_error("Color staining detection requires a color image");
+    cv::Mat bgr = image, linear, color;
+    if (image.channels() == 4) cv::cvtColor(image, bgr, cv::COLOR_BGRA2BGR);
+    bgr.convertTo(linear, CV_32F, 1.0 / 255);
+    cv::cvtColor(linear, color, cv::COLOR_BGR2Lab);
+    return color;
+}
+
+static Recipe recipe_from(char** args, char** physical = nullptr, double stain_area = 0) {
+    Recipe recipe{args[0], std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3]),
+                  std::stoi(args[4]), {}, {}};
+    recipe.stain_area_mm2 = stain_area;
+    if (physical) {
+        recipe.spot_mm = std::stod(physical[0]);
+        recipe.hair_mm = std::stod(physical[1]);
+        recipe.damage_mm2 = std::stod(physical[2]);
+        recipe.delta_e = std::stod(physical[3]);
+    }
+    if (args[5][0] && (recipe.has('d') || recipe.has('s'))) {
+        const auto reference = cv::imread(args[5], cv::IMREAD_UNCHANGED);
+        if (recipe.has('d')) recipe.reference_mask = silhouette(gray(reference));
+        if (recipe.has('s')) recipe.color_reference = lab(reference);
+    }
+    return recipe;
+}
+
+struct Fov {
+    double width = 0, height = 0;
+    bool valid() const { return width > 0 && height > 0 && std::isfinite(width) && std::isfinite(height); }
+};
+
+struct Placement {
+    double x = 0, y = 0;
+    int row = 0;
+    bool cumulative = false;
+    double frame_pitch = 0;
+};
+
+struct LocalImage {
+    cv::Mat pixels;
+    cv::Rect region;
+};
+
+static LocalImage crop_defect(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
+    const cv::Rect defect = box & cv::Rect(0, 0, image.cols, image.rows);
+    if (image.empty() || defect.empty()) throw std::runtime_error("Invalid defect region");
+    auto dimension = [&](int extent, int defect_size, double fov_mm) {
+        if (!fov.valid()) return std::min(extent, std::max(256, defect_size + 24));
+        return cvRound(std::clamp(extent * 50.0 / fov_mm, 1.0, double(extent)));
+    };
+    const int width = dimension(image.cols, defect.width, fov.width);
+    const int height = dimension(image.rows, defect.height, fov.height);
+    const cv::Rect region(
+        std::clamp(defect.x + defect.width / 2 - width / 2, 0, image.cols - width),
+        std::clamp(defect.y + defect.height / 2 - height / 2, 0, image.rows - height), width, height);
+    cv::Mat crop = image(region);
+    const int longest = std::max(crop.cols, crop.rows);
+    if (longest > 768) {
+        const double scale = 768.0 / longest;
+        cv::Mat reduced;
+        cv::resize(crop, reduced, {std::max(1, cvRound(crop.cols * scale)),
+                                   std::max(1, cvRound(crop.rows * scale))}, 0, 0, cv::INTER_AREA);
+        crop = reduced;
+    }
+    return {crop, region};
+}
+
+struct Defect {
+    const char* kind;
+    cv::Rect box;
+    int area;
+    double length, width;
+    cv::Mat crop;
+    cv::Rect region;
+    std::string filename;
+    double measure_mm = 0, delta_e = 0;
+};
+
+struct Inspection {
+    unsigned long index = 0;
+    uint64_t frame = 0;
+    uint64_t position_frame = 0;
+    cv::Size size;
+    Fov fov;
+    Placement placement;
+    std::optional<double> roll_y_mm;
+    double elapsed_ms = 0;
+    const char* sample_kind = nullptr;
+    std::vector<Defect> defects;
+    bool detect_error = false;
+    bool evidence_error = false;
+    size_t evidence_omitted = 0;
+};
+
+static void inspect(Inspection& result, const cv::Mat& image, const Recipe& recipe,
+                    const cv::Mat& tissue_roi = {}) {
+    const auto start = Clock::now();
+    const auto luma = gray(image);
+    const bool calibrated = result.fov.valid();
+    if (!calibrated && ((recipe.has('b') && recipe.spot_mm > 0) ||
+                        (recipe.has('h') && recipe.hair_mm > 0) ||
+                        (recipe.has('d') && recipe.damage_mm2 > 0) ||
+                        (recipe.has('s') && recipe.stain_area_mm2 > 0)))
+        throw std::runtime_error("Physical thresholds require calibrated FOV width and height");
+    const double x_mm = calibrated ? result.fov.width / image.cols : 0;
+    const double y_mm = calibrated ? result.fov.height / image.rows : 0;
+    if (recipe.has('d') && !recipe.transmitted && recipe.reference_mask.size() != luma.size())
+        throw std::runtime_error("Damage reference size differs from image size");
+    const cv::Mat observed = ((recipe.has('d') && !recipe.transmitted) || !tissue_roi.empty()) ? silhouette(luma) : cv::Mat{};
+    const cv::Mat& search_area = tissue_roi.empty() ? recipe.reference_mask : tissue_roi;
+    constexpr size_t crop_budget = 16 * 1024 * 1024;
+    size_t crop_bytes = 0;
+    auto record = [&](const char* kind, cv::Rect box, int area, double length, double width,
+                      double measured_mm = 0, double delta = 0) {
+        const auto local = crop_defect(image, box, result.fov);
+        Defect defect{kind, box, area, length, width, {}, local.region, {}, measured_mm, delta};
+        const auto& crop = local.pixels;
+        const size_t bytes = crop.total() * crop.elemSize();
+        if (bytes <= crop_budget - crop_bytes) {
+            defect.crop = crop.clone();
+            crop_bytes += bytes;
+        } else {
+            ++result.evidence_omitted;
+        }
+        result.defects.push_back(std::move(defect));
+    };
+    if (recipe.has('b') || recipe.has('h')) {
+        cv::Mat residual, mask;
+        const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {21, 21});
+        cv::morphologyEx(luma, residual, cv::MORPH_BLACKHAT, kernel);
+        cv::threshold(residual, mask, recipe.contrast, 255, cv::THRESH_BINARY);
+        if (!search_area.empty()) {
+            cv::Mat common, interior;
+            cv::bitwise_and(search_area, observed, common);
+            cv::erode(common, interior, kernel);
+            cv::bitwise_and(mask, interior, mask);
+        }
+        cv::morphologyEx(mask, mask, cv::MORPH_CLOSE,
+                         cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
+        cv::Mat labels, stats, centers;
+        const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
+        for (int i = 1; i < count; ++i) {
+            const int* row = stats.ptr<int>(i);
+            const cv::Rect box(row[0], row[1], row[2], row[3]);
+            const int area = row[cv::CC_STAT_AREA];
+            std::vector<cv::Point> points;
+            cv::findNonZero(labels(box) == i, points);
+            const auto rect = cv::minAreaRect(points);
+            const double length = std::max(rect.size.width, rect.size.height) + 1;
+            const double width = std::min(rect.size.width, rect.size.height) + 1;
+            if (length >= 4 * width && width <= 12 && recipe.has('h')) {
+                double measured = 0;
+                if (calibrated) {
+                    std::vector<cv::Point2f> physical;
+                    physical.reserve(points.size());
+                    for (const auto& point : points)
+                        physical.emplace_back(point.x * x_mm, point.y * y_mm);
+                    const auto dimensions = cv::minAreaRect(physical).size;
+                    measured = std::max(dimensions.width, dimensions.height);
+                }
+                if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : length >= recipe.hair_length)
+                    record("hair", box, area, length, width, measured);
+            } else if (length < 4 * width && (recipe.spot_mm > 0 || length <= 21) && recipe.has('b')) {
+                const double diameter = 2 * std::sqrt(area * x_mm * y_mm / CV_PI);
+                if (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : area >= recipe.min_area)
+                    record("black_spot", box, area, length, width, diameter);
+            }
+        }
+    }
+    if (recipe.has('d')) {
+        cv::Mat outside, missing, labels, stats, centers;
+        if (recipe.transmitted) {
+            missing = luma >= 245;
+        } else {
+            cv::bitwise_not(observed, outside);
+            cv::bitwise_and(outside, recipe.reference_mask, missing);
+        }
+        const int count = cv::connectedComponentsWithStats(missing, labels, stats, centers);
+        for (int i = 1; i < count; ++i) {
+            const int* row = stats.ptr<int>(i);
+            const double area = row[cv::CC_STAT_AREA] * x_mm * y_mm;
+            if (recipe.damage_mm2 > 0 ? area >= recipe.damage_mm2 : row[cv::CC_STAT_AREA] >= recipe.damage_area)
+                record("damage", {row[0], row[1], row[2], row[3]}, row[4], std::max(row[2], row[3]),
+                       std::min(row[2], row[3]), area);
+        }
+    }
+    if (recipe.has('s')) {
+        if (recipe.color_reference.size() != image.size())
+            throw std::runtime_error("Color reference size differs from image size");
+        const cv::Mat difference = lab(image) - recipe.color_reference;
+        cv::Mat delta(image.size(), CV_32F);
+        for (int y = 0; y < image.rows; ++y) {
+            const auto* diff = difference.ptr<cv::Vec3f>(y);
+            auto* row = delta.ptr<float>(y);
+            for (int x = 0; x < image.cols; ++x) {
+                const auto& v = diff[x];
+                const double chroma = v[1] * v[1] + v[2] * v[2];
+                row[x] = chroma > 0.25 * 0.25 ? std::sqrt(v.dot(v)) : 0;
+            }
+        }
+        cv::Mat mask = delta >= recipe.delta_e;
+        if (!search_area.empty()) cv::bitwise_and(mask, search_area, mask);
+        cv::Mat labels, stats, centers;
+        const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
+        for (int i = 1; i < count; ++i) {
+            const int* stats_row = stats.ptr<int>(i);
+            const cv::Rect box(stats_row[0], stats_row[1], stats_row[2], stats_row[3]);
+            const double area_mm2 = stats_row[cv::CC_STAT_AREA] * x_mm * y_mm;
+            if (area_mm2 < recipe.stain_area_mm2) continue;
+            double maximum;
+            cv::minMaxLoc(delta(box), nullptr, &maximum, nullptr, nullptr, labels(box) == i);
+            record("color_stain", box, stats_row[cv::CC_STAT_AREA], std::max(box.width, box.height),
+                   std::min(box.width, box.height), area_mm2, maximum);
+        }
+    }
+    result.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+static void write_inspection(Inspection& result, const fs::path& output) {
+    auto write = [&](const cv::Mat& image, const std::string& name) -> std::string {
+        const auto pending = output / (name + ".tmp.jpg");
+        try {
+            if (!cv::imwrite(pending.string(), image)) throw std::runtime_error("Cannot write inspection image");
+            fs::rename(pending, output / (name + ".jpg"));
+            return name + ".jpg";
+        } catch (const std::exception& error) {
+            result.evidence_error = true;
+            std::error_code ignored;
+            fs::remove(pending, ignored);
+            std::cerr << error.what() << '\n';
+            return {};
+        }
+    };
+    for (size_t i = 0; i < result.defects.size(); ++i) {
+        auto& defect = result.defects[i];
+        if (defect.crop.empty()) continue;
+        const std::string stem = std::to_string(result.index) + "-" + std::to_string(i);
+        cv::Mat marked;
+        if (defect.crop.channels() == 1) cv::cvtColor(defect.crop, marked, cv::COLOR_GRAY2BGR);
+        else if (defect.crop.channels() == 4) cv::cvtColor(defect.crop, marked, cv::COLOR_BGRA2BGR);
+        else marked = defect.crop.clone();
+        const auto overlap = defect.box & defect.region;
+        const double sx = double(marked.cols) / defect.region.width;
+        const double sy = double(marked.rows) / defect.region.height;
+        const cv::Rect box(cvRound((overlap.x - defect.region.x) * sx), cvRound((overlap.y - defect.region.y) * sy),
+                           std::max(1, cvRound(overlap.width * sx)), std::max(1, cvRound(overlap.height * sy)));
+        cv::rectangle(marked, box, cv::Scalar(35, 35, 235), 2);
+        defect.filename = write(marked, stem);
+    }
+}
+
+static void publish_inspection(const Inspection& result) {
+    const char* verdict = result.detect_error ? "INCOMPLETE" : (result.defects.empty() ? "OK" : "NG");
+    std::ostringstream json;
+    json << std::setprecision(10) << "{\"verdict\":\"" << verdict << "\",\"frame\":" << result.frame
+         << ",\"width\":" << result.size.width << ",\"height\":" << result.size.height
+         << ",\"elapsed_ms\":" << result.elapsed_ms;
+    if (result.placement.row) {
+        json << ",\"station_row\":" << result.placement.row
+             << ",\"position_scope\":\"" << (result.roll_y_mm ? "host_estimate" : result.placement.cumulative ?
+                 (result.placement.frame_pitch > 0 ? "shared_roll" :
+                  (result.sample_kind ? "simulation_session" : "continuous_session")) : "frame") << '"';
+    }
+    if (result.roll_y_mm)
+        json << ",\"roll_y_mm\":" << *result.roll_y_mm;
+    else if (result.placement.frame_pitch > 0)
+        json << ",\"roll_y_mm\":" << result.placement.y + result.position_frame * result.placement.frame_pitch;
+    if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
+    if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
+    if (result.evidence_error) json << ",\"evidence_error\":true";
+    if (result.evidence_omitted) json << ",\"evidence_omitted\":" << result.evidence_omitted;
+    json << ",\"defects\":[";
+    for (size_t i = 0; i < result.defects.size(); ++i) {
+        const auto& d = result.defects[i];
+        json << (i ? "," : "") << "{\"type\":\"" << d.kind << "\",\"x\":" << d.box.x
+             << ",\"y\":" << d.box.y << ",\"width\":" << d.box.width << ",\"height\":" << d.box.height
+             << ",\"area\":" << d.area << ",\"length_px\":" << d.length << ",\"width_px\":" << d.width
+             << ",\"image\":\"" << d.filename << '"';
+        if (d.delta_e > 0) json << ",\"delta_e\":" << d.delta_e;
+        if (d.measure_mm > 0) {
+            const std::string kind = d.kind;
+            const char* unit = (kind == "damage" || kind == "color_stain") ? "area_mm2" : (kind == "hair" ? "length_mm" : "diameter_mm");
+            json << ",\"" << unit << "\":" << d.measure_mm;
+        }
+        if (result.fov.valid()) {
+            const double x_scale = result.fov.width / result.size.width;
+            const double y_scale = result.fov.height / result.size.height;
+            const double x = (d.box.x + d.box.width / 2.0) * x_scale;
+            const double y = (d.box.y + d.box.height / 2.0) * y_scale;
+            json << ",\"center_mm\":[" << x << ',' << y << ']'
+                 << ",\"crop_mm\":[" << d.region.width * x_scale << ',' << d.region.height * y_scale << ']';
+            if (result.placement.row) {
+                json << ",\"cross_mm\":" << result.placement.x + x;
+                if (result.roll_y_mm)
+                    json << ",\"longitudinal_mm\":" << *result.roll_y_mm + y;
+                else if (result.placement.cumulative)
+                    json << ",\"longitudinal_mm\":"
+                         << result.placement.y + result.position_frame * (result.placement.frame_pitch > 0 ? result.placement.frame_pitch : result.fov.height) + y;
+            }
+        }
+        json << '}';
+    }
+    json << "]}";
+    send_result(json.str());
+}
+
+struct PipelineCounters {
+    std::atomic<uint64_t> received{0}, frame_gaps{0}, incomplete{0}, lost_packets{0}, sdk_errors{0};
+    std::atomic<uint64_t> pool_drops{0}, capture_drops{0}, convert_errors{0};
+    std::atomic<uint64_t> detected{0}, detection_errors{0}, writer_drops{0}, evidence_omitted{0};
+    std::atomic<uint64_t> output{0}, write_errors{0};
+};
+
+struct CapturedFrame {
+    std::shared_ptr<cv::Mat> image;
+    unsigned long index;
+    uint64_t frame;
+    const char* sample_kind;
+    uint64_t position_frame = 0;
+    std::optional<double> roll_y_mm = std::nullopt;
+};
+
+class Workers {
+public:
+    static constexpr size_t limit = 4;
+
+    template<class Work>
+    void resize(size_t count, Work work) {
+        if (count < 1 || count > limit) throw std::runtime_error("Invalid worker count");
+        for (size_t i = count; i < size_; ++i) slots_[i].retiring = true;
+        while (size_ > count) slots_[--size_].thread.join();
+        while (size_ < count) {
+            auto& slot = slots_[size_];
+            slot.retiring = false;
+            slot.thread = std::thread(work, size_, std::cref(slot.retiring));
+            ++size_;
+        }
+    }
+
+    void join() {
+        while (size_) slots_[--size_].thread.join();
+    }
+
+    void stop() {
+        for (auto& slot : slots_) slot.retiring = true;
+        join();
+    }
+
+    ~Workers() { stop(); }
+
+private:
+    struct Slot {
+        std::atomic_bool retiring{false};
+        std::thread thread;
+    };
+    std::array<Slot, limit> slots_;
+    size_t size_ = 0;
+};
+
+class Pipeline {
+public:
+    Pipeline(const Recipe& recipe, const fs::path& destination, Fov fov, cv::Mat mask = {}, Placement placement = {},
+             int detect_delay = 0, int write_delay = 0, int detectors = 1, int writers = 1)
+        : recipe_(recipe), destination_(destination), mask_(std::move(mask)), fov_(fov), placement_(placement),
+          detect_delay_(detect_delay), write_delay_(write_delay) {
+        resize(detectors, writers);
+    }
+
+    ~Pipeline() {
+        captures_.close();
+        detectors_.join();
+        results_.close();
+        writers_.join();
+        if (healthy()) {
+            try { metrics(); }
+            catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
+        }
+    }
+
+    void resize(int detectors, int writers) {
+        writers_.resize(writers, [this](size_t index, const auto& retiring) { write_jobs(index, retiring.get()); });
+        detectors_.resize(detectors, [this](size_t, const auto& retiring) { detect_frames(retiring.get()); });
+    }
+
+    PipelineCounters counters;
+
+    std::shared_ptr<cv::Mat> acquire() {
+        auto slot = pool_.acquire();
+        if (!slot) ++counters.pool_drops;
+        return slot;
+    }
+
+    void submit(CapturedFrame frame) {
+        if (!captures_.push(std::move(frame))) ++counters.capture_drops;
+    }
+
+    bool healthy() const { return !writer_failed_.load(); }
+
+private:
+    class Timings {
+    public:
+        void add(Clock::time_point start) {
+            std::lock_guard lock(mutex_);
+            values_[count_++ % values_.size()] =
+                std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        }
+
+        std::pair<double, double> percentiles() {
+            std::lock_guard lock(mutex_);
+            const auto size = std::min(count_, values_.size());
+            if (size == 0) return {};
+            auto ordered = values_;
+            std::sort(ordered.begin(), ordered.begin() + size);
+            return {ordered[(95 * size + 99) / 100 - 1], ordered[(99 * size + 99) / 100 - 1]};
+        }
+
+    private:
+        std::mutex mutex_;
+        std::array<double, 128> values_{};
+        size_t count_ = 0;
+    };
+
+    void detect_frames(const std::atomic_bool& retiring) {
+        CapturedFrame frame{};
+        while (!retiring.load()) {
+            const auto state = captures_.pop_for(frame, std::chrono::milliseconds(50));
+            if (state == BoundedQueue<CapturedFrame>::Read::closed) break;
+            if (state == BoundedQueue<CapturedFrame>::Read::timeout) continue;
+            Inspection result;
+            result.index = frame.index;
+            result.frame = frame.frame;
+            result.position_frame = frame.position_frame;
+            result.roll_y_mm = frame.roll_y_mm;
+            result.size = frame.image->size();
+            result.fov = fov_;
+            result.placement = placement_;
+            result.sample_kind = frame.sample_kind;
+            try {
+                const auto start = Clock::now();
+                if (detect_delay_) std::this_thread::sleep_for(std::chrono::milliseconds(detect_delay_));
+                inspect(result, *frame.image, recipe_, mask_);
+                detect_times_.add(start);
+                ++counters.detected;
+            } catch (const std::exception& error) {
+                std::cerr << error.what() << '\n';
+                result.defects.clear();
+                result.detect_error = true;
+                ++counters.detection_errors;
+            }
+            frame.image.reset();
+            counters.evidence_omitted += result.evidence_omitted;
+            if (!results_.push(std::move(result))) ++counters.writer_drops;
+        }
+    }
+
+    void metrics() {
+        const auto [capture_depth, capture_peak] = captures_.levels();
+        const auto [writer_depth, writer_peak] = results_.levels();
+        const auto [detect_p95, detect_p99] = detect_times_.percentiles();
+        const auto [write_p95, write_p99] = write_times_.percentiles();
+        std::ostringstream msg;
+        msg << "{\"event\":\"metrics\",\"metrics\":{"
+            << "\"sample_time_ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now().time_since_epoch()).count()
+            << ",\"received\":" << counters.received
+            << ",\"frame_gaps\":" << counters.frame_gaps
+            << ",\"incomplete\":" << counters.incomplete
+            << ",\"lost_packets\":" << counters.lost_packets
+            << ",\"sdk_errors\":" << counters.sdk_errors
+            << ",\"convert_errors\":" << counters.convert_errors
+            << ",\"pool_drops\":" << counters.pool_drops
+            << ",\"capture_drops\":" << counters.capture_drops
+            << ",\"detected\":" << counters.detected
+            << ",\"detection_errors\":" << counters.detection_errors
+            << ",\"writer_drops\":" << counters.writer_drops
+            << ",\"write_errors\":" << counters.write_errors
+            << ",\"evidence_omitted\":" << counters.evidence_omitted
+            << ",\"output\":" << counters.output
+            << ",\"frame_pool\":" << FramePool::capacity
+            << ",\"capture_depth\":" << capture_depth << ",\"capture_peak\":" << capture_peak
+            << ",\"writer_depth\":" << writer_depth << ",\"writer_peak\":" << writer_peak
+            << ",\"detect_p95_ms\":" << detect_p95 << ",\"detect_p99_ms\":" << detect_p99
+            << ",\"write_p95_ms\":" << write_p95 << ",\"write_p99_ms\":" << write_p99
+            << ",\"queue_limit\":" << queue_capacity << "}}";
+        send_result(msg.str());
+    }
+
+    void write_jobs(size_t index, const std::atomic_bool& retiring) {
+        try {
+            Inspection job;
+            auto next = Clock::now();
+            while (!retiring.load()) {
+                const auto state = results_.pop_for(job, std::chrono::milliseconds(50));
+                if (state == BoundedQueue<Inspection>::Read::closed) break;
+                if (state == BoundedQueue<Inspection>::Read::item) {
+                    const auto start = Clock::now();
+                    if (write_delay_) std::this_thread::sleep_for(std::chrono::milliseconds(write_delay_));
+                    write_inspection(job, destination_);
+                    write_times_.add(start);
+                    if (job.evidence_error) ++counters.write_errors;
+                    publish_inspection(job);
+                    ++counters.output;
+                    job = {};
+                }
+                if (index == 0 && Clock::now() >= next) {
+                    metrics();
+                    next = Clock::now() + std::chrono::seconds(1);
+                }
+            }
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            writer_failed_ = true;
+            results_.close();
+        }
+    }
+
+    static constexpr size_t queue_capacity = 4;
+    Recipe recipe_;
+    fs::path destination_;
+    cv::Mat mask_;
+    Fov fov_;
+    Placement placement_;
+    FramePool pool_;
+    BoundedQueue<CapturedFrame> captures_{queue_capacity};
+    BoundedQueue<Inspection> results_{queue_capacity};
+    std::atomic_bool writer_failed_{false};
+    int detect_delay_, write_delay_;
+    Timings detect_times_, write_times_;
+    Workers writers_, detectors_;
+};
+
+static std::array<cv::Mat, 3> tissue_samples(const cv::Mat& clean, const cv::Rect& paper, bool right) {
+    std::array<cv::Mat, 3> samples{clean, clean.clone(), clean.clone()};
+    cv::Mat& contaminated = samples[1];
+    const cv::Point spot(paper.x + paper.width * (right ? 2 : 1) / 4,
+                         paper.y + paper.height / (right ? 2 : 3));
+    cv::ellipse(contaminated, spot, {6, 5}, 24, 0, 360, cv::Scalar(47), cv::FILLED, cv::LINE_AA);
+    const int length = std::max(32, paper.width / 5);
+    const cv::Point hair(paper.x + paper.width / (right ? 4 : 2),
+                         paper.y + paper.height * (right ? 1 : 2) / 3);
+    std::vector<cv::Point> strand;
+    for (int x = 0; x <= length; ++x) {
+        const double progress = double(x) / length;
+        strand.emplace_back(hair.x + x, hair.y - x / 4 + cvRound(3 * std::sin(progress * CV_PI)));
+    }
+    cv::polylines(contaminated, strand, false, cv::Scalar(37), 2, cv::LINE_AA);
+
+    cv::Mat& torn = samples[2];
+    const int x = paper.x + 2 * paper.width / 3;
+    const int y = paper.y + paper.height;
+    const int span = std::max(14, paper.width / 8);
+    const int depth = std::max(9, paper.height / 9);
+    const std::vector<cv::Point> notch{{x - span/2, y + 2}, {x - span/3, y - depth/3},
+        {x - span/4, y - depth/2}, {x, y - depth}, {x + span/6, y - 2*depth/3},
+        {x + span/4, y - 3*depth/4}, {x + span/2, y + 2}};
+    cv::fillPoly(torn, std::vector<std::vector<cv::Point>>{notch}, cv::Scalar(std::min<int>(40, clean.at<uint8_t>(0, 0))));
+    return samples;
+}
+
+static cv::Mat stained_tissue(const cv::Mat& clean, const cv::Rect& paper) {
+    cv::Mat stain = clean.clone();
+    cv::Mat feather = cv::Mat::zeros(clean.size(), CV_8UC1);
+    cv::ellipse(feather, {paper.x + 3 * paper.width / 5, paper.y + paper.height / 2},
+                {std::max(4, paper.width / 30), std::max(4, paper.height / 34)}, 28, 0, 360,
+                cv::Scalar(255), cv::FILLED, cv::LINE_AA);
+    cv::GaussianBlur(feather, feather, {0, 0}, 2);
+    for (int y = 0; y < stain.rows; ++y) {
+        auto* row = stain.ptr<cv::Vec3b>(y);
+        const auto* mask = feather.ptr<uint8_t>(y);
+        for (int x = 0; x < stain.cols; ++x) {
+            const double weight = mask[x] / 255.0;
+            row[x][0] = cv::saturate_cast<uint8_t>(row[x][0] - 28 * weight);
+            row[x][1] = cv::saturate_cast<uint8_t>(row[x][1] - 13 * weight);
+            row[x][2] = cv::saturate_cast<uint8_t>(row[x][2] + 4 * weight);
+        }
+    }
+    return stain;
+}
+
+static void simulate_line(int width, int height, int line_rate, bool frame_trigger,
+                          const fs::path& output, const std::string& asset,
+                          const std::string& selection, Recipe recipe, Fov fov,
+                          const std::string& view = "full", Placement placement = {}) {
+    if (width < 128 || width > 4096 || height < 128 || height > 8192 ||
+        line_rate < 10 || line_rate > 100000)
+        throw std::runtime_error("Invalid virtual line dimensions or line rate");
+
+    cv::Mat clean = cv::imread(asset, cv::IMREAD_GRAYSCALE);
+    if (clean.empty()) throw std::runtime_error("Cannot read white tissue sample");
+    const bool split = view == "left" || view == "right";
+    cv::resize(clean, clean, {split ? 2 * width : width, height}, 0, 0, cv::INTER_AREA);
+    cv::GaussianBlur(clean, clean, {0, 0}, 0.9);
+    if (split) clean = clean(cv::Rect(view == "right" ? width : 0, 0, width, height)).clone();
+    const cv::Mat paper_mask = silhouette(clean);
+    const auto paper = cv::boundingRect(paper_mask);
+    std::vector<cv::Mat> samples;
+    std::vector<const char*> kinds;
+    if (view == "color") {
+        cv::Mat color;
+        cv::cvtColor(clean, color, cv::COLOR_GRAY2BGR);
+        samples = {color, stained_tissue(color, paper)};
+        kinds = {"clean", "stained"};
+        if (recipe.has('s') && recipe.color_reference.empty()) recipe.color_reference = lab(color);
+    } else {
+        const auto mono_samples = tissue_samples(clean, paper, view == "right");
+        samples.assign(mono_samples.begin(), mono_samples.end());
+        kinds = {"clean", "contaminated", "torn"};
+        if (recipe.has('d') && recipe.reference_mask.empty()) recipe.reference_mask = paper_mask;
+    }
+    const auto fixed = std::find(kinds.begin(), kinds.end(), selection);
+    if (selection != "cycle" && fixed == kinds.end()) throw std::runtime_error("Invalid white tissue sample");
+
+    send_result("{\"event\":\"ready\"}");
+    placement.cumulative = true;
+    Pipeline pipeline(recipe, output, fov, paper_mask, placement);
+    const int batch = std::clamp(line_rate / 200, 1, 64);
+    std::string command;
+    unsigned long index = 0;
+    while (!stopped && pipeline.healthy()) {
+        if (frame_trigger) {
+            if (!std::getline(std::cin, command) || stopped) break;
+            if (command != "trigger") continue;
+        }
+        const auto started = Clock::now();
+        const size_t sample = fixed == kinds.end() ? index % samples.size() : size_t(fixed - kinds.begin());
+        auto image = pipeline.acquire();
+        if (image) image->create(height, width, samples[sample].type());
+        for (int y = 0; y < height && !stopped; ++y) {
+            if (image) samples[sample].row(y).copyTo(image->row(y));
+            const int rows = y + 1;
+            if (rows % batch == 0 || rows == height) {
+                const std::chrono::duration<double> target(double(rows) / line_rate);
+                std::this_thread::sleep_until(started + std::chrono::duration_cast<Clock::duration>(target));
+            }
+        }
+        if (stopped) break;
+        ++index;
+        ++pipeline.counters.received;
+        if (image) pipeline.submit({std::move(image), index, index, kinds[sample], index - 1});
+    }
+}
+
+struct AreaSample {
+    int width, height, row, workcell;
+    double fps, speed;
+    Fov fov;
+    double origin_x, offset_y, pitch;
+    cv::Mat clean;
+
+    AreaSample(char** args, int cell_width)
+        : width(std::stoi(args[2])), height(std::stoi(args[3])), row(std::stoi(args[11])), workcell(cell_width),
+          fps(std::stod(args[4])), speed(std::stod(args[5])), fov{std::stod(args[7]), std::stod(args[8])},
+          origin_x(std::stod(args[9])), offset_y(std::stod(args[10])), pitch(speed / fps) {
+        if (!fov.valid() || width < 128 || height < 128 || width > (workcell == 3000 ? 16384 : 8192) || height > 4096 ||
+            !std::isfinite(fps) || fps <= 0 || fps > (workcell == 3000 ? 500 : 240) || !std::isfinite(speed) || speed <= 0)
+            throw std::runtime_error("Invalid virtual area geometry");
+
+        clean = cv::imread(args[1], cv::IMREAD_GRAYSCALE);
+        if (clean.empty()) throw std::runtime_error("Cannot read white tissue sample");
+        clean = clean(cv::Rect(clean.cols / 4, clean.rows / 4, clean.cols / 2, clean.rows / 2)).clone();
+        cv::resize(clean, clean, {width, height}, 0, 0, cv::INTER_LINEAR);
+        clean.convertTo(clean, CV_8U, 0.12, 193);
+        if (row == 2) cv::cvtColor(clean, clean, cv::COLOR_GRAY2BGR);
+    }
+
+    void draw_frame(cv::Mat& image, uint64_t index) const {
+        const double scale_x = width / fov.width, scale_y = height / fov.height;
+        clean.copyTo(image);
+        const double y0 = index * pitch - offset_y;
+        const double repeat = workcell == 3000 ? 3000 : 400;
+        auto draw = [&](double x, double phase, double rx, double ry, const cv::Scalar& value) {
+            if (x + rx <= origin_x || x - rx >= origin_x + fov.width) return;
+            for (double y = phase + std::max(0.0, std::ceil((y0 - ry - phase) / repeat)) * repeat;
+                 y < y0 + fov.height + ry; y += repeat) {
+                cv::ellipse(image, {cvRound((x - origin_x) * scale_x), cvRound((y - y0) * scale_y)},
+                            {std::max(1, cvRound(rx * scale_x)), std::max(1, cvRound(ry * scale_y))},
+                            0, 0, 360, value, cv::FILLED);
+            }
+        };
+        if (workcell == 3000) {
+            if (row == 2) {
+                for (int x = 500; x < workcell; x += 500)
+                    draw(x, 320 + x / 3, 2, 1.5, cv::Scalar(155, 199, 235));
+            } else {
+                for (int x = 375; x < workcell; x += 375) {
+                    draw(x, 80 + x / 3, 0.20, 0.20, cv::Scalar(30));
+                    draw(x + 100, 160 + x / 3, 0.08, 3.5, cv::Scalar(38));
+                    draw(x + 150, 240 + x / 3, 0.9, 0.85, cv::Scalar(255));
+                }
+            }
+        } else if (row == 2) {
+            draw(100, 320, 2, 1.5, cv::Scalar(155, 199, 235));
+        } else {
+            draw(150, 80, 0.20, 0.20, cv::Scalar(30));
+            draw(225, 160, 0.08, 3.5, cv::Scalar(38));
+            draw(74, 240, 0.9, 0.85, cv::Scalar(255));
+        }
+    }
+};
+
+static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads, int workcell) {
+    const fs::path output = args[0];
+    const auto epoch = Clock::time_point(std::chrono::milliseconds(std::stoll(args[6])));
+    const int drop_every = std::stoi(args[14]);
+    const AreaSample sample(args, workcell);
+    if (sample.row == 2) {
+        recipe.color_reference = lab(sample.clean);
+    } else {
+        recipe.transmitted = true;
+    }
+    const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1 / sample.fps));
+    Pipeline pipeline(recipe, output, sample.fov, {},
+                      {sample.origin_x, -sample.offset_y, sample.row, true, sample.pitch},
+                      std::stoi(args[12]), std::stoi(args[13]), threads[1], threads[2]);
+    BoundedQueue<uint64_t> pending(4);
+    Workers gatherers;
+    auto capture = [&](size_t, const auto& retiring) {
+        uint64_t k;
+        while (!retiring.get().load()) {
+            const auto state = pending.pop_for(k, std::chrono::milliseconds(50));
+            if (state == BoundedQueue<uint64_t>::Read::closed) break;
+            if (state == BoundedQueue<uint64_t>::Read::timeout) continue;
+            try {
+                ++pipeline.counters.received;
+                auto image = pipeline.acquire();
+                if (!image) continue;
+                sample.draw_frame(*image, k);
+                pipeline.submit({std::move(image), static_cast<unsigned long>(k + 1), k + 1, "area_roll", k});
+            } catch (const std::exception& error) {
+                ++pipeline.counters.convert_errors;
+                std::cerr << error.what() << '\n';
+            }
+        }
+    };
+    auto report = [&] {
+        send_result("{\"event\":\"threads\",\"counts\":[" + std::to_string(threads[0]) + "," +
+                    std::to_string(threads[1]) + "," + std::to_string(threads[2]) + "]}");
+    };
+    gatherers.resize(threads[0], capture);
+    send_result("{\"event\":\"ready\"}");
+    report();
+    std::string input;
+    auto poll_control = [&] {
+        pollfd descriptor{STDIN_FILENO, POLLIN, 0};
+        if (poll(&descriptor, 1, 50) <= 0) return true;
+        char buffer[256];
+        const auto length = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (length <= 0) return false;
+        input.append(buffer, length);
+        auto end = input.find('\n');
+        while (end != std::string::npos) {
+            std::istringstream command(input.substr(0, end));
+            input.erase(0, end + 1);
+            std::string action;
+            std::array<int, 3> requested{};
+            if (command >> action >> requested[0] >> requested[1] >> requested[2] && action == "threads"
+                && std::all_of(requested.begin(), requested.end(), [](int n) { return n >= 1 && n <= 4; })) {
+                gatherers.resize(requested[0], capture);
+                pipeline.resize(requested[1], requested[2]);
+                threads = requested;
+                report();
+            }
+            end = input.find('\n');
+        }
+        if (input.size() > 256) input.clear();
+        return true;
+    };
+    std::atomic_bool control_failed{false};
+    Workers controller;
+    controller.resize(1, [&](size_t, const auto& retiring) {
+        try {
+            while (!retiring.get().load() && poll_control()) {}
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            control_failed = true;
+        }
+    });
+    for (uint64_t k = 0; !stopped && !control_failed && pipeline.healthy(); ++k) {
+        const auto target = epoch + period * static_cast<int64_t>(k);
+        while (!stopped && !control_failed && Clock::now() < target)
+            std::this_thread::sleep_until(std::min(target, Clock::now() + std::chrono::milliseconds(50)));
+        if (stopped || control_failed) break;
+        if (Clock::now() - target >= period) {
+            const auto skipped = (Clock::now() - target) / period;
+            pipeline.counters.frame_gaps += skipped;
+            k += skipped - 1;
+            continue;
+        }
+        if (drop_every > 0 && (k + 1) % drop_every == 0) {
+            ++pipeline.counters.frame_gaps;
+            continue;
+        }
+        if (!pending.push(std::move(k))) ++pipeline.counters.frame_gaps;
+    }
+    controller.stop();
+    pending.close();
+    gatherers.join();
+}
+
+#ifdef WITH_MVS
+static void check(int code, const char* action) {
+    if (code != MV_OK) {
+        std::ostringstream message;
+        message << action << " (MVS 0x" << std::hex << static_cast<unsigned int>(code) << ")";
+        throw std::runtime_error(message.str());
+    }
+}
+
+struct Mvs {
+    Mvs() { check(MV_CC_Initialize(), "Initialize"); }
+    ~Mvs() { MV_CC_Finalize(); }
+};
+
+struct Camera {
+    void* handle = nullptr;
+    bool open = false, grabbing = false;
+    ~Camera() {
+        if (grabbing) MV_CC_StopGrabbing(handle);
+        if (open) MV_CC_CloseDevice(handle);
+        if (handle) MV_CC_DestroyHandle(handle);
+    }
+};
+
+template<size_t N>
+static std::string field(const unsigned char (&value)[N]) {
+    return {value, std::find(value, value + N, 0)};
+}
+
+struct Device {
+    std::string mode, serial, address, interface, model;
+};
+
+static Device identify(const MV_CC_DEVICE_INFO& info) {
+    if (info.nTLayerType == MV_GENTL_CXP_DEVICE) {
+        const auto& d = info.SpecialInfo.stCXPInfo;
+        return {"card", field(d.chSerialNumber), "", field(d.chInterfaceID), field(d.chModelName)};
+    }
+    if (info.nTLayerType == MV_GENTL_CAMERALINK_DEVICE) {
+        const auto& d = info.SpecialInfo.stCMLInfo;
+        return {"card", field(d.chSerialNumber), "", field(d.chInterfaceID), field(d.chModelName)};
+    }
+    const auto& d = info.SpecialInfo.stGigEInfo;
+    const unsigned ip = d.nCurrentIp;
+    return {"gige", field(d.chSerialNumber),
+            std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 255) + "." +
+            std::to_string((ip >> 8) & 255) + "." + std::to_string(ip & 255), "", field(d.chModelName)};
+}
+
+static std::string quote(const std::string& value) {
+    std::string result = "\"";
+    for (const unsigned char ch : value) {
+        if (ch == '"' || ch == '\\') result += '\\';
+        if (ch >= 32 && ch <= 126) result += char(ch);
+    }
+    return result + '"';
+}
+
+static void append_dimensions(std::ostream& result, MV_CC_DEVICE_INFO* device) {
+    Camera camera;
+    int status = MV_CC_CreateHandle(&camera.handle, device);
+    if (status == MV_OK) {
+        status = MV_CC_OpenDevice(camera.handle, MV_ACCESS_Monitor);
+        // Some virtual devices only implement the default access mode.
+        if (status != MV_OK && device->nTLayerType == MV_VIR_GIGE_DEVICE)
+            status = MV_CC_OpenDevice(camera.handle);
+    }
+    if (status != MV_OK) {
+        std::ostringstream error;
+        error << "MVS 0x" << std::hex << static_cast<unsigned>(status);
+        result << ",\"query_error\":" << quote(error.str());
+        return;
+    }
+    camera.open = true;
+    for (const auto& item : {std::pair{"Width", "width"}, std::pair{"Height", "height"},
+                            std::pair{"WidthMax", "width_max"}, std::pair{"HeightMax", "height_max"}}) {
+        MVCC_INTVALUE_EX value{};
+        if (MV_CC_GetIntValueEx(camera.handle, item.first, &value) == MV_OK && value.nCurValue > 0)
+            result << ",\"" << item.second << "\":" << value.nCurValue;
+    }
+}
+
+struct CameraScan {
+    std::string mode = "area";
+    int width = 0, height = 0, rate = 0;
+    Fov fov;
+    Placement placement;
+    double speed = 0;
+    long long epoch_ms = 0;
+    int detectors = 1, writers = 1;
+};
+
+static void configure_scan(void* handle, const CameraScan& scan) {
+    if (scan.mode == "area") {
+        if (scan.width > 0) check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
+        if (scan.height > 0) check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
+        check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Select continuous acquisition");
+        return;
+    }
+    check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
+    check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
+    if (scan.mode == "line_device") return;
+    if (scan.mode != "line_internal") throw std::runtime_error("Invalid camera scan configuration");
+    check(MV_CC_SetEnumValueByString(handle, "TriggerSelector", "LineStart"), "Select line trigger");
+    check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Use internal line clock");
+    if (MV_CC_SetEnumValueByString(handle, "TriggerSelector", "FrameBurstStart") == MV_OK ||
+        MV_CC_SetEnumValueByString(handle, "TriggerSelector", "FrameStart") == MV_OK)
+        check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Disable frame trigger");
+    bool enabled = false;
+    if (MV_CC_GetBoolValue(handle, "AcquisitionLineRateEnable", &enabled) == MV_OK && !enabled)
+        check(MV_CC_SetBoolValue(handle, "AcquisitionLineRateEnable", true), "Enable line rate");
+    if (MV_CC_SetFloatValue(handle, "AcquisitionLineRate", scan.rate) != MV_OK)
+        check(MV_CC_SetIntValueEx(handle, "AcquisitionLineRate", scan.rate), "Set internal line rate");
+}
+
+static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {}) {
+    const std::string mode = args[0], serial = args[1], address = args[2], interface = args[3];
+    const std::string pixel = args[4];
+    const fs::path output = args[5];
+    const auto fps = std::stof(args[6]);
+    const auto exposure = std::stof(args[7]);
+    const auto gain = std::stof(args[8]);
+    unsigned int types = MV_GIGE_DEVICE | MV_VIR_GIGE_DEVICE;
+    if (mode == "card") types = MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE;
+    if (mode == "discover") types |= MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE;
+    Mvs sdk;
+    MV_CC_DEVICE_INFO_LIST list{};
+    check(MV_CC_EnumDevices(types, &list), "Enumerate cameras");
+    MV_CC_DEVICE_INFO* selected = nullptr;
+    bool first = true;
+    std::ostringstream discovered;
+    if (mode == "discover") discovered << '[';
+    for (unsigned i = 0; i < list.nDeviceNum; ++i) {
+        auto* device = list.pDeviceInfo[i];
+        const auto id = identify(*device);
+        if (mode == "discover") {
+            discovered << (first ? "" : ",") << "{\"mode\":" << quote(id.mode) << ",\"serial\":" << quote(id.serial)
+                      << ",\"ip\":" << quote(id.address) << ",\"interface\":" << quote(id.interface)
+                       << ",\"model\":" << quote(id.model);
+            append_dimensions(discovered, device);
+            discovered << '}';
+            first = false;
+        } else if (id.mode == mode && (serial.empty() || id.serial == serial) &&
+                   (address.empty() || id.address == address) && (interface.empty() || id.interface == interface)) {
+            if (selected) throw std::runtime_error("More than one camera matches the binding");
+            selected = device;
+        }
+    }
+    if (mode == "discover") {
+        discovered << "]";
+        send_result(discovered.str());
+        return;
+    }
+    if (!selected) throw std::runtime_error("No camera matches the binding");
+    Camera camera;
+    check(MV_CC_CreateHandle(&camera.handle, selected), "Create camera handle");
+    check(MV_CC_OpenDevice(camera.handle), "Open camera");
+    camera.open = true;
+    configure_scan(camera.handle, scan);
+    if (pixel != "Auto") check(MV_CC_SetEnumValueByString(camera.handle, "PixelFormat", pixel.c_str()), "Set pixel format");
+    if (exposure > 0) {
+        check(MV_CC_SetEnumValueByString(camera.handle, "ExposureAuto", "Off"), "Disable auto exposure");
+        check(MV_CC_SetFloatValue(camera.handle, "ExposureTime", exposure), "Set exposure");
+    }
+    if (gain >= 0) {
+        check(MV_CC_SetEnumValueByString(camera.handle, "GainAuto", "Off"), "Disable auto gain");
+        check(MV_CC_SetFloatValue(camera.handle, "Gain", gain), "Set gain");
+    }
+    if (fps > 0 && scan.mode == "area") {
+        check(MV_CC_SetBoolValue(camera.handle, "AcquisitionFrameRateEnable", true), "Enable camera frame rate");
+        check(MV_CC_SetFloatValue(camera.handle, "AcquisitionFrameRate", fps), "Set camera frame rate");
+    }
+    check(MV_CC_StartGrabbing(camera.handle), "Start camera capture");
+    camera.grabbing = true;
+    send_result("{\"event\":\"ready\"}");
+    Pipeline pipeline(recipe, output, scan.fov, {}, scan.placement, 0, 0, scan.detectors, scan.writers);
+    send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(scan.detectors) + "," +
+                std::to_string(scan.writers) + "]}");
+    unsigned long index = 0;
+    uint64_t previous = 0, position_frame = 0;
+    while (!stopped && pipeline.healthy()) {
+        MV_FRAME_OUT frame{};
+        const int status = MV_CC_GetImageBuffer(camera.handle, &frame, 1000);
+        if (stopped) {
+            if (status == MV_OK) MV_CC_FreeImageBuffer(camera.handle, &frame);
+            break;
+        }
+        const auto received_at = Clock::now();
+        if (status != MV_OK) {
+            if (scan.mode != "area" && static_cast<unsigned>(status) == MV_E_NODATA) continue;
+            ++pipeline.counters.sdk_errors;
+            check(status, "Read camera frame");
+        }
+        ++pipeline.counters.received;
+        ++index;
+        std::shared_ptr<cv::Mat> image;
+        const auto info = frame.stFrameInfo;
+        const uint64_t frame_number = info.nFrameNum;
+        if (index > 1) {
+            uint64_t advance = 1;
+            if (frame_number > previous) advance = frame_number - previous;
+            else if (previous >= 0xf000 && previous <= 0xffff && frame_number < 0x1000)
+                advance = 0x10000 - previous + frame_number;
+            else if (previous >= 0xfffff000 && frame_number < 0x1000)
+                advance = 0x100000000ULL - previous + frame_number;
+            pipeline.counters.frame_gaps += advance - 1;
+            position_frame += advance;
+        }
+        previous = frame_number;
+        {
+            struct Release {
+                void* handle;
+                MV_FRAME_OUT& frame;
+                ~Release() { MV_CC_FreeImageBuffer(handle, &frame); }
+            } release{camera.handle, frame};
+            if (info.nLostPacket) {
+                ++pipeline.counters.incomplete;
+                pipeline.counters.lost_packets += info.nLostPacket;
+                continue;
+            }
+            const uint64_t source_size = info.nFrameLenEx ? info.nFrameLenEx : info.nFrameLen;
+            const auto size = uint64_t(info.nWidth) * info.nHeight;
+            if (!size || !frame.pBufAddr || source_size > std::numeric_limits<unsigned int>::max() ||
+                size > 40000000) {
+                ++pipeline.counters.convert_errors;
+                continue;
+            }
+            image = pipeline.acquire();
+            if (!image) continue;
+            const bool mono = info.enPixelType == PixelType_Gvsp_Mono8 && source_size == size;
+            try {
+                image->create(info.nHeight, info.nWidth, mono ? CV_8UC1 : CV_8UC3);
+                if (mono) {
+                    std::copy_n(frame.pBufAddr, size, image->data);
+                } else {
+                    MV_CC_PIXEL_CONVERT_PARAM_EX convert{};
+                    convert.nWidth = info.nWidth;
+                    convert.nHeight = info.nHeight;
+                    convert.enSrcPixelType = info.enPixelType;
+                    convert.pSrcData = frame.pBufAddr;
+                    convert.nSrcDataLen = source_size;
+                    convert.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
+                    convert.pDstBuffer = image->data;
+                    convert.nDstBufferSize = size * 3;
+                    check(MV_CC_ConvertPixelTypeEx(camera.handle, &convert), "Convert camera pixels");
+                    if (convert.nDstLen != size * 3) throw std::runtime_error("Unexpected converted frame length");
+                }
+            } catch (const std::exception& error) {
+                ++pipeline.counters.convert_errors;
+                std::cerr << error.what() << '\n';
+                continue;
+            }
+        }
+        std::optional<double> roll_y;
+        if (scan.mode == "area" && scan.speed > 0 && scan.fov.valid() && scan.placement.row) {
+            const auto origin = Clock::time_point(std::chrono::milliseconds(scan.epoch_ms));
+            roll_y = std::chrono::duration<double>(received_at - origin).count() * scan.speed - scan.placement.y;
+        }
+        pipeline.submit({std::move(image), index, frame_number, nullptr, position_frame, roll_y});
+    }
+}
+#endif
+
+int main(int argc, char** argv) {
+    const int output = dup(STDOUT_FILENO);
+    if (output < 0) return 1;
+    protocol = fdopen(output, "w");
+    // Some MVS builds print diagnostics to stdout, even for successful discovery.
+    if (!protocol || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+    std::signal(SIGTERM, [](int) { stopped = 1; });
+    std::signal(SIGINT, [](int) { stopped = 1; });
+    cv::setNumThreads(1);
+    try {
+        const std::string command = argc > 1 ? argv[1] : "";
+        if (command == "validate-reference" && argc == 3) {
+            gray(cv::imread(argv[2], cv::IMREAD_UNCHANGED));
+            send_result("{}");
+        } else if (command == "crop-evidence" && argc == 7) {
+            const cv::Mat image = cv::imread(argv[2], cv::IMREAD_COLOR);
+            const cv::Rect box(std::stoi(argv[3]), std::stoi(argv[4]),
+                               std::stoi(argv[5]), std::stoi(argv[6]));
+            std::vector<unsigned char> encoded;
+            if (!cv::imencode(".jpg", crop_defect(image, box).pixels, encoded) ||
+                std::fwrite(encoded.data(), 1, encoded.size(), protocol) != encoded.size() ||
+                std::fflush(protocol) != 0)
+                throw std::runtime_error("Cannot encode defect crop");
+        } else if (command == "virtual-area" && (argc == 27 || argc == 30 || argc == 31 || argc == 32)) {
+            const auto threads = argc >= 30 ? std::array{std::stoi(argv[27]), std::stoi(argv[28]), std::stoi(argv[29])}
+                                            : std::array{1, 1, 1};
+            simulate_area(argv + 2, recipe_from(argv + 17, argv + 23, argc == 32 ? std::stod(argv[31]) : 1),
+                          threads, argc >= 31 ? std::stoi(argv[30]) : 300);
+        } else if (command == "virtual-line" && (argc == 15 || argc == 17 || argc == 25 || argc == 26)) {
+            std::string trigger = argv[5];
+            if (trigger != "On" && trigger != "Off") throw std::runtime_error("Invalid trigger mode");
+            simulate_line(std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]),
+                          trigger == "On", argv[6], argv[7], argv[8], recipe_from(argv + 9, argc >= 25 ? argv + 17 : nullptr,
+                                      argc == 26 ? std::stod(argv[25]) : 0),
+                          argc >= 17 ? Fov{std::stod(argv[15]), std::stod(argv[16])} : Fov{},
+                          argc >= 25 ? argv[21] : "full",
+                          argc >= 25 ? Placement{std::stod(argv[22]), std::stod(argv[23]), std::stoi(argv[24])}
+                                     : Placement{});
+        } else if (command == "replay" && (argc == 10 || argc == 16 || argc == 17)) {
+            const auto image = cv::imread(argv[2], cv::IMREAD_UNCHANGED);
+            Inspection result;
+            result.index = result.frame = 1;
+            result.size = image.size();
+            if (argc >= 16) result.fov = {std::stod(argv[10]), std::stod(argv[11])};
+            inspect(result, image, recipe_from(argv + 4, argc >= 16 ? argv + 12 : nullptr,
+                                               argc == 17 ? std::stod(argv[16]) : 0));
+            write_inspection(result, argv[3]);
+            publish_inspection(result);
+#ifdef WITH_MVS
+        } else if (command == "discover" && argc == 2) {
+            std::string mode = "discover", zero = "0", empty;
+            char* args[] = {mode.data(), empty.data(), empty.data(), empty.data(), empty.data(),
+                            empty.data(), zero.data(), zero.data(), zero.data()};
+            capture(args, {});
+        } else if (command == "capture" && (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 35 || argc == 36)) {
+            CameraScan scan;
+            if (argc >= 23)
+                scan = {argv[17], std::stoi(argv[18]), std::stoi(argv[19]), std::stoi(argv[20]),
+                        {std::stod(argv[21]), std::stod(argv[22])}, {}};
+            if (argc >= 31)
+                scan.placement = {std::stod(argv[27]), std::stod(argv[28]), std::stoi(argv[29]),
+                                  std::stoi(argv[30]) != 0};
+            if (argc >= 35) {
+                scan.speed = std::stod(argv[31]);
+                scan.epoch_ms = std::stoll(argv[32]);
+                scan.detectors = std::stoi(argv[33]);
+                scan.writers = std::stoi(argv[34]);
+            }
+            const double stain_area = (argc == 32 || argc == 36) ? std::stod(argv[argc - 1]) :
+                                      (scan.speed > 0 && scan.fov.valid() ? 1 : 0);
+            capture(argv + 2, recipe_from(argv + 11, argc >= 31 ? argv + 23 : nullptr, stain_area), scan);
+#endif
+        } else {
+            throw std::runtime_error("Invalid command or engine built without MVS");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << std::endl;
+        return 1;
+    }
+}
