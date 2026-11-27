@@ -29,6 +29,7 @@ DATA = Path(os.getenv("INSPECTION_DATA", ROOT / "data")).resolve()
 ENGINE = Path(os.getenv("INSPECTION_ENGINE", ROOT / "build/inspection_engine")).resolve()
 MVS_VIRTUAL_CONFIG = Path("/var/tmp/VirtualCamera/VirtualCameraConfig.ini")
 MVS_START_TIMEOUT_SECONDS = 20
+MVS_SHUTDOWN_GRACE_SECONDS = 8
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -328,6 +329,7 @@ class CameraRun:
         self.camera_id, self.config, self.revision = camera_id, config, revision
         self.demo = demo
         self.mvs_batch = mvs_batch
+        self.shutdown_grace_seconds = MVS_SHUTDOWN_GRACE_SECONDS if mvs_batch else 3
         self.camera_number = camera_number
         self.requested_threads = demo[1].counts() if demo else None
         self.actual_threads = None
@@ -358,9 +360,12 @@ class CameraRun:
                 process.terminate()
                 if process.stdin is not None:
                     process.stdin.close()
-                timer = threading.Timer(3, process.kill)
-                timer.daemon = True
-                timer.start()
+                self.schedule_force_stop(process)
+
+    def schedule_force_stop(self, process):
+        timer = threading.Timer(self.shutdown_grace_seconds, process.kill)
+        timer.daemon = True
+        timer.start()
 
     def trigger(self):
         with self.control_lock:
@@ -458,7 +463,8 @@ class CameraRun:
                                 with self.control_lock:
                                     if not engine_ready.is_set() and not self.stop.is_set() and process.poll() is None:
                                         startup_timeout.set()
-                                        process.kill()
+                                        process.terminate()
+                                        self.schedule_force_stop(process)
 
                             startup_timer = threading.Timer(MVS_START_TIMEOUT_SECONDS, expire_startup,
                                                             args=(process, engine_ready, startup_timeout))
@@ -543,7 +549,7 @@ class CameraRun:
                             if process.poll() is None:
                                 process.terminate()
                                 try:
-                                    process.wait(timeout=3)
+                                    process.wait(timeout=self.shutdown_grace_seconds)
                                 except subprocess.TimeoutExpired:
                                     process.kill()
                             self.process = None

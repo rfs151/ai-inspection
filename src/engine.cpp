@@ -900,10 +900,19 @@ struct Mvs {
 struct Camera {
     void* handle = nullptr;
     bool open = false, grabbing = false;
-    ~Camera() {
-        if (grabbing) MV_CC_StopGrabbing(handle);
-        if (open) MV_CC_CloseDevice(handle);
-        if (handle) MV_CC_DestroyHandle(handle);
+    ~Camera() { close(); }
+
+    void close() {
+        if (!handle) return;
+        if (grabbing) report_close_status(MV_CC_StopGrabbing(handle), "Stop camera capture");
+        if (open) report_close_status(MV_CC_CloseDevice(handle), "Close camera");
+        report_close_status(MV_CC_DestroyHandle(handle), "Destroy camera handle");
+        handle = nullptr;
+    }
+
+private:
+    static void report_close_status(int code, const char* action) {
+        if (code != MV_OK) std::fprintf(stderr, "%s (MVS 0x%x)\n", action, static_cast<unsigned int>(code));
     }
 };
 
@@ -1099,6 +1108,11 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         capture_recipe.transmitted = true;
     bool needs_color_reference = virtual_device && capture_recipe.has('s') && capture_recipe.color_reference.empty();
     Pipeline pipeline(capture_recipe, output, scan.fov, {}, scan.placement, 0, 0, scan.detectors, scan.writers);
+    // Release the SDK connection before draining queued detections and evidence.
+    struct CloseBeforeDrain {
+        Camera& camera;
+        ~CloseBeforeDrain() { camera.close(); }
+    } close_before_drain{camera};
     send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(scan.detectors) + "," +
                 std::to_string(scan.writers) + "]}");
     unsigned long index = 0;
