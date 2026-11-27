@@ -1,5 +1,6 @@
 """Geometry and result aggregation for the tissue production-line simulations."""
 import math
+from collections import defaultdict
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -75,14 +76,14 @@ def plan(cfg):
                 input_mb_s=sum(c["input_mb_s"] for c in cameras))
 
 
-def roll_map(rows, cameras, merge=True):
+def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=()):
     events, gaps = [], []
     tracks = {c["number"]: [] for c in cameras}
     for result_id, result in rows:
         track = tracks.get(result["camera_number"])
         if track is None or "frame" not in result:
             continue
-        if result["verdict"] != "INCOMPLETE" and "roll_y_mm" in result:
+        if result_id not in evidence_only and result["verdict"] != "INCOMPLETE" and "roll_y_mm" in result:
             track.append(result)
         for index, defect in enumerate(result["defects"]):
             if "longitudinal_mm" in defect and defect["longitudinal_mm"] >= 0:
@@ -99,6 +100,8 @@ def roll_map(rows, cameras, merge=True):
                 break
             if item["type"] == candidate["type"] and abs(item["x"] - candidate["x"]) <= 1:
                 candidate["sources"].append(item)
+                if balance_defects and candidate["image"] is None:
+                    candidate["image"] = item["image"]
                 matched = True
                 break
         if not matched:
@@ -112,4 +115,14 @@ def roll_map(rows, cameras, merge=True):
             if end is not None and start > max(0, end) + 1e-4:
                 gaps.append(dict(camera_number=number, begin_mm=max(0, end), end_mm=start))
             end = start + camera["fov_height_mm"]
-    return {"defects": merged[-100:], "gaps": sorted(gaps, key=lambda gap: gap["end_mm"])[-100:]}
+    defects = merged[-100:]
+    if balance_defects and len(merged) > 100:
+        counts = defaultdict(int)
+        ranked = []
+        for item in reversed(merged):
+            key = item["camera_number"], item["type"]
+            ranked.append((counts[key], item))
+            counts[key] += 1
+        ranked.sort(key=lambda entry: entry[0])
+        defects = sorted((item for _, item in ranked[:100]), key=lambda item: item["y"])
+    return {"defects": defects, "gaps": sorted(gaps, key=lambda gap: gap["end_mm"])[-100:]}

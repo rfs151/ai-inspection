@@ -7,7 +7,11 @@ case "${1:-serve}" in
     cmake --build build --parallel
     ;;
   serve)
-    exec "${PYTHON:-python3}" -m uvicorn api.app:app --host "${HOST:-127.0.0.1}" --port "${PORT:-8100}"
+    python=python3
+    if [[ -x .venv/bin/python ]]; then
+      python=.venv/bin/python
+    fi
+    exec "${PYTHON:-$python}" -m uvicorn api.app:app --host "${HOST:-127.0.0.1}" --port "${PORT:-8100}" --no-access-log
     ;;
   *) echo "用法：$0 build | serve" >&2; exit 1 ;;
 esac

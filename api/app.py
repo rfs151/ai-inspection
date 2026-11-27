@@ -2,16 +2,17 @@
 import asyncio
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Literal
@@ -26,6 +27,8 @@ from .demo import DemoConfig, DemoThreads, plan, roll_map
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv("INSPECTION_DATA", ROOT / "data")).resolve()
 ENGINE = Path(os.getenv("INSPECTION_ENGINE", ROOT / "build/inspection_engine")).resolve()
+MVS_VIRTUAL_CONFIG = Path("/var/tmp/VirtualCamera/VirtualCameraConfig.ini")
+MVS_START_TIMEOUT_SECONDS = 20
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -35,11 +38,7 @@ PIXEL_FORMATS = Literal["Auto", "Mono8", "BayerRG8", "BayerBG8", "BayerGR8", "Ba
                         "RGB8", "BGR8", "RGB8Packed", "BGR8Packed"]
 
 
-class Recipe(BaseModel):
-    black_spot: bool = True
-    hair: bool = True
-    damage: bool = False
-    color_stain: bool = False
+class RecipeParameters(BaseModel):
     spot_mm: float = Field(default=0, ge=0, le=100)
     hair_mm: float = Field(default=0, ge=0, le=10000)
     damage_mm2: float = Field(default=0, ge=0, le=1000000)
@@ -52,6 +51,13 @@ class Recipe(BaseModel):
     reference: str = ""
 
 
+class Recipe(RecipeParameters):
+    black_spot: bool = True
+    hair: bool = True
+    damage: bool = False
+    color_stain: bool = False
+
+
 class CameraEnable(BaseModel):
     enabled: bool
 
@@ -60,18 +66,37 @@ class LayoutGeometry(BaseModel):
     web_width_mm: float = Field(default=300, gt=0, le=100000)
     overlap_mm: float = Field(default=2, ge=0, le=1000)
     overlap_percent: float = Field(default=10, ge=0, le=75)
-    color_offset_mm: float = Field(default=300, ge=0, le=10000)
+
+
+class CameraLayoutRow(BaseModel):
+    sensor_mode: Literal["mono", "color"] = "mono"
+    offset_mm: float = Field(default=0, ge=0, le=10000)
+    cameras: list[str | None] = Field(default_factory=lambda: [None], min_length=1, max_length=99)
 
 
 class CameraLayout(LayoutGeometry):
     name: str = Field(min_length=1, max_length=80)
-    profile: Literal["three", "seven"]
-    cameras: list[str | None]
+    rows: list[CameraLayoutRow] = Field(default_factory=lambda: [CameraLayoutRow()], min_length=1, max_length=99)
 
     def __init__(self, **values):
-        if values.get("profile") == "seven":
-            values = {"web_width_mm": 3000, "overlap_mm": 20, "overlap_percent": 0, **values}
+        profile = values.get("profile")
+        if "rows" not in values and profile in ("three", "seven"):
+            mono, color = (2, 1) if profile == "three" else (4, 3)
+            cameras = values.get("cameras") or []
+            if len(cameras) != mono + color:
+                cameras = (cameras + [None] * (mono + color))[:mono + color]
+            if profile == "seven":
+                values = {"web_width_mm": 3000, "overlap_mm": 20, "overlap_percent": 0, **values}
+            values["rows"] = [
+                {"sensor_mode": "mono", "cameras": cameras[:mono]},
+                {"sensor_mode": "color", "cameras": cameras[mono:],
+                 "offset_mm": values.get("color_offset_mm", 300)},
+            ]
         super().__init__(**values)
+
+    @property
+    def cameras(self):
+        return [camera_id for row in self.rows for camera_id in row.cameras]
 
 
 class CameraLayoutSelection(BaseModel):
@@ -80,8 +105,8 @@ class CameraLayoutSelection(BaseModel):
 
 class MvsWorkcellSettings(BaseModel):
     speed_m_min: float = Field(default=15, gt=0, le=300)
-    overlap_percent: float = Field(default=10, ge=0, le=75)
-    use_planned_fps: bool = False
+    area_fps_mode: Literal["camera", "custom"] = "camera"
+    custom_fps: float | None = Field(default=None, ge=0.1, le=240)
     detect_threads: int = Field(default=1, ge=1, le=4)
     writer_threads: int = Field(default=1, ge=1, le=4)
 
@@ -95,11 +120,34 @@ class MvsBatch:
     id: str
     epoch_ms: int
     settings: MvsWorkcellSettings
+    paper_changes: list[tuple[int, str]] = field(default_factory=list)
+
+    @property
+    def current_roll(self):
+        return self.paper_changes[-1][1] if self.paper_changes else self.id
+
+    def tag_result(self, result, config):
+        captured_at = result.pop("captured_at_ms", None)
+        if captured_at is None:
+            captured_at = time.monotonic_ns() // 1_000_000
+        for epoch, roll_id in reversed(self.paper_changes):
+            if captured_at < epoch:
+                continue
+            result["mvs_batch"] = roll_id
+            if result.get("position_scope") in ("host_estimate", "continuous_session"):
+                y = (captured_at - epoch) * self.settings.speed_mm_s / 1000 - config.position_y_mm
+                result["roll_y_mm"] = y
+                result["position_scope"] = "host_estimate"
+                for defect in result["defects"]:
+                    if "longitudinal_mm" in defect:
+                        defect["longitudinal_mm"] = y + defect["center_mm"][1]
+            break
 
 
 class CameraConfig(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     mode: Literal["gige", "card", "virtual_line"]
+    mvs_demo_slot: int | None = Field(default=None, ge=1, le=3)
     area_width: int = Field(default=0, ge=0, le=32768)
     area_height: int = Field(default=0, ge=0, le=32768)
     line_width: int = Field(default=1024, ge=128, le=4096)
@@ -241,15 +289,23 @@ result_write_lock = threading.Lock()
 
 
 def save_result(camera_id, camera_name, revision, recipe, run_id, result):
+    return save_results(camera_id, camera_name, revision, recipe, run_id, [result])[0]
+
+
+def save_results(camera_id, camera_name, revision, recipe, run_id, results):
     with result_write_lock, closing(connect_db()) as db, db:
-        db.execute("UPDATE result_sequence SET last_id = last_id + 1 WHERE id = 1")
-        result_id = db.execute("SELECT last_id FROM result_sequence WHERE id = 1").fetchone()[0]
-        db.execute("""
+        db.execute("UPDATE result_sequence SET last_id = last_id + ? WHERE id = 1", (len(results),))
+        last_id = db.execute("SELECT last_id FROM result_sequence WHERE id = 1").fetchone()[0]
+        first_id = last_id - len(results) + 1
+        recipe_json = json.dumps(recipe.dict())
+        db.executemany("""
             INSERT INTO inspections(id, camera_id, camera_name, created_at, verdict, run_id, revision, recipe, result)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (result_id, camera_id, camera_name, now(), result["verdict"], run_id, revision,
-              json.dumps(recipe.dict()), json.dumps(result)))
-        return result_row(db.execute(f"SELECT {RESULT_FIELDS} FROM inspections WHERE id=?", (result_id,)).fetchone())
+        """, ((result_id, camera_id, camera_name, now(), result["verdict"], run_id, revision,
+               recipe_json, json.dumps(result)) for result_id, result in enumerate(results, first_id)))
+        rows = db.execute(f"SELECT {RESULT_FIELDS} FROM inspections WHERE id BETWEEN ? AND ? ORDER BY id",
+                          (first_id, last_id))
+        return [result_row(row) for row in rows]
 
 
 def engine_command(args, timeout):
@@ -284,6 +340,7 @@ class CameraRun:
         self.control_lock = threading.Lock()
         self.state = "connecting"
         self.error = ""
+        self.access_blocked = False
         self.frame = None
         self.frame_size = None
         self.latest_ng = None
@@ -347,7 +404,7 @@ class CameraRun:
     def run(self):
         cfg = self.config
         virtual = cfg.mode == "virtual_line"
-        args = recipe_args(cfg.recipe, virtual or self.demo is not None)
+        args = recipe_args(cfg.recipe, virtual or self.demo is not None or cfg.mvs_demo_slot is not None)
         triggered = virtual and cfg.trigger_mode == "On"
         scan = "line_" + cfg.line_clock if cfg.scan_type == "line" else "area"
         width_mm, height_mm = effective_fov(cfg)
@@ -357,6 +414,7 @@ class CameraRun:
         while not self.stop.is_set():
             run_id = uuid4().hex
             path = DATA / "runs" / run_id
+            access_error = None
             previous_metrics = {}
             previous_sample = None
             previous_counts = None
@@ -365,7 +423,8 @@ class CameraRun:
             self.metrics = {}
             try:
                 path.mkdir()
-                command = ["capture", cfg.mode, cfg.serial, cfg.ip, cfg.interface, cfg.pixel_format,
+                mode = "virtual-gige" if cfg.mvs_demo_slot else cfg.mode
+                command = ["capture", mode, cfg.serial, cfg.ip, cfg.interface, cfg.pixel_format,
                            str(path), str(cfg.fps), str(cfg.exposure_us), str(cfg.gain), *args,
                            scan, str(cfg.line_width if scan != "area" else cfg.area_width),
                            str(cfg.line_height if scan != "area" else cfg.area_height), str(cfg.line_rate), *fov, *thresholds,
@@ -391,9 +450,42 @@ class CameraRun:
                             self.process = process
                             if self.demo and self.requested_threads != initial_threads and not self.stop.is_set():
                                 self.send_threads()
+                        startup_timeout = threading.Event()
+                        engine_ready = threading.Event()
+                        startup_timer = None
+                        if self.mvs_batch:
+                            def expire_startup(process, engine_ready, startup_timeout):
+                                with self.control_lock:
+                                    if not engine_ready.is_set() and not self.stop.is_set() and process.poll() is None:
+                                        startup_timeout.set()
+                                        process.kill()
+
+                            startup_timer = threading.Timer(MVS_START_TIMEOUT_SECONDS, expire_startup,
+                                                            args=(process, engine_ready, startup_timeout))
+                            startup_timer.daemon = True
+                            startup_timer.start()
                         try:
                             if self.stop.is_set():
                                 break
+                            pending_results = []
+
+                            def show_saved(saved):
+                                self.db_saved += 1
+                                if self.demo and saved["verdict"] == "NG" and (
+                                        self.latest_ng is None or saved["frame"] >= self.latest_ng["frame"]):
+                                    image = next((d["image"] for d in saved["defects"] if d.get("image")), None)
+                                    if image:
+                                        self.latest_ng = {"id": saved["id"], "frame": saved["frame"], "image": image}
+
+                            def record(result):
+                                if self.mvs_batch:
+                                    self.mvs_batch.tag_result(result, cfg)
+                                if self.demo and self.stop.is_set():
+                                    pending_results.append(result)
+                                else:
+                                    show_saved(save_result(self.camera_id, cfg.name, self.revision, cfg.recipe,
+                                                           run_id, result))
+
                             for line in process.stdout:
                                 result = json.loads(line)
                                 if result.get("event") == "metrics":
@@ -412,30 +504,27 @@ class CameraRun:
                                               for key in LOSS_COUNTERS
                                               if metrics.get(key, 0) > previous_metrics.get(key, 0)}
                                     if losses:
-                                        save_result(self.camera_id, cfg.name, self.revision, cfg.recipe, run_id,
-                                                    {"verdict": "INCOMPLETE", "reason": "pipeline_loss",
-                                                     "missing_frames": sum(losses.values()),
-                                                     "losses": losses, "defects": [],
-                                                     **self.run_metadata()})
-                                        self.db_saved += 1
+                                        record({"verdict": "INCOMPLETE", "reason": "pipeline_loss",
+                                                "missing_frames": sum(losses.values()),
+                                                "losses": losses, "defects": [],
+                                                **self.run_metadata()})
                                     previous_metrics = metrics
                                     continue
                                 if result.get("event") == "threads":
                                     self.actual_threads = result["counts"]
                                     continue
+                                if result.get("event"):
+                                    continue
                                 if result.get("event") == "ready":
                                     with self.control_lock:
+                                        engine_ready.set()
+                                        if startup_timer:
+                                            startup_timer.cancel()
                                         self.state = "waiting_trigger" if triggered else "capturing"
                                         self.error = ""
                                     continue
                                 result.update(self.run_metadata())
-                                saved = save_result(self.camera_id, cfg.name, self.revision, cfg.recipe, run_id, result)
-                                if self.demo and saved["verdict"] == "NG" and (
-                                        self.latest_ng is None or saved["frame"] >= self.latest_ng["frame"]):
-                                    image = next((d["image"] for d in saved["defects"] if d.get("image")), None)
-                                    if image:
-                                        self.latest_ng = {"id": saved["id"], "frame": saved["frame"], "image": image}
-                                self.db_saved += 1
+                                record(result)
                                 if self.frame is None or result["frame"] >= self.frame:
                                     self.frame = result["frame"]
                                 self.frame_size = (result["width"], result["height"])
@@ -443,7 +532,14 @@ class CameraRun:
                                     if not self.stop.is_set():
                                         self.state = "waiting_trigger" if triggered else "capturing"
                                         self.error = ""
+                            if pending_results:
+                                saved_results = save_results(self.camera_id, cfg.name, self.revision, cfg.recipe,
+                                                             run_id, pending_results)
+                                for saved in saved_results:
+                                    show_saved(saved)
                         finally:
+                            if startup_timer:
+                                startup_timer.cancel()
                             if process.poll() is None:
                                 process.terminate()
                                 try:
@@ -453,19 +549,33 @@ class CameraRun:
                             self.process = None
                     log.seek(0)
                     if not self.stop.is_set():
-                        raise RuntimeError(log.read()[-700:].strip() or "采集进程已退出")
+                        detail = log.read()[-700:].strip()
+                        if self.mvs_batch:
+                            access = re.search(r"^Open camera \(MVS (0x80000203|0x80000204|0x80000047)\)$",
+                                               detail, flags=re.MULTILINE)
+                            if access:
+                                access_error = (f"MVS {access[1]}：相机无法以独占模式打开。"
+                                                "请检查 MVS 客户端或其他采集程序是否仍连接相机，并断开后重试。")
+                        if startup_timeout.is_set():
+                            raise RuntimeError("MVS 启动超时：SDK 未完成打开设备或开始采集" + (" · " + detail if detail else ""))
+                        raise RuntimeError(detail or "采集进程已退出")
             except Exception as exc:
                 if isinstance(exc, sqlite3.Error):
                     self.db_errors += 1
                 if self.stop.is_set():
                     break
-                self.state, self.error = "reconnecting", str(exc)
+                self.access_blocked = access_error is not None
+                self.state, self.error = "reconnecting", access_error or str(exc)
                 try:
-                    save_result(self.camera_id, cfg.name, self.revision, cfg.recipe, run_id,
-                                {"verdict": "INCOMPLETE", "reason": self.error, "defects": [], **self.run_metadata()})
+                    result = {"verdict": "INCOMPLETE", "reason": self.error, "defects": [], **self.run_metadata()}
+                    if self.mvs_batch:
+                        self.mvs_batch.tag_result(result, cfg)
+                    save_result(self.camera_id, cfg.name, self.revision, cfg.recipe, run_id, result)
                 except sqlite3.Error:
                     LOG.exception("Cannot persist camera error")
                 self.frame = None
+                if self.access_blocked:
+                    break
                 self.stop.wait(3)
         self.state = "stopped"
 
@@ -478,7 +588,12 @@ class CameraRun:
         return {"roll_id": roll_id, "camera_number": camera["number"], "workcell": settings.workcell}
 
     def public(self):
-        return {"state": self.state, "error": self.error, "frame": self.frame,
+        state = self.state
+        if not self.thread.is_alive():
+            state = "stopped"
+        elif (self.demo or self.mvs_batch) and self.stop.is_set():
+            state = "stopping"
+        return {"state": state, "error": self.error, "access_blocked": self.access_blocked, "frame": self.frame,
                 "frame_size": self.frame_size, "metrics": self.metrics, "actual_fps": self.actual_fps,
                 "command_fps": self.config.fps,
                 "threads": self.actual_threads, "actual_detect_fps": self.actual_detect_fps,
@@ -520,6 +635,89 @@ app = FastAPI(title="ai-inspection", lifespan=lifespan)
 @app.post("/api/demo/plan")
 def demo_plan(settings: DemoConfig):
     return plan(settings)
+
+
+def virtual_dimension(device, axis, target):
+    minimum, maximum, step = (device.get(f"{axis}_{suffix}") for suffix in ("min", "limit", "step"))
+    if minimum is None or maximum is None or maximum < minimum:
+        raise HTTPException(422, f"无法读取虚拟相机 {device['serial']} 的分辨率范围")
+    step = max(1, step or 1)
+    index = min(round((target - minimum) / step), (maximum - minimum) // step)
+    return minimum + max(0, index) * step
+
+
+@app.put("/api/demo/mvs-cameras")
+def sync_demo_mvs(settings: DemoConfig):
+    if settings.workcell != 300 or settings.profile != "three":
+        raise HTTPException(422, "请选择 300 mm 仿真工位的三路预设")
+    geometry = plan(settings)
+    with jobs_lock, closing(connect_db()) as db, db:
+        require_idle_mvs()
+        devices = {d["serial"]: d for d in engine_command(["discover"], 20)
+                   if d["mode"] == "gige" and d.get("mvs_virtual") and d["serial"]}
+        rows = {row["id"]: CameraConfig.parse_raw(row["config"]) for row in hardware_rows(db)}
+        bound = {cfg.serial: (camera_id, cfg) for camera_id, cfg in rows.items() if cfg.mode == "gige" and cfg.serial}
+        slots = {cfg.mvs_demo_slot: cfg.serial for _, cfg in bound.values() if cfg.mvs_demo_slot}
+        selections = {}
+        for camera in reversed(geometry["cameras"]):
+            slot = camera["number"]
+            color = camera["row"] == 2
+            candidates = [serial for serial, device in sorted(devices.items())
+                          if serial not in selections.values() and
+                          ((any(p != "Mono8" for p in device.get("pixel_formats", []))) if color
+                           else ("Mono8" in device.get("pixel_formats", [])))]
+            serial = slots.get(slot)
+            if serial and serial not in candidates:
+                raise HTTPException(409, f"已同步的虚拟相机 {serial} 当前不可用")
+            if not serial:
+                candidates = [s for s in candidates if s not in slots.values()]
+                if not candidates:
+                    raise HTTPException(409, "需要可用的两台 Mono8 和一台彩色 MVS 虚拟 GigE 相机")
+                serial = candidates[0]
+            selections[slot] = serial
+        # Assign newly discovered monochrome cameras in serial order from left to right.
+        if not (slots.keys() & {1, 2}):
+            selections[1], selections[2] = sorted((selections[1], selections[2]))
+        synced = []
+        changed_scan_types = []
+        for camera in geometry["cameras"]:
+            slot = camera["number"]
+            serial = selections[slot]
+            device = devices[serial]
+            mono = camera["row"] == 1
+            camera_id, previous = bound.get(serial, (uuid4().hex, None))
+            recipe = previous.recipe if previous and previous.mvs_demo_slot else Recipe(
+                black_spot=mono, hair=mono, damage=mono, color_stain=not mono,
+                spot_mm=.2, hair_mm=5, damage_mm2=1, delta_e=5, stain_area_mm2=1, contrast=35)
+            config = CameraConfig(
+                name=f"MVS 虚拟面阵 · {camera['name']}", mode="gige", serial=serial, mvs_demo_slot=slot,
+                area_width=virtual_dimension(device, "width", camera["width"]),
+                area_height=virtual_dimension(device, "height", camera["height"]),
+                pixel_format="Mono8" if mono else next(p for p in device["pixel_formats"] if p != "Mono8"),
+                sensor_mode="mono" if mono else "color", fps=camera["fps"],
+                fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"],
+                station_row=camera["row"], position_x_mm=camera["x_mm"], position_y_mm=camera["offset_mm"],
+                recipe=recipe,
+            )
+            validate_camera(config)
+            if previous:
+                if previous.scan_type != config.scan_type:
+                    changed_scan_types.append(camera_id)
+                db.execute("UPDATE cameras SET config=?, revision=revision+1, enabled=1 WHERE id=?",
+                           (config.json(), camera_id))
+            else:
+                db.execute("""INSERT INTO cameras(id, config, revision, enabled, camera_number)
+                              SELECT ?, ?, 1, 1, COALESCE(MAX(camera_number), 0) + 1 FROM cameras""",
+                           (camera_id, config.json()))
+            synced.append(public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone()))
+        for camera_id in changed_scan_types:
+            require_layout_scan_compatibility(db, camera_id, "area")
+        workcell = mvs_settings(db).copy(update={key: getattr(settings, key) for key in
+                                                 ("speed_m_min", "detect_threads", "writer_threads")})
+        db.execute("""INSERT INTO mvs_workcell(id, config) VALUES(1, ?)
+                      ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (workcell.json(),))
+        layout = load_layout(db)
+    return {"cameras": synced, "layout": layout}
 
 
 @app.post("/api/demo/start")
@@ -585,6 +783,7 @@ def demo_status(workcell: int | None = None):
                 "cameras": [], "defects": [], "gaps": []}
     cameras = [{**worker.demo[0], **worker.public(), "latest_ng": worker.latest_ng} for worker in workers]
     evidence_ids = [c["latest_ng"]["id"] for c in cameras if c["latest_ng"]]
+    missing_ids = set()
     with closing(connect_db()) as db:
         existing = set()
         if evidence_ids:
@@ -594,12 +793,22 @@ def demo_status(workcell: int | None = None):
         recent = db.execute("""SELECT id, result FROM inspections
             WHERE camera_id LIKE 'demo-%' AND json_extract(result, '$.roll_id') = ?
             ORDER BY id DESC LIMIT 3000""", (roll_id,)).fetchall()
+        if settings.workcell == 300 and evidence_ids:
+            recent_ids = {row["id"] for row in recent}
+            missing_ids = existing - recent_ids
+            if missing_ids:
+                placeholders = ",".join("?" for _ in missing_ids)
+                recent.extend(db.execute(f"SELECT id, result FROM inspections WHERE id IN ({placeholders})",
+                                         tuple(missing_ids)))
     for camera in cameras:
         candidate = camera["latest_ng"]
         if candidate and candidate["id"] not in existing:
             camera["latest_ng"] = None
-    mapped = roll_map(((r["id"], json.loads(r["result"])) for r in recent), cameras)
-    return {"active": any(w.thread.is_alive() for w in workers), "roll_id": roll_id,
+    mapped = roll_map(((r["id"], json.loads(r["result"])) for r in recent), cameras,
+                      balance_defects=settings.workcell == 300, evidence_only=missing_ids)
+    active_workers = [w for w in workers if w.thread.is_alive()]
+    return {"active": bool(active_workers), "roll_id": roll_id,
+            "stopping": any(w.stop.is_set() for w in active_workers),
             "settings": settings.dict(), "requested_threads": workers[0].requested_threads,
             "cameras": cameras, **mapped}
 
@@ -646,9 +855,7 @@ def device_matches(device, camera):
 @app.get("/api/devices/discovered")
 def discover():
     with jobs_lock, closing(connect_db()) as db:
-        rows = list(db.execute("SELECT * FROM cameras"))
-        registered = [public_camera(row) for row in rows if not row["archived"]]
-        archived = [json.loads(row["config"]) for row in rows if row["archived"]]
+        registered = [public_camera(row) for row in db.execute("SELECT * FROM cameras WHERE archived=0")]
     virtual = [{
         "mode": "virtual_line", "scan_type": "line", "model": camera["name"], "serial": "", "ip": "",
         "interface": "", "camera_id": camera["id"], "camera_number": camera["camera_number"],
@@ -667,11 +874,6 @@ def discover():
     devices = list(virtual)
     for device in hardware:
         matching = next((camera for camera in registered if device_matches(device, camera)), None)
-        if not matching and any(
-            old["mode"] == device["mode"] and old.get("serial") and old["serial"] == device["serial"]
-            for old in archived
-        ):
-            continue
         if matching:
             device.update(camera_id=matching["id"], camera_number=matching["camera_number"],
                           scan_type=matching["scan_type"], fov_width_mm=matching.get("fov_width_mm"),
@@ -710,11 +912,13 @@ def validate_camera(config):
     recipe = config.recipe
     if config.sensor_mode == "mono" and recipe.color_stain:
         raise HTTPException(422, "黑白相机的配方不能启用异色检测")
-    if config.sensor_mode == "color" and (recipe.black_spot or recipe.hair or recipe.damage):
+    color = config.sensor_mode == "color" or (
+        config.sensor_mode == "auto" and config.pixel_format not in ("Auto", "Mono8"))
+    if color and (recipe.black_spot or recipe.hair or recipe.damage):
         raise HTTPException(422, "本工位的彩色配方仅启用异色检测")
     if recipe.color_stain and config.pixel_format == "Mono8" and not virtual:
         raise HTTPException(422, "异色检测需要 Bayer 或 RGB/BGR 彩色图像")
-    recipe_args(recipe, virtual)
+    recipe_args(recipe, virtual or config.mvs_demo_slot is not None)
     width, height = effective_fov(config)
     validate_metric(recipe, width, height)
     if (width is None) != (height is None):
@@ -740,12 +944,19 @@ def validate_camera(config):
 
 
 def save_camera(config, camera_id=None, revision=None):
-    validate_camera(config)
+    config.mvs_demo_slot = None
     with jobs_lock, closing(connect_db()) as db, db:
         run = runs.get(camera_id)
         if run and run.thread.is_alive():
             raise HTTPException(409, "请先停止采集，再修改相机配置")
         records = db.execute("SELECT * FROM cameras WHERE archived=0").fetchall()
+        current = next((row for row in records if row["id"] == camera_id), None)
+        if current:
+            previous = CameraConfig.parse_raw(current["config"])
+            if (previous.mvs_demo_slot and config.mode == previous.mode and config.serial == previous.serial
+                    and config.scan_type == previous.scan_type and config.sensor_mode == previous.sensor_mode):
+                config.mvs_demo_slot = previous.mvs_demo_slot
+        validate_camera(config)
         for row in records:
             if row["id"] == camera_id:
                 continue
@@ -765,9 +976,11 @@ def save_camera(config, camera_id=None, revision=None):
                 SELECT ?, ?, 1, COALESCE(MAX(camera_number), 0) + 1 FROM cameras
             """, (camera_id, config.json()))
         else:
+            if current and config.mode != "virtual_line" and previous.scan_type != config.scan_type:
+                require_layout_scan_compatibility(db, camera_id, config.scan_type)
             layout = load_layout(db)
             if layout and camera_id in layout["cameras"]:
-                role = layout_roles(layout["profile"])[layout["cameras"].index(camera_id)]
+                role = next(row["sensor_mode"] for row in layout["rows"] if camera_id in row["cameras"])
                 if (config.mode == "virtual_line" or config.sensor_mode not in ("auto", role)
                         or (role == "color" and config.pixel_format == "Mono8")):
                     raise HTTPException(409, "此相机正在已选用布局中，请先取消选用布局")
@@ -790,6 +1003,56 @@ def update_camera(camera_id: str, config: CameraConfig, revision: int):
     return save_camera(config, camera_id, revision)
 
 
+@app.delete("/api/cameras/{camera_id}", status_code=204)
+def delete_camera(camera_id: str, revision: int):
+    global mvs_batch
+    with jobs_lock, closing(connect_db()) as db:
+        row = db.execute("SELECT revision FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "相机不存在")
+        if row["revision"] != revision:
+            raise HTTPException(409, "相机配置版本已更新，请刷新页面")
+        run = runs.get(camera_id)
+        if run and run.thread.is_alive():
+            raise HTTPException(409, "请先停止采集，再删除相机")
+        layouts = [layout_public(row) for row in db.execute("SELECT * FROM camera_layouts")]
+        affected = [layout for layout in layouts if camera_id in layout["cameras"]]
+        selected = any(layout["selected"] for layout in affected)
+        if selected:
+            require_idle_mvs()
+        with db:
+            for layout in affected:
+                config = CameraLayout(**layout)
+                for group in config.rows:
+                    group.cameras = [None if member == camera_id else member for member in group.cameras]
+                db.execute("UPDATE camera_layouts SET profile='custom', cameras=?, parameters=?, selected=0 WHERE id=?",
+                           (json.dumps(config.cameras), config.json(exclude={"name"}), layout["id"]))
+            db.execute("UPDATE cameras SET archived=1, enabled=0, revision=revision+1 WHERE id=?", (camera_id,))
+        runs.pop(camera_id, None)
+        if selected:
+            mvs_batch = None
+    return Response(status_code=204)
+
+
+@app.patch("/api/cameras/{camera_id}/recipe-parameters")
+def update_recipe_parameters(camera_id: str, parameters: RecipeParameters, revision: int):
+    with jobs_lock, closing(connect_db()) as db, db:
+        row = db.execute("SELECT * FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "相机不存在")
+        if row["revision"] != revision:
+            raise HTTPException(409, "配置版本已更新，请刷新页面")
+        run = runs.get(camera_id)
+        if run and run.thread.is_alive():
+            raise HTTPException(409, "请先停止采集，再修改检测参数")
+        config = CameraConfig.parse_raw(row["config"])
+        config.recipe = config.recipe.copy(update=parameters.dict(exclude_unset=True))
+        recipe_args(config.recipe, config.mode == "virtual_line" or config.mvs_demo_slot is not None)
+        validate_metric(config.recipe, *effective_fov(config))
+        db.execute("UPDATE cameras SET config=?, revision=revision+1 WHERE id=?", (config.json(), camera_id))
+        return public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
+
+
 @app.patch("/api/cameras/{camera_id}/enabled")
 def enable_camera(camera_id: str, settings: CameraEnable):
     with jobs_lock, closing(connect_db()) as db, db:
@@ -802,11 +1065,6 @@ def enable_camera(camera_id: str, settings: CameraEnable):
             raise HTTPException(409, f"请先在「{page}」停止采集")
         db.execute("UPDATE cameras SET enabled=? WHERE id=?", (int(settings.enabled), camera_id))
         return public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
-
-
-def layout_roles(profile):
-    mono, color = (2, 1) if profile == "three" else (4, 3)
-    return ["mono"] * mono + ["color"] * color
 
 
 def hardware_rows(db):
@@ -825,7 +1083,7 @@ def load_layout(db, layout_id=None):
 def layout_public(row):
     settings = CameraLayout(name=row["name"], profile=row["profile"], cameras=json.loads(row["cameras"]),
                             **json.loads(row["parameters"]))
-    return {"id": row["id"], "selected": bool(row["selected"]), **settings.dict()}
+    return {"id": row["id"], "selected": bool(row["selected"]), "cameras": settings.cameras, **settings.dict()}
 
 
 def require_idle_mvs():
@@ -833,14 +1091,25 @@ def require_idle_mvs():
         raise HTTPException(409, "请停止所有 MVS 采集后再修改正在使用的布局")
 
 
+def require_layout_scan_compatibility(db, camera_id, scan_type):
+    scan_types = {row["id"]: CameraConfig.parse_raw(row["config"]).scan_type for row in hardware_rows(db)}
+    for row in db.execute("SELECT * FROM camera_layouts"):
+        layout = layout_public(row)
+        if camera_id in layout["cameras"] and any(
+            member != camera_id and member in scan_types and scan_types[member] != scan_type
+            for member in layout["cameras"]
+        ):
+            raise HTTPException(409, f"请先解除该相机在「{layout['name']}」中的绑定，布局不能混用面阵和线阵")
+
+
 def validate_layout(layout, rows, require_complete=False):
-    roles = layout_roles(layout.profile)
-    if len(layout.cameras) != len(roles):
-        raise HTTPException(422, f"此模式需要 {len(roles)} 个相机位")
-    if layout.overlap_mm >= layout.web_width_mm / roles.count("mono"):
-        raise HTTPException(422, "横向搭接必须小于黑白排的单机名义覆盖宽度")
+    for number, group in enumerate(layout.rows, 1):
+        if len(group.cameras) > 1 and layout.overlap_mm >= layout.web_width_mm / len(group.cameras):
+            raise HTTPException(422, f"第 {number} 排的横向搭接必须小于单机名义覆盖宽度")
+    roles = [group.sensor_mode for group in layout.rows for _ in group.cameras]
     cameras = {r["id"]: CameraConfig.parse_raw(r["config"]) for r in rows}
     used = set()
+    scan_type = None
     for camera_id, role in zip(layout.cameras, roles):
         if camera_id is None:
             if require_complete:
@@ -852,6 +1121,9 @@ def validate_layout(layout, rows, require_complete=False):
         if camera_id not in cameras:
             raise HTTPException(422, "布局只支持已保存的 MVS 相机")
         config = cameras[camera_id]
+        if scan_type is not None and config.scan_type != scan_type:
+            raise HTTPException(422, "同一布局只能绑定面阵或线阵相机")
+        scan_type = config.scan_type
         if config.sensor_mode not in ("auto", role):
             raise HTTPException(422, f"{config.name} 的黑白／彩色模式与该位置不符")
         if role == "color" and config.pixel_format == "Mono8":
@@ -886,8 +1158,8 @@ def save_camera_layout(config, layout_id=None):
             require_idle_mvs()
         if not config.name.strip():
             raise HTTPException(422, "请输入布局名称")
-        parameters = config.json(include=set(LayoutGeometry.__fields__))
-        fields = (config.name.strip(), config.profile, json.dumps(config.cameras), parameters)
+        parameters = config.json(exclude={"name"})
+        fields = (config.name.strip(), "custom", json.dumps(config.cameras), parameters)
         if layout_id:
             db.execute("UPDATE camera_layouts SET name=?, profile=?, cameras=?, parameters=? WHERE id=?", (*fields, layout_id))
         else:
@@ -906,6 +1178,22 @@ def create_camera_layout(config: CameraLayout):
 @app.put("/api/camera-layouts/{layout_id}")
 def update_camera_layout(layout_id: str, config: CameraLayout):
     return save_camera_layout(config, layout_id)
+
+
+@app.delete("/api/camera-layouts/{layout_id}", status_code=204)
+def delete_camera_layout(layout_id: str):
+    global mvs_batch
+    with jobs_lock, closing(connect_db()) as db:
+        layout = load_layout(db, layout_id)
+        if layout is None:
+            raise HTTPException(404, "布局不存在")
+        if layout["selected"]:
+            require_idle_mvs()
+        with db:
+            db.execute("DELETE FROM camera_layouts WHERE id=?", (layout_id,))
+        if layout["selected"]:
+            mvs_batch = None
+    return Response(status_code=204)
 
 
 @app.put("/api/camera-layout-selection")
@@ -932,35 +1220,21 @@ def select_camera_layout(selection: CameraLayoutSelection):
 def layout_position(layout, camera_id):
     if not layout or camera_id not in layout["cameras"]:
         return None
-    roles = layout_roles(layout["profile"])
-    index = layout["cameras"].index(camera_id)
-    role = roles[index]
-    color = role == "color"
-    ordinal = roles[:index].count(role)
-    count = roles.count(role)
-    width = layout["web_width_mm"] / count
-    pad = layout["overlap_mm"] / 2
-    left = max(0.0, ordinal * width - pad)
-    right = min(layout["web_width_mm"], (ordinal + 1) * width + pad)
-    return {"station_row": 2 if color else 1, "position_x_mm": left,
-            "position_y_mm": layout["color_offset_mm"] if color else 0,
-            "fov_width_mm": right - left}
-
-
-def effective_mvs_settings(settings, layout):
-    return settings.copy(update={"overlap_percent": layout["overlap_percent"]}) if layout else settings
+    for number, group in enumerate(layout["rows"], 1):
+        if camera_id not in group["cameras"]:
+            continue
+        ordinal = group["cameras"].index(camera_id)
+        width = layout["web_width_mm"] / len(group["cameras"])
+        pad = layout["overlap_mm"] / 2
+        left = max(0.0, ordinal * width - pad)
+        right = min(layout["web_width_mm"], (ordinal + 1) * width + pad)
+        return {"station_row": number, "position_x_mm": left, "position_y_mm": group["offset_mm"],
+                "fov_width_mm": right - left}
 
 
 def mvs_settings(db):
     row = db.execute("SELECT config FROM mvs_workcell WHERE id=1").fetchone()
     return MvsWorkcellSettings.parse_raw(row["config"]) if row else MvsWorkcellSettings()
-
-
-def planned_fps(config, settings):
-    if config.scan_type != "area" or not config.fov_height_mm:
-        return None
-    minimum = settings.speed_mm_s / (config.fov_height_mm * (1 - settings.overlap_percent / 100))
-    return math.ceil(minimum * 10) / 10
 
 
 def prepare_camera(row, settings=None, layout=None):
@@ -973,12 +1247,10 @@ def prepare_camera(row, settings=None, layout=None):
     if not ENGINE.is_file():
         raise HTTPException(503, "检测引擎不存在，请先编译")
     validate_camera(cfg)
-    if settings and settings.use_planned_fps:
-        target = planned_fps(cfg, settings)
-        if target is not None:
-            if target > 240:
-                raise HTTPException(422, f"{cfg.name} 的计算帧率超过 240 FPS")
-            cfg.fps = target
+    if cfg.scan_type == "area" and settings and settings.area_fps_mode == "custom":
+        if settings.custom_fps is None:
+            raise HTTPException(422, "请输入自定义面阵帧率")
+        cfg.fps = settings.custom_fps
     return cfg
 
 
@@ -1002,15 +1274,16 @@ def camera_run_status():
         batch = mvs_batch
         active = any(run.mvs_batch and run.thread.is_alive() for run in runs.values())
         layout, assigned = selected_mvs_cameras(db)
-        effective = effective_mvs_settings(settings, layout)
         rows = [row for row in assigned if row["enabled"]]
+        scan_types = sorted({json.loads(row["config"]).get("scan_type", "area")
+                             for row in (assigned if layout else rows)})
         cameras = [public_camera(row) for row in rows]
         unavailable = [json.loads(row["config"])["name"] for row in assigned if not row["enabled"]]
         if layout and len(assigned) < len(layout["cameras"]):
             unavailable.append("有布局成员未配置或已改为仿真")
         for camera, row in zip(cameras, rows):
-            camera["planned_fps"] = planned_fps(CameraConfig.parse_raw(row["config"]), effective)
-            camera["layout_position"] = layout_position(layout, row["id"]) if camera["fov_height_mm"] is not None else None
+            camera["layout_position"] = (layout_position(layout, row["id"])
+                                         if camera["fov_height_mm"] is not None else None)
         results, mapped = [], {"defects": [], "gaps": []}
         counts = {"OK": 0, "NG": 0, "INCOMPLETE": 0}
         if batch and cameras:
@@ -1019,28 +1292,148 @@ def camera_run_status():
             marks = ",".join("?" for _ in ids)
             condition = f"json_extract(result, '$.mvs_batch') = ? AND camera_id IN ({marks})"
             recent = [(row["id"], json.loads(row["result"])) for row in db.execute(
-                f"SELECT id, result FROM inspections WHERE {condition} ORDER BY id DESC LIMIT 3000", (batch.id, *ids))]
+                f"SELECT id, result FROM inspections WHERE {condition} ORDER BY id DESC LIMIT 3000",
+                (batch.current_roll, *ids))]
             results = [result_row(row) for row in db.execute(
                 f"""SELECT {RESULT_FIELDS} FROM inspections WHERE {condition} AND verdict <> 'OK'
-                    ORDER BY id DESC LIMIT 30""", (batch.id, *ids))]
+                    ORDER BY id DESC LIMIT 30""", (batch.current_roll, *ids))]
             for _, result in recent:
                 counts[result["verdict"]] += 1
             mapped = roll_map(recent,
                               [{**c, "number": c["camera_number"]} for c in cameras if c["fov_height_mm"]], merge=False)
-    return {"settings": settings.dict(), "active": active, "batch": batch.id if batch else None,
-            "cameras": cameras, "layout": layout, "unavailable": unavailable,
-            "effective_overlap_percent": effective.overlap_percent,
+        roll_id = batch.current_roll if batch else None
+    return {"settings": settings.dict(), "active": active, "batch": roll_id,
+            "cameras": cameras, "layout": layout, "unavailable": unavailable, "scan_types": scan_types,
             "results": results, "recent_counts": counts, **mapped}
+
+
+@app.post("/api/camera-run/change-paper")
+def change_mvs_paper(batch: str):
+    global mvs_batch
+    with jobs_lock:
+        if mvs_batch is None or mvs_batch.current_roll != batch:
+            raise HTTPException(409, "当前卷已更新，请刷新后重试")
+        if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()):
+            mvs_batch.paper_changes.append((time.monotonic_ns() // 1_000_000, uuid4().hex))
+        else:
+            mvs_batch = None
+        return {"batch": mvs_batch.current_roll if mvs_batch else None}
 
 
 @app.put("/api/camera-run/settings")
 def set_camera_run_settings(settings: MvsWorkcellSettings):
+    if settings.area_fps_mode == "custom" and settings.custom_fps is None:
+        raise HTTPException(422, "请输入自定义面阵帧率")
     with jobs_lock, closing(connect_db()) as db, db:
         if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()):
             raise HTTPException(409, "请停止所有 MVS 相机后再修改工位参数")
         db.execute("""INSERT INTO mvs_workcell(id, config) VALUES(1, ?)
                       ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (settings.json(),))
     return settings
+
+
+def mvs_virtual_producer_in_use():
+    for maps in Path("/proc").glob("[0-9]*/maps"):
+        try:
+            with maps.open(errors="replace") as entries:
+                if any("libMvProducerVIR.so" in entry for entry in entries):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def check_mvs_virtual_access(pending, recover_access):
+    serials = {config.serial for _, config in pending
+               if config.mode == "gige" and re.fullmatch(r"Vir[0-9]+", config.serial)}
+    if not serials:
+        return []
+    try:
+        with os.fdopen(os.open(MVS_VIRTUAL_CONFIG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                raise OSError("MVS virtual configuration is not a regular file")
+            original = source.read()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if recover_access:
+            raise HTTPException(409, "无法读取 MVS 虚拟设备状态") from exc
+        return []
+    stale = []
+
+    def reset_section(match):
+        serial = match[1].decode("ascii")
+        if serial not in serials:
+            return match[0]
+        section, changed = re.subn(rb"(?m)^bIsConnect=1(?=\r?$)", b"bIsConnect=0", match[0])
+        if changed == 1:
+            stale.append(serial)
+            return section
+        return match[0]
+
+    restored = re.sub(rb"(?m)^\[(Vir[0-9]+)\]\r?\n[^\[]*", reset_section, original)
+    if not stale:
+        return []
+    if not recover_access:
+        return stale
+    if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()) or mvs_virtual_producer_in_use():
+        raise HTTPException(409, "MVS 虚拟设备仍在使用。请停止 MVS 采集并关闭占用虚拟设备的程序后重试。")
+
+    temporary = None
+    try:
+        backup = DATA / f"VirtualCameraConfig.before-recovery-{uuid4().hex}.ini"
+        backup.write_bytes(original)
+        with tempfile.NamedTemporaryFile(dir=MVS_VIRTUAL_CONFIG.parent, delete=False) as output:
+            temporary = Path(output.name)
+            output.write(restored)
+            temporary_metadata = os.fstat(output.fileno())
+            if (temporary_metadata.st_uid, temporary_metadata.st_gid) != (metadata.st_uid, metadata.st_gid):
+                os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(output.fileno(), stat.S_IMODE(metadata.st_mode))
+        current = MVS_VIRTUAL_CONFIG.lstat()
+        if (current.st_ino, current.st_dev, current.st_mtime_ns, current.st_size) != (
+                metadata.st_ino, metadata.st_dev, metadata.st_mtime_ns, metadata.st_size
+        ) or mvs_virtual_producer_in_use():
+            raise HTTPException(409, "MVS 虚拟设备状态刚刚发生变化，请重新检查后重试")
+        os.replace(temporary, MVS_VIRTUAL_CONFIG)
+        LOG.info("Recovered MVS virtual connection flags for %s (backup: %s)", ", ".join(stale), backup.name)
+    except OSError as exc:
+        raise HTTPException(409, "无法写入 MVS 虚拟设备状态，请检查服务的文件权限") from exc
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+    return stale
+
+
+class MvsDisconnectRequest(BaseModel):
+    serials: list[str] = Field(min_length=1)
+
+
+@app.post("/api/camera-run/disconnect")
+def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
+    serials = set(request.serials)
+    if any(not re.fullmatch(r"Vir[0-9]+", serial) for serial in serials):
+        raise HTTPException(422, "此操作仅支持本机 MVS 虚拟相机")
+    with jobs_lock, closing(connect_db()) as db:
+        _, assigned = selected_mvs_cameras(db)
+        pending = []
+        for row in assigned:
+            config = CameraConfig.parse_raw(row["config"])
+            if row["enabled"] and config.mode == "gige" and config.serial in serials:
+                run = runs.get(row["id"])
+                if run and run.thread.is_alive():
+                    raise HTTPException(409, "请先停止目标相机采集")
+                pending.append((row, config))
+        if {config.serial for _, config in pending} != serials:
+            raise HTTPException(409, "相机已变更，请刷新后重试")
+        disconnected = check_mvs_virtual_access(pending, recover_access=True)
+        for row, _ in pending:
+            run = runs.get(row["id"])
+            if run and run.access_blocked:
+                run.access_blocked = False
+                run.error = ""
+        return {"disconnected": disconnected}
 
 
 @app.post("/api/camera-run/{action}")
@@ -1061,7 +1454,7 @@ def control_camera_run(action: Literal["start", "stop"]):
             return {"count": len(rows)}
         if not rows:
             raise HTTPException(409, "请先启用至少一台 MVS 相机")
-        settings = effective_mvs_settings(mvs_settings(db), layout)
+        settings = mvs_settings(db)
         pending = []
         for row in rows:
             run = runs.get(row["id"])
@@ -1070,6 +1463,9 @@ def control_camera_run(action: Literal["start", "stop"]):
                     raise HTTPException(409, "部分相机正在停止，请稍后启动")
                 continue
             pending.append((row, prepare_camera(row, settings, layout)))
+        stale = check_mvs_virtual_access(pending, recover_access=False)
+        if stale:
+            return {"count": 0, "recovery_required": stale}
         if pending:
             batch = current_mvs_batch(settings)
             for row, config in pending:
@@ -1094,10 +1490,15 @@ def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"]):
                 if json.loads(row["config"])["mode"] != "virtual_line":
                     with closing(connect_db()) as db:
                         layout = load_layout(db)
-                        settings = effective_mvs_settings(mvs_settings(db), layout)
+                        settings = mvs_settings(db)
                         if layout and camera_id not in layout["cameras"]:
                             raise HTTPException(409, "此相机不在当前选用的布局内")
+                        if layout:
+                            validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
                 config = prepare_camera(row, settings, layout)
+                stale = check_mvs_virtual_access([(row, config)], recover_access=False)
+                if stale:
+                    return {"recovery_required": stale}
                 launch_camera(row, config, current_mvs_batch(settings) if settings else None)
         elif run:
             run.request_stop()
@@ -1246,29 +1647,30 @@ def cleanup_evidence():
 
 
 @app.delete("/api/results")
-def clear_results(background: BackgroundTasks, confirm: bool = False):
+def clear_results(background: BackgroundTasks, confirm: bool = False, scope: Literal["all", "mvs"] = "all"):
     if not confirm:
         raise HTTPException(400, "需要确认清除历史记录")
+    condition = "json_extract(inspections.result, '$.mvs_batch') IS NOT NULL" if scope == "mvs" else "1"
     with closing(connect_db()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
+        db.execute(f"""
             INSERT OR IGNORE INTO evidence_cleanup
             SELECT run_id, json_extract(result, '$.evidence') FROM inspections
-            WHERE json_extract(result, '$.evidence') <> ''
+            WHERE {condition} AND json_extract(result, '$.evidence') <> ''
         """)
-        db.execute("""
+        db.execute(f"""
             INSERT OR IGNORE INTO evidence_cleanup
             SELECT run_id, json_extract(defect.value, '$.image')
             FROM inspections, json_each(inspections.result, '$.defects') AS defect
-            WHERE json_extract(defect.value, '$.image') <> ''
+            WHERE {condition} AND json_extract(defect.value, '$.image') <> ''
         """)
-        db.execute("""
+        db.execute(f"""
             INSERT OR IGNORE INTO evidence_cleanup
             SELECT run_id, json_extract(defect.value, '$.original_image')
             FROM inspections, json_each(inspections.result, '$.defects') AS defect
-            WHERE json_extract(defect.value, '$.original_image') <> ''
+            WHERE {condition} AND json_extract(defect.value, '$.original_image') <> ''
         """)
-        deleted = db.execute("DELETE FROM inspections").rowcount
+        deleted = db.execute(f"DELETE FROM inspections WHERE {condition}").rowcount
     background.add_task(cleanup_evidence)
     return {"deleted": deleted}
 
