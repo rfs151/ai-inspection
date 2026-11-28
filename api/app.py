@@ -1,19 +1,19 @@
 """Local inspection control and reporting API."""
 import asyncio
-from contextlib import asynccontextmanager, closing, nullcontext
-from datetime import datetime, timezone
-from dataclasses import dataclass, field
+import fcntl
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, contextmanager
+from dataclasses import dataclass
 from ipaddress import IPv4Address
 import json
+from http.client import HTTPException as HttpProtocolError
 import logging
 import math
 import os
 from pathlib import Path
 import re
-from queue import Queue
 import sqlite3
 import stat
-import subprocess
 import tempfile
 import threading
 import time
@@ -24,16 +24,16 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, selected_layout
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
+from .service_process import collector_artifacts, find_service
+from .worker_socket import WorkerConnection, worker_socket
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv("INSPECTION_DATA", ROOT / "data")).resolve()
+DEFAULT_GROUP = 1
 ENGINE = Path(os.getenv("INSPECTION_ENGINE", ROOT / "build/inspection_engine")).resolve()
 MVS_VIRTUAL_CONFIG = Path("/var/tmp/VirtualCamera/VirtualCameraConfig.ini")
-MVS_START_TIMEOUT_SECONDS = 20
-MVS_SHUTDOWN_GRACE_SECONDS = 8
-MVS_RESULT_BATCH_SIZE = 8
-MVS_RESULT_BATCH_SECONDS = 0.25
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -135,33 +135,54 @@ class MvsWorkcellSettings(BaseModel):
         return self.speed_m_min * 1000 / 60
 
 
+class CollectorProfile(BaseModel):
+    area_fps_mode: Literal["camera", "custom"] = "camera"
+    custom_fps: float | None = Field(default=None, ge=0.1, le=240)
+    detect_threads: int = Field(default=1, ge=1, le=4)
+    writer_threads: int = Field(default=1, ge=1, le=4)
+    cpu_fast_blackhat: bool = True
+    fast_blackhat: bool = False
+    batch_ccl: bool = False
+    profile: bool = False
+    profile_ccl: bool = False
+
+
+class CollectorSettings(BaseModel):
+    detection_backend: Literal["cpu", "gpu"] = "cpu"
+    cpu: CollectorProfile = Field(default_factory=CollectorProfile)
+    gpu: CollectorProfile = Field(default_factory=CollectorProfile)
+
+
+class ActiveCollectorProfile(CollectorProfile):
+    detection_backend: Literal["cpu", "gpu"]
+    speed_m_min: float
+
+    @property
+    def effective_detect_threads(self):
+        return 1 if self.detection_backend == "gpu" else self.detect_threads
+
+    @property
+    def speed_mm_s(self):
+        return self.speed_m_min * 1000 / 60
+
+
+class WorkcellSpeed(BaseModel):
+    speed_m_min: float = Field(gt=0, le=300)
+
+
 @dataclass(frozen=True)
 class MvsBatch:
     id: str
     epoch_ms: int
     settings: MvsWorkcellSettings
-    paper_changes: list[tuple[int, str]] = field(default_factory=list)
+    roll: str | None = None
 
     @property
     def current_roll(self):
-        return self.paper_changes[-1][1] if self.paper_changes else self.id
+        return self.roll or self.id
 
-    def tag_result(self, result, config):
-        captured_at = result.pop("captured_at_ms", None)
-        if captured_at is None:
-            captured_at = time.monotonic_ns() // 1_000_000
-        for epoch, roll_id in reversed(self.paper_changes):
-            if captured_at < epoch:
-                continue
-            result["mvs_batch"] = roll_id
-            if result.get("position_scope") in ("host_estimate", "continuous_session"):
-                y = (captured_at - epoch) * self.settings.speed_mm_s / 1000 - config.position_y_mm
-                result["roll_y_mm"] = y
-                result["position_scope"] = "host_estimate"
-                for defect in result["defects"]:
-                    if "longitudinal_mm" in defect:
-                        defect["longitudinal_mm"] = y + defect["center_mm"][1]
-            break
+    def specification(self):
+        return {"id": self.id, "epoch": self.epoch_ms, "settings": self.settings.dict()}
 
 
 class CameraConfig(BaseModel):
@@ -196,10 +217,6 @@ class CameraConfig(BaseModel):
     recipe: Recipe = Field(default_factory=Recipe)
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
 def connect_db():
     db = sqlite3.connect(DATA / "inspection.sqlite3", timeout=5)
     db.row_factory = sqlite3.Row
@@ -229,7 +246,31 @@ def initialize():
                 selected INTEGER NOT NULL DEFAULT 0 CHECK(selected IN (0, 1)), parameters TEXT NOT NULL DEFAULT '{}'
             );
             CREATE UNIQUE INDEX IF NOT EXISTS camera_layouts_selected ON camera_layouts(selected) WHERE selected=1;
+            CREATE TABLE IF NOT EXISTS collector_settings (
+                id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS collector_group_settings (
+                group_id INTEGER PRIMARY KEY, config TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS layout_collector_settings (
+                layout_id TEXT NOT NULL, group_id INTEGER NOT NULL, config TEXT NOT NULL,
+                PRIMARY KEY(layout_id, group_id)
+            );
+            CREATE TABLE IF NOT EXISTS layout_collector_deployments (
+                layout_id TEXT NOT NULL, group_id INTEGER NOT NULL, config TEXT NOT NULL,
+                PRIMARY KEY(layout_id, group_id)
+            );
+            CREATE TABLE IF NOT EXISTS collector_layout_migration (
+                id INTEGER PRIMARY KEY CHECK(id=1), layout_id TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS mvs_workcell (
+                id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS production_rolls (
+                batch TEXT NOT NULL, epoch INTEGER NOT NULL, roll TEXT NOT NULL,
+                PRIMARY KEY(batch, epoch)
+            );
+            CREATE TABLE IF NOT EXISTS production_batch (
                 id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS detection_thresholds (
@@ -260,6 +301,7 @@ def initialize():
                 recipe = json.loads(camera["config"]).get("recipe", {}) if camera else {}
                 thresholds = DetectionThresholds(**recipe)
                 db.execute("INSERT OR IGNORE INTO detection_thresholds VALUES(1, ?)", (thresholds.json(),))
+            migrate_layout_collectors(db, DATA, legacy_collector_settings(db).json())
         db.execute("""CREATE INDEX IF NOT EXISTS inspection_roll
             ON inspections(json_extract(result, '$.roll_id'), id)
             WHERE camera_id LIKE 'demo-%'""")
@@ -325,49 +367,65 @@ def result_row(row):
             "evidence": result["defects"][0].get("image") if result["defects"] else None}
 
 
-result_write_lock = threading.Lock()
-
-
-def save_result(camera_id, camera_name, revision, recipe, run_id, result):
-    return save_results(camera_id, camera_name, revision, recipe, run_id, [result])[0]
-
-
-def save_results(camera_id, camera_name, revision, recipe, run_id, results):
-    with result_write_lock, closing(connect_db()) as db, db:
-        db.execute("UPDATE result_sequence SET last_id = last_id + ? WHERE id = 1", (len(results),))
-        last_id = db.execute("SELECT last_id FROM result_sequence WHERE id = 1").fetchone()[0]
-        first_id = last_id - len(results) + 1
-        recipe_json = json.dumps(recipe.dict())
-        db.executemany("""
-            INSERT INTO inspections(id, camera_id, camera_name, created_at, verdict, run_id, revision, recipe, result)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, ((result_id, camera_id, camera_name, now(), result["verdict"], run_id, revision,
-               recipe_json, json.dumps(result)) for result_id, result in enumerate(results, first_id)))
-        rows = db.execute(f"SELECT {RESULT_FIELDS} FROM inspections WHERE id BETWEEN ? AND ? ORDER BY id",
-                          (first_id, last_id))
-        return [result_row(row) for row in rows]
-
-
-def engine_command(args, timeout):
+def collector_rpc(action, timeout=4, *, group=None, deployment=None, **fields):
+    layout, _, _, groups = deployment or current_deployment(DATA)
+    group = next(iter(groups), DEFAULT_GROUP) if group is None else group
+    if group not in groups:
+        raise HTTPException(422, f"当前布局未部署采集组 {group}")
+    connection = WorkerConnection(worker_socket(DATA, group, layout), timeout=timeout)
     try:
-        process = subprocess.run([str(ENGINE), *args], capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError as exc:
-        raise HTTPException(503, "检测引擎不存在，请先编译") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise HTTPException(504, "检测引擎处理超时") from exc
-    if process.returncode:
-        raise HTTPException(422, process.stderr.strip()[-700:] or "检测引擎执行失败")
-    try:
-        return json.loads(process.stdout)
-    except ValueError as exc:
-        raise HTTPException(502, "检测引擎返回无效响应") from exc
+        connection.request("POST", "/rpc", json.dumps({"action": action, **fields}),
+                           headers={"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            result = json.load(response)
+            if response.status != 200:
+                raise HTTPException(response.status, result.get("detail", "采集服务请求失败"))
+            return result
+    except TimeoutError as exc:
+        raise HTTPException(504, f"采集组 {group} 响应超时") from exc
+    except (OSError, ValueError, HttpProtocolError) as exc:
+        raise HTTPException(503, f"采集组 {group} 不可用，请查看服务管理中的组进程状态") from exc
+    finally:
+        connection.close()
 
 
-def validate_detection_backend(settings):
+def require_group(group):
+    if group not in current_deployment(DATA)[3]:
+        raise HTTPException(422, f"部署配置中没有采集组 {group}")
+
+
+def camera_group(camera_id, layout, config):
+    layout_id, _, _, groups = current_deployment(DATA)
+    group = (layout or {}).get("capture_groups", {}).get(camera_id)
+    if group is None and layout_id and config.mode != "virtual_line":
+        raise HTTPException(422, f"请在相机布局中指定「{config.name}」的采集组")
+    group = next(iter(groups), DEFAULT_GROUP) if group is None else group
+    require_group(group)
+    if config.mode == "card" and (layout_id or has_group_config(DATA)) and config.interface not in groups[group].interfaces:
+        raise HTTPException(422, f"采集卡接口 {config.interface} 未分配给采集组 {group}")
+    return group
+
+
+def engine_command(args, timeout, group=None, **fields):
+    if group is not None:
+        return collector_rpc("command", timeout, group=group, args=args, **fields)
+    # Discovery and image utilities can run on any reachable collector.
+    candidates = sorted(current_deployment(DATA)[3], key=lambda number: group_errors.get(number, "") != "")
+    if not candidates:
+        raise HTTPException(503, "当前布局没有已部署的采集进程")
+    for number in candidates:
+        try:
+            return collector_rpc("command", timeout, group=number, args=args, **fields)
+        except HTTPException as exc:
+            if exc.status_code != 503 or number == candidates[-1]:
+                raise
+
+
+def validate_detection_backend(settings, group):
     if settings.detection_backend != "gpu":
         return
     try:
-        info = engine_command(["opencv-info"], 15)
+        info = engine_command(["opencv-info"], 15, group)
     except HTTPException as exc:
         if exc.status_code == 504:
             LOG.warning("CUDA device probe exceeded 15 seconds (%s)", ENGINE)
@@ -377,456 +435,192 @@ def validate_detection_backend(settings):
         raise HTTPException(422, "当前检测引擎没有可用的 OpenCV CUDA 设备，请使用 CUDA 版引擎或选择 CPU")
 
 
-capture_groups_lock = threading.Lock()
-capture_groups = {}
-
-
-class CaptureGroup:
-    def __init__(self, env, log):
-        self.log_path = Path(log.name)
-        self.lock = threading.Lock()
-        self.sessions = {}
-        self.process = subprocess.Popen([str(ENGINE), "capture-group"], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=log, env=env, text=True)
-        threading.Thread(target=self.read_results, name=f"mvs-group-{self.process.pid}", daemon=True).start()
-
-    def read_results(self):
-        try:
-            with self.process.stdout as output:
-                for line in output:
-                    route, separator, payload = line.partition("\t")
-                    if not separator:
-                        continue
-                    with self.lock:
-                        session = self.sessions.get(route)
-                        if session:
-                            session.deliver(payload)
-        except (OSError, UnicodeError, ValueError):
-            LOG.exception("Cannot read MVS group results (PID %s)", self.process.pid)
-            self.process.kill()
-        finally:
-            with self.lock:
-                for session in self.sessions.values():
-                    session.finish()
-
-    def send(self, command):
-        self.process.stdin.write(command + "\n")
-        self.process.stdin.flush()
-
-
-class GroupCapture:
-    """One camera attempt in a shared engine process."""
-    stdin = None
-
-    def __init__(self, key, route, command, env, log):
-        self.key, self.route, self.command, self.env, self.log = key, route, command, env, log
-        self.messages = Queue()
-        self.done = threading.Event()
-        self.error = ""
-        self.stdout = iter(self.messages.get, None)
-
-    def __enter__(self):
-        args = self.command[1:]
-        if any(any(ch in arg for ch in "\x00\r\n") for arg in args):
-            raise ValueError("采集参数不能包含换行或空字符")
-        encoded = " ".join('"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in args)
-        with capture_groups_lock:
-            group = capture_groups.get(self.key)
-            if group is None or group.process.poll() is not None:
-                group = capture_groups[self.key] = CaptureGroup(self.env, self.log)
-            self.group = group
-            try:
-                with group.lock:
-                    group.sessions[self.route] = self
-                    group.send(f"start {self.route} {encoded}")
-            except OSError:
-                with group.lock:
-                    group.sessions.pop(self.route, None)
-                if not group.sessions:
-                    self.retire()
-                raise
-        return self
-
-    def retire(self):
-        group = self.group
-        if capture_groups.get(self.key) is not group:
-            return
-        try:
-            group.process.stdin.close()
-        except OSError:
-            pass
-        try:
-            group.process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            group.process.kill()
-            group.process.wait()
-        del capture_groups[self.key]
-
-    def __exit__(self, *_):
-        with capture_groups_lock:
-            with self.group.lock:
-                self.group.sessions.pop(self.route, None)
-            if not self.group.sessions:
-                self.retire()
-
-    def diagnostics(self):
-        if self.error or self.group.process.poll() is None:
-            return self.error
-        with self.group.log_path.open("rb") as log:
-            log.seek(max(0, os.fstat(log.fileno()).st_size - 700))
-            return log.read().decode(errors="replace").strip()
-
-    def deliver(self, payload):
-        if payload.startswith('{"event":"ended",'):
-            self.error = json.loads(payload)["error"]
-            self.finish()
-        else:
-            self.messages.put(payload)
-
-    def finish(self):
-        if not self.done.is_set():
-            self.done.set()
-            self.messages.put(None)
-
-    def poll(self):
-        return 0 if self.done.is_set() else self.group.process.poll()
-
-    def terminate(self):
-        with self.group.lock:
-            if self.poll() is None:
-                try:
-                    self.group.send("stop " + self.route)
-                except OSError:
-                    pass
-
-    def wait(self, timeout):
-        if not self.done.wait(timeout):
-            raise subprocess.TimeoutExpired("capture-group", timeout)
-
-    def kill(self):
-        # A hung SDK call cannot be stopped independently. Other members reconnect.
-        with self.group.lock:
-            if self.poll() is None:
-                self.group.process.kill()
-
 class CameraRun:
-    def __init__(self, camera_id, config, revision, demo=None, mvs_batch=None, camera_number=None, capture_group=None):
+    """Web-side view of a C++ job. It owns no worker or subprocess."""
+
+    def __init__(self, camera_id, config, revision, demo=None, mvs_batch=None, camera_number=None, group=DEFAULT_GROUP, collection=None):
         self.camera_id, self.config, self.revision = camera_id, config, revision
-        self.demo = demo
-        self.mvs_batch = mvs_batch
-        self.capture_group = capture_group
-        self.shutdown_grace_seconds = MVS_SHUTDOWN_GRACE_SECONDS if mvs_batch else 3
-        self.camera_number = camera_number
+        self.group = group
+        self.collection = collection
+        self.demo, self.mvs_batch, self.camera_number = demo, mvs_batch, camera_number
+        self.state = {}
+        self.active = self.stopping = False
+        self.pid = self.session = None
         self.requested_threads = demo[1].counts() if demo else None
-        self.actual_threads = None
-        self.detection_backend = None
-        self.actual_fps = None
-        self.actual_detect_fps = None
-        self.actual_output_fps = None
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self.run, name=f"camera-{camera_id}", daemon=True)
-        self.process = None
-        self.control_lock = threading.Lock()
-        self.state = "connecting"
-        self.error = ""
-        self.access_blocked = False
-        self.frame = None
-        self.frame_size = None
-        self.latest_ng = None
-        self.metrics = {}
-        self.db_errors = 0
-        self.db_saved = 0
 
-    def request_stop(self):
-        with self.control_lock:
-            if self.stop.is_set():
-                return
-            self.stop.set()
-            process = self.process
-            if process and process.poll() is None:
-                process.terminate()
-                if process.stdin is not None:
-                    process.stdin.close()
-                self.schedule_force_stop(process)
+    def is_active(self):
+        return self.active
 
-    def schedule_force_stop(self, process):
-        timer = threading.Timer(self.shutdown_grace_seconds, process.kill)
-        timer.daemon = True
-        timer.start()
+    def is_stopping(self):
+        return self.stopping
 
-    def trigger(self):
-        with self.control_lock:
-            process = self.process
-            if (self.config.mode != "virtual_line" or self.state != "waiting_trigger" or
-                    self.stop.is_set() or not process or process.poll() is not None):
-                raise HTTPException(409, "请等待线阵仿真相机进入待触发状态")
-            try:
-                process.stdin.write("trigger\n")
-                process.stdin.flush()
-            except (OSError, ValueError) as exc:
-                raise HTTPException(409, "采集进程当前无法触发") from exc
-            self.state = "assembling"
+    @property
+    def latest_ng(self):
+        return self.state.get("latest_ng")
 
-    def demo_args(self, path=""):
-        camera, settings, epoch, _ = self.demo
-        return [str(path), str(TISSUE_SAMPLE), *map(str, (
-            camera["width"], camera["height"], camera["fps"], settings.speed_m_min * 1000 / 60,
-            epoch, camera["fov_width_mm"], camera["fov_height_mm"], camera["x_mm"],
-            camera["offset_mm"], camera["row"], settings.detect_delay_ms,
-            settings.write_delay_ms, settings.drop_every))]
+    @property
+    def access_blocked(self):
+        return self.state.get("access_blocked", False)
 
-    def change_threads(self, requested):
-        with self.control_lock:
-            if self.stop.is_set():
-                return
-            self.requested_threads = requested
-            self.send_threads()
+    def update(self, snapshot):
+        self.state = snapshot["public"]
+        self.active, self.stopping = snapshot["active"], snapshot["stopping"]
+        self.pid, self.session = snapshot["pid"], snapshot["session"]
+        self.requested_threads = snapshot.get("requested_threads", self.requested_threads)
 
-    def send_threads(self):
-        process = self.process
-        if process is None or process.poll() is not None:
-            return
-        try:
-            process.stdin.write("threads " + " ".join(map(str, self.requested_threads)) + "\n")
-            process.stdin.flush()
-        except (OSError, ValueError):
-            # A restarting process gets the requested count at spawn.
-            pass
-
-    def run(self):
+    def start(self):
         cfg = self.config
         virtual = cfg.mode == "virtual_line"
-        args = recipe_args(cfg.recipe, virtual or self.demo is not None or cfg.mvs_demo_slot is not None)
-        triggered = virtual and cfg.trigger_mode == "On"
+        args = recipe_args(cfg.recipe, virtual or bool(self.demo) or cfg.mvs_demo_slot is not None)
         scan = "line_" + cfg.line_clock if cfg.scan_type == "line" else "area"
-        width_mm, height_mm = effective_fov(cfg)
-        fov = [str(width_mm or 0), str(height_mm or 0)]
-        placement = [str(cfg.position_x_mm), str(cfg.position_y_mm), str(cfg.station_row)]
+        fov = [str(value or 0) for value in effective_fov(cfg)]
+        placement = list(map(str, (cfg.position_x_mm, cfg.position_y_mm, cfg.station_row)))
         thresholds = physical_args(cfg.recipe)
-        while not self.stop.is_set():
-            run_id = uuid4().hex
-            path = DATA / "runs" / run_id
-            access_error = None
-            previous_metrics = {}
-            previous_sample = None
-            previous_counts = None
-            self.actual_fps = self.actual_detect_fps = self.actual_output_fps = None
-            self.actual_threads = None
-            self.detection_backend = None
-            self.metrics = {}
-            try:
-                path.mkdir()
-                mode = "virtual-gige" if cfg.mvs_demo_slot else cfg.mode
-                command = ["capture", mode, cfg.serial, cfg.ip, cfg.interface, cfg.pixel_format,
-                           str(path), str(cfg.fps), str(cfg.exposure_us), str(cfg.gain), *args,
-                           scan, str(cfg.line_width if scan != "area" else cfg.area_width),
-                           str(cfg.line_height if scan != "area" else cfg.area_height), str(cfg.line_rate), *fov, *thresholds,
-                           *placement, str(int(cfg.continuous_position and cfg.scan_type == "line"))]
-                if self.mvs_batch:
-                    settings = self.mvs_batch.settings
-                    command += list(map(str, (settings.speed_mm_s if scan == "area" else 0, self.mvs_batch.epoch_ms,
-                                              settings.effective_detect_threads, settings.writer_threads)))
-                if virtual:
-                    command = ["virtual-line", str(cfg.line_width), str(cfg.line_height),
-                               str(cfg.line_rate), cfg.trigger_mode, str(path),
-                               str(TISSUE_SAMPLE), cfg.line_sample, *args, *fov, *thresholds,
-                               cfg.line_view, *placement]
-                if self.demo:
-                    initial_threads = self.requested_threads
-                    command = ["virtual-area", *self.demo_args(path), *args, *thresholds, *map(str, initial_threads), str(self.demo[1].workcell)]
-                command.extend((str(cfg.recipe.stain_area_mm2), detection_options(cfg.recipe)))
-                if self.demo and "sensor_mode" in self.demo[0]:
-                    command.append(self.demo[0]["sensor_mode"])
-                env = None
-                if self.mvs_batch:
-                    env = {**os.environ, "INSPECTION_OPENCV_CUDA":
-                           "1" if self.mvs_batch.settings.detection_backend == "gpu" else "0"}
-                with (path / "camera.log").open("w+") as log:
-                    worker = (GroupCapture(self.capture_group, run_id, command, env, log) if self.capture_group else
-                              subprocess.Popen([str(ENGINE), *command], stdout=subprocess.PIPE, stderr=log,
-                                               stdin=subprocess.PIPE if virtual or self.demo else None,
-                                               env=env, text=True))
-                    with worker as process:
-                        with self.control_lock:
-                            self.process = process
-                            if self.demo and self.requested_threads != initial_threads and not self.stop.is_set():
-                                self.send_threads()
-                        startup_timeout = threading.Event()
-                        engine_ready = threading.Event()
-                        startup_timer = None
-                        if self.mvs_batch:
-                            def expire_startup(process, engine_ready, startup_timeout):
-                                with self.control_lock:
-                                    if not engine_ready.is_set() and not self.stop.is_set() and process.poll() is None:
-                                        startup_timeout.set()
-                                        process.terminate()
-                                        self.schedule_force_stop(process)
+        demo_spec = None
+        if self.demo:
+            camera, settings, epoch, roll_id = self.demo
+            geometry = (camera["width"], camera["height"], camera["fps"], settings.speed_m_min * 1000 / 60,
+                        epoch, camera["fov_width_mm"], camera["fov_height_mm"], camera["x_mm"],
+                        camera["offset_mm"], camera["row"], settings.detect_delay_ms,
+                        settings.write_delay_ms, settings.drop_every)
+            command = ["virtual-area", "", str(TISSUE_SAMPLE), *map(str, geometry), *args, *thresholds,
+                       *map(str, self.requested_threads), str(settings.workcell)]
+            path_index = 1
+            demo_spec = {"camera": camera, "settings": settings.dict(), "epoch": epoch, "roll": roll_id}
+        elif virtual:
+            command = ["virtual-line", str(cfg.line_width), str(cfg.line_height), str(cfg.line_rate),
+                       cfg.trigger_mode, "", str(TISSUE_SAMPLE), cfg.line_sample, *args, *fov, *thresholds,
+                       cfg.line_view, *placement]
+            path_index = 5
+        else:
+            mode = "virtual-gige" if cfg.mvs_demo_slot else cfg.mode
+            command = ["capture", mode, cfg.serial, cfg.ip, cfg.interface, cfg.pixel_format, "",
+                       str(cfg.fps), str(cfg.exposure_us), str(cfg.gain), *args, scan,
+                       str(cfg.line_width if scan != "area" else cfg.area_width),
+                       str(cfg.line_height if scan != "area" else cfg.area_height), str(cfg.line_rate), *fov, *thresholds,
+                       *placement, str(int(cfg.continuous_position and cfg.scan_type == "line"))]
+            path_index = 6
+            if self.mvs_batch:
+                settings = self.collection or self.mvs_batch.settings
+                command += list(map(str, (settings.speed_mm_s if scan == "area" else 0, self.mvs_batch.epoch_ms,
+                                          settings.effective_detect_threads, settings.writer_threads)))
+        command.extend((str(cfg.recipe.stain_area_mm2), detection_options(cfg.recipe)))
+        if self.demo and "sensor_mode" in self.demo[0]:
+            command.append(self.demo[0]["sensor_mode"])
+        job = {"id": self.camera_id, "name": cfg.name, "revision": self.revision, "config": cfg.dict(),
+               "recipe": cfg.recipe.dict(), "args": command, "path_index": path_index,
+               "demo": demo_spec, "requested_threads": self.requested_threads,
+               "camera_number": self.camera_number, "offset_mm": cfg.position_y_mm,
+               "batch": self.mvs_batch.specification() if self.mvs_batch else None,
+               "cuda": int(self.mvs_batch.settings.detection_backend == "gpu") if self.mvs_batch else -1,
+               "trigger": virtual and cfg.trigger_mode == "On"}
+        layout_id = current_deployment(DATA)[0]
+        if layout_id:
+            job["layout_id"] = layout_id
+        if self.collection is not None:
+            job["cuda"] = int(self.collection.detection_backend == "gpu")
+            job["detection_options"] = {
+                name: getattr(self.collection, name) for name in (
+                    "cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "profile", "profile_ccl")
+            }
+            job["collection_settings"] = self.collection.dict()
+        self.update(collector_rpc("start", group=self.group, job=job))
 
-                            startup_timer = threading.Timer(MVS_START_TIMEOUT_SECONDS, expire_startup,
-                                                            args=(process, engine_ready, startup_timeout))
-                            startup_timer.daemon = True
-                            startup_timer.start()
-                        try:
-                            if self.stop.is_set():
-                                break
-                            pending_results = []
-                            pending_since = 0.0
+    def request_stop(self):
+        if self.active:
+            snapshot = collector_rpc("stop", group=self.group, id=self.camera_id)
+            if snapshot:
+                self.update(snapshot)
+            else:
+                self.active = self.stopping = False
 
-                            def show_saved(saved):
-                                self.db_saved += 1
-                                if self.demo and saved["verdict"] == "NG" and (
-                                        self.latest_ng is None or saved["frame"] >= self.latest_ng["frame"]):
-                                    image = next((d["image"] for d in saved["defects"] if d.get("image")), None)
-                                    if image:
-                                        self.latest_ng = {"id": saved["id"], "frame": saved["frame"], "image": image}
+    def trigger(self):
+        self.update(collector_rpc("trigger", group=self.group, id=self.camera_id))
 
-                            def flush_results():
-                                if not pending_results:
-                                    return
-                                saved_results = save_results(self.camera_id, cfg.name, self.revision, cfg.recipe,
-                                                             run_id, pending_results)
-                                pending_results.clear()
-                                for saved in saved_results:
-                                    show_saved(saved)
-
-                            def record(result):
-                                nonlocal pending_since
-                                if self.mvs_batch or (self.demo and self.stop.is_set()):
-                                    if self.mvs_batch:
-                                        self.mvs_batch.tag_result(result, cfg)
-                                    if not pending_results:
-                                        pending_since = time.monotonic()
-                                    pending_results.append(result)
-                                    if self.mvs_batch and (len(pending_results) >= MVS_RESULT_BATCH_SIZE
-                                                           or time.monotonic() - pending_since >= MVS_RESULT_BATCH_SECONDS):
-                                        flush_results()
-                                else:
-                                    show_saved(save_result(self.camera_id, cfg.name, self.revision, cfg.recipe,
-                                                           run_id, result))
-
-                            for line in process.stdout:
-                                result = json.loads(line)
-                                if result.get("event") == "metrics":
-                                    metrics = result["metrics"]
-                                    sample = metrics["sample_time_ms"] / 1000
-                                    counts = (metrics["received"], metrics["detected"], metrics["output"])
-                                    if previous_sample is not None and sample - previous_sample >= .5:
-                                        interval = sample - previous_sample
-                                        self.actual_fps, self.actual_detect_fps, self.actual_output_fps = (
-                                            (current - prior) / interval for current, prior in zip(counts, previous_counts))
-                                        previous_sample, previous_counts = sample, counts
-                                    elif previous_sample is None:
-                                        previous_sample, previous_counts = sample, counts
-                                    self.metrics = metrics
-                                    losses = {key: metrics[key] - previous_metrics.get(key, 0)
-                                              for key in LOSS_COUNTERS
-                                              if metrics.get(key, 0) > previous_metrics.get(key, 0)}
-                                    if losses:
-                                        record({"verdict": "INCOMPLETE", "reason": "pipeline_loss",
-                                                "missing_frames": sum(losses.values()),
-                                                "losses": losses, "defects": [],
-                                                **self.run_metadata()})
-                                    previous_metrics = metrics
-                                    if self.mvs_batch:
-                                        flush_results()
-                                    continue
-                                if result.get("event") == "threads":
-                                    self.actual_threads = result["counts"]
-                                    continue
-                                if result.get("event") == "ready":
-                                    with self.control_lock:
-                                        engine_ready.set()
-                                        if startup_timer:
-                                            startup_timer.cancel()
-                                        self.state = "waiting_trigger" if triggered else "capturing"
-                                        self.error = ""
-                                    continue
-                                if result.get("event"):
-                                    continue
-                                result.update(self.run_metadata())
-                                record(result)
-                                if self.frame is None or result["frame"] >= self.frame:
-                                    self.frame = result["frame"]
-                                    self.detection_backend = result.get("detection_backend")
-                                self.frame_size = (result["width"], result["height"])
-                                with self.control_lock:
-                                    if not self.stop.is_set():
-                                        self.state = "waiting_trigger" if triggered else "capturing"
-                                        self.error = ""
-                            flush_results()
-                        finally:
-                            if startup_timer:
-                                startup_timer.cancel()
-                            if process.poll() is None:
-                                process.terminate()
-                                try:
-                                    process.wait(timeout=self.shutdown_grace_seconds)
-                                except subprocess.TimeoutExpired:
-                                    process.kill()
-                            with self.control_lock:
-                                self.process = None
-                    log.seek(0)
-                    if not self.stop.is_set():
-                        detail = (process.diagnostics() if self.capture_group else log.read()[-700:].strip())
-                        if self.mvs_batch:
-                            access = re.search(r"^Open camera \(MVS (0x80000203|0x80000204|0x80000047)\)$",
-                                               process.error if self.capture_group else detail, flags=re.MULTILINE)
-                            if access:
-                                access_error = (f"MVS {access[1]}：相机无法以独占模式打开。"
-                                                "请检查 MVS 客户端或其他采集程序是否仍连接相机，并断开后重试。")
-                        if startup_timeout.is_set():
-                            raise RuntimeError("MVS 启动超时：SDK 未完成打开设备或开始采集" + (" · " + detail if detail else ""))
-                        raise RuntimeError(detail or "采集进程已退出")
-            except Exception as exc:
-                if isinstance(exc, sqlite3.Error):
-                    self.db_errors += 1
-                if self.stop.is_set():
-                    break
-                self.access_blocked = access_error is not None
-                self.state, self.error = "reconnecting", access_error or str(exc)
-                try:
-                    result = {"verdict": "INCOMPLETE", "reason": self.error, "defects": [], **self.run_metadata()}
-                    if self.mvs_batch:
-                        self.mvs_batch.tag_result(result, cfg)
-                    save_result(self.camera_id, cfg.name, self.revision, cfg.recipe, run_id, result)
-                except sqlite3.Error:
-                    LOG.exception("Cannot persist camera error")
-                self.frame = None
-                if self.access_blocked:
-                    break
-                self.stop.wait(3)
-        self.state = "stopped"
-
-    def run_metadata(self):
-        if self.mvs_batch:
-            return {"mvs_batch": self.mvs_batch.id, "camera_number": self.camera_number}
-        if self.demo is None:
-            return {}
-        camera, settings, _, roll_id = self.demo
-        return {"roll_id": roll_id, "camera_number": camera["number"], "workcell": settings.workcell}
+    def change_threads(self, requested):
+        self.update(collector_rpc("threads", group=self.group, id=self.camera_id, counts=requested))
 
     def public(self):
-        state = self.state
-        if not self.thread.is_alive():
-            state = "stopped"
-        elif (self.demo or self.mvs_batch) and self.stop.is_set():
-            state = "stopping"
-        return {"state": state, "error": self.error, "access_blocked": self.access_blocked, "frame": self.frame,
-                "detection_backend": self.detection_backend,
-                "frame_size": self.frame_size, "metrics": self.metrics, "actual_fps": self.actual_fps,
-                "command_fps": self.config.fps,
-                "threads": self.actual_threads, "actual_detect_fps": self.actual_detect_fps,
-                "actual_output_fps": self.actual_output_fps,
-                "db_errors": self.db_errors, "db_saved": self.db_saved}
+        return {**self.state, "command_fps": self.config.fps, "session": self.session, "collector_group": self.group}
 
 
-LOSS_COUNTERS = ("frame_gaps", "incomplete", "convert_errors", "pool_drops", "capture_drops", "writer_drops")
 runs = {}
 mvs_batch = None
+group_errors = {}
+group_pids = {}
+group_supports_job_options = {}
 demo_workers = []
 jobs_lock = threading.Lock()
 camera_action_lock = threading.Lock()
 replay_slots = threading.BoundedSemaphore(2)
+
+
+def batch_from_snapshot(spec, roll=None):
+    return MvsBatch(spec["id"], spec["epoch"], MvsWorkcellSettings(**spec["settings"]), roll) if spec else None
+
+
+def read_production_batch(db):
+    row = db.execute("SELECT config FROM production_batch WHERE id=1").fetchone()
+    if not row:
+        return None
+    config = json.loads(row["config"])
+    latest = db.execute("SELECT roll FROM production_rolls WHERE batch=? ORDER BY epoch DESC LIMIT 1",
+                        (config["id"],)).fetchone()
+    return batch_from_snapshot(config, latest["roll"] if latest else None)
+
+
+def read_group_status(group, deployment=None):
+    try:
+        return collector_rpc("status", 0.8, group=group, deployment=deployment), ""
+    except HTTPException as exc:
+        return None, exc.detail
+
+
+def refresh_engine_state():
+    global mvs_batch
+    with jobs_lock, ThreadPoolExecutor(max_workers=16) as executor:
+        deployment = current_deployment(DATA)
+        groups = deployment[3]
+        snapshots = list(executor.map(lambda group: read_group_status(group, deployment), groups))
+        with closing(connect_db()) as db:
+            mvs_batch = read_production_batch(db)
+        current, demos = {}, []
+        group_errors.clear()
+        group_pids.clear()
+        group_supports_job_options.clear()
+        for group, (state, error) in zip(groups, snapshots):
+            group_errors[group] = error
+            group_pids[group] = state.get("pid") if state else None
+            group_supports_job_options[group] = bool(state and state.get("job_detection_options"))
+            if not state:
+                continue
+            for job in state["jobs"]:
+                snapshot = job.get("demo")
+                demo = ((snapshot["camera"], DemoConfig(**snapshot["settings"]), snapshot["epoch"], snapshot["roll"])
+                        if snapshot else None)
+                worker = CameraRun(job["id"], CameraConfig(**job["config"]), job["revision"], demo,
+                                   batch_from_snapshot(job.get("batch")), job.get("camera_number"), group)
+                worker.update(job)
+                if demo:
+                    demos.append(worker)
+                else:
+                    current[job["id"]] = worker
+        runs.clear()
+        runs.update(current)
+        demo_workers[:] = demos
+
+
+def require_online(groups):
+    for group in groups:
+        require_group(group)
+        if error := group_errors.get(group):
+            raise HTTPException(503, error)
+
+
+def reset_mvs_batch(db):
+    global mvs_batch
+    db.execute("DELETE FROM production_batch WHERE id=1")
+    mvs_batch = None
 
 
 @asynccontextmanager
@@ -836,20 +630,26 @@ async def lifespan(app):
     try:
         yield
     finally:
-        await stop_runs()
         await cleanup
 
 
-async def stop_runs():
-    with jobs_lock:
-        active = [*runs.values(), *demo_workers]
-        for run in active:
-            run.request_stop()
-    # Each subprocess has a bounded image read and can be killed during teardown.
-    await asyncio.to_thread(lambda: [run.thread.join(timeout=5) for run in active])
-
-
 app = FastAPI(title="ai-inspection", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def collector_state(request: Request, call_next):
+    path = request.url.path
+    if request.method == "GET" and path in ("/api/camera-layouts", "/api/collector-settings"):
+        return await call_next(request)
+    prefixes = ("/api/cameras", "/api/camera-run", "/api/camera-layout", "/api/demo", "/api/collector-settings")
+    if path.startswith(prefixes) and path != "/api/demo/plan":
+        try:
+            await asyncio.to_thread(refresh_engine_state)
+        except HTTPException as exc:
+            if request.method != "GET" or path != "/api/cameras":
+                from fastapi.responses import JSONResponse
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    return await call_next(request)
 
 
 @app.get("/api/detection-thresholds")
@@ -998,7 +798,7 @@ def sync_demo_mvs(settings: DemoConfig):
             synced.append(public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone()))
         for camera_id in changed_scan_types:
             require_layout_scan_compatibility(db, camera_id, "area")
-        workcell = mvs_settings(db).copy(update={key: getattr(settings, key) for key in
+        workcell = legacy_mvs_settings(db).copy(update={key: getattr(settings, key) for key in
                                                  ("speed_m_min", "detect_threads", "writer_threads")})
         db.execute("""INSERT INTO mvs_workcell(id, config) VALUES(1, ?)
                       ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (workcell.json(),))
@@ -1009,7 +809,7 @@ def sync_demo_mvs(settings: DemoConfig):
 @app.post("/api/demo/start")
 def demo_start(settings: DemoConfig):
     with jobs_lock, closing(connect_db()) as db:
-        if any(worker.thread.is_alive() for worker in demo_workers):
+        if any(worker.is_active() for worker in demo_workers):
             raise HTTPException(409, "请先停止当前仿真")
         thresholds = detection_thresholds(db).dict()
         if settings.workcell == 300:
@@ -1041,10 +841,11 @@ def demo_start(settings: DemoConfig):
         demo_workers[:] = workers
         try:
             for worker in workers:
-                worker.thread.start()
-        except RuntimeError:
+                worker.start()
+        except (RuntimeError, HTTPException):
             for worker in workers:
-                worker.request_stop()
+                if worker.is_active():
+                    worker.request_stop()
             raise
     return {"roll_id": roll_id, **geometry}
 
@@ -1052,7 +853,7 @@ def demo_start(settings: DemoConfig):
 @app.post("/api/demo/threads")
 def demo_threads(settings: DemoThreads, roll_id: str):
     with jobs_lock:
-        if not any(w.demo[3] == roll_id and w.thread.is_alive() and not w.stop.is_set() for w in demo_workers):
+        if not any(w.demo[3] == roll_id and w.is_active() and not w.is_stopping() for w in demo_workers):
             raise HTTPException(409, "当前卷已停止，请重新启动仿真")
         for worker in demo_workers:
             worker.change_threads(settings.counts())
@@ -1075,7 +876,7 @@ def demo_status(workcell: int | None = None):
         return {"active": False, "roll_id": None, "cameras": [], "defects": [], "gaps": []}
     _, settings, _, roll_id = workers[0].demo
     if workcell is not None and settings.workcell != workcell:
-        active_elsewhere = settings.workcell if any(w.thread.is_alive() for w in workers) else None
+        active_elsewhere = settings.workcell if any(w.is_active() for w in workers) else None
         return {"active": False, "active_elsewhere": active_elsewhere, "roll_id": None,
                 "cameras": [], "defects": [], "gaps": []}
     cameras = [{**worker.demo[0], **worker.public(), "latest_ng": worker.latest_ng} for worker in workers]
@@ -1103,9 +904,9 @@ def demo_status(workcell: int | None = None):
             camera["latest_ng"] = None
     mapped = roll_map(((r["id"], json.loads(r["result"])) for r in recent), cameras,
                       balance_defects=settings.workcell == 300, evidence_only=missing_ids)
-    active_workers = [w for w in workers if w.thread.is_alive()]
+    active_workers = [w for w in workers if w.is_active()]
     return {"active": bool(active_workers), "roll_id": roll_id,
-            "stopping": any(w.stop.is_set() for w in active_workers),
+            "stopping": any(w.is_stopping() for w in active_workers),
             "settings": settings.dict(), "requested_threads": workers[0].requested_threads,
             "cameras": cameras, **mapped}
 
@@ -1118,8 +919,8 @@ def camera_row(camera_id):
     return row
 
 
-def public_camera(row):
-    run = runs.get(row["id"])
+def public_camera(row, *, include_run_state=True):
+    run = runs.get(row["id"]) if include_run_state else None
     config = json.loads(row["config"])
     config.setdefault("scan_type", "area")
     if config["mode"] == "virtual_line":
@@ -1245,7 +1046,7 @@ def save_camera(config, camera_id=None, revision=None):
     with jobs_lock, closing(connect_db()) as db, db:
         config.recipe = config.recipe.copy(update=detection_thresholds(db).dict())
         run = runs.get(camera_id)
-        if run and run.thread.is_alive():
+        if run and run.is_active():
             raise HTTPException(409, "请先停止采集，再修改相机配置")
         records = db.execute("SELECT * FROM cameras WHERE archived=0").fetchall()
         current = next((row for row in records if row["id"] == camera_id), None)
@@ -1278,6 +1079,8 @@ def save_camera(config, camera_id=None, revision=None):
                 require_layout_scan_compatibility(db, camera_id, config.scan_type)
             layout = load_layout(db)
             if layout and camera_id in layout["cameras"]:
+                require_online([camera_group(camera_id, layout, previous)])
+                camera_group(camera_id, layout, config)
                 role = next(row["sensor_mode"] for row in layout["rows"] if camera_id in row["cameras"])
                 if (config.mode == "virtual_line" or config.sensor_mode not in ("auto", role)
                         or (role == "color" and config.pixel_format == "Mono8")):
@@ -1304,20 +1107,20 @@ def update_camera(camera_id: str, config: CameraConfig, revision: int):
 @app.delete("/api/cameras/{camera_id}", status_code=204)
 def delete_camera(camera_id: str, revision: int):
     global mvs_batch
-    with jobs_lock, closing(connect_db()) as db:
+    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db:
         row = db.execute("SELECT revision FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "相机不存在")
         if row["revision"] != revision:
             raise HTTPException(409, "相机配置版本已更新，请刷新页面")
         run = runs.get(camera_id)
-        if run and run.thread.is_alive():
+        if run and run.is_active():
             raise HTTPException(409, "请先停止采集，再删除相机")
         layouts = [layout_public(row) for row in db.execute("SELECT * FROM camera_layouts")]
         affected = [layout for layout in layouts if camera_id in layout["cameras"]]
         selected = any(layout["selected"] for layout in affected)
         if selected:
-            require_idle_mvs()
+            require_collectors_stopped()
         with db:
             for layout in affected:
                 config = CameraLayout(**layout)
@@ -1327,9 +1130,9 @@ def delete_camera(camera_id: str, revision: int):
                 db.execute("UPDATE camera_layouts SET profile='custom', cameras=?, parameters=?, selected=0 WHERE id=?",
                            (json.dumps(config.cameras), config.json(exclude={"name"}), layout["id"]))
             db.execute("UPDATE cameras SET archived=1, enabled=0, revision=revision+1 WHERE id=?", (camera_id,))
+            if selected:
+                reset_mvs_batch(db)
         runs.pop(camera_id, None)
-        if selected:
-            mvs_batch = None
     return Response(status_code=204)
 
 
@@ -1340,7 +1143,7 @@ def enable_camera(camera_id: str, settings: CameraEnable):
         if row is None:
             raise HTTPException(404, "相机不存在")
         run = runs.get(camera_id)
-        if not settings.enabled and run and run.thread.is_alive():
+        if not settings.enabled and run and run.is_active():
             page = "设备配置" if json.loads(row["config"])["mode"] == "virtual_line" else "MVS 相机"
             raise HTTPException(409, f"请先在「{page}」停止采集")
         db.execute("UPDATE cameras SET enabled=? WHERE id=?", (int(settings.enabled), camera_id))
@@ -1367,8 +1170,25 @@ def layout_public(row):
 
 
 def require_idle_mvs():
-    if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()):
+    if any(run.mvs_batch and run.is_active() for run in runs.values()):
         raise HTTPException(409, "请停止所有 MVS 采集后再修改正在使用的布局")
+
+
+@contextmanager
+def collector_control_lock():
+    directory = worker_socket(DATA).parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with (directory / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def require_collectors_stopped():
+    require_idle_mvs()
+    for socket in [worker_socket(DATA), *collector_artifacts(DATA)]:
+        proc, _ = find_service(ROOT, socket=socket)
+        if proc or socket.with_suffix(".systemd").exists():
+            raise HTTPException(409, "请在「服务管理」停止当前布局的采集进程后再切换布局")
 
 
 def require_layout_scan_compatibility(db, camera_id, scan_type):
@@ -1426,19 +1246,21 @@ def selected_mvs_cameras(db):
 def list_camera_layouts():
     with closing(connect_db()) as db:
         layouts = [layout_public(r) for r in db.execute("SELECT * FROM camera_layouts ORDER BY name, id")]
-        cameras = [public_camera(row) for row in hardware_rows(db)]
+        cameras = [public_camera(row, include_run_state=False) for row in hardware_rows(db)]
     return {"layouts": layouts, "cameras": cameras}
 
 
 def save_camera_layout(config, layout_id=None):
     global mvs_batch
-    with jobs_lock, closing(connect_db()) as db, db:
+    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
         old = load_layout(db, layout_id) if layout_id else None
         if layout_id and old is None:
             raise HTTPException(404, "布局不存在")
         validate_layout(config, hardware_rows(db), require_complete=bool(old and old["selected"]))
         if old and old["selected"]:
             require_idle_mvs()
+            if old["capture_groups"] != config.capture_groups:
+                require_collectors_stopped()
         if not config.name.strip():
             raise HTTPException(422, "请输入布局名称")
         parameters = config.json(exclude={"name"})
@@ -1449,7 +1271,7 @@ def save_camera_layout(config, layout_id=None):
             layout_id = uuid4().hex
             db.execute("INSERT INTO camera_layouts(id,name,profile,cameras,parameters) VALUES(?,?,?,?,?)", (layout_id, *fields))
         if old and old["selected"]:
-            mvs_batch = None
+            reset_mvs_batch(db)
         return load_layout(db, layout_id)
 
 
@@ -1466,23 +1288,23 @@ def update_camera_layout(layout_id: str, config: CameraLayout):
 @app.delete("/api/camera-layouts/{layout_id}", status_code=204)
 def delete_camera_layout(layout_id: str):
     global mvs_batch
-    with jobs_lock, closing(connect_db()) as db:
+    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db:
         layout = load_layout(db, layout_id)
         if layout is None:
             raise HTTPException(404, "布局不存在")
         if layout["selected"]:
-            require_idle_mvs()
+            require_collectors_stopped()
         with db:
             db.execute("DELETE FROM camera_layouts WHERE id=?", (layout_id,))
-        if layout["selected"]:
-            mvs_batch = None
+            if layout["selected"]:
+                reset_mvs_batch(db)
     return Response(status_code=204)
 
 
 @app.put("/api/camera-layout-selection")
 def select_camera_layout(selection: CameraLayoutSelection):
     global mvs_batch
-    with jobs_lock, closing(connect_db()) as db, db:
+    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
         if selection.layout_id:
             layout = load_layout(db, selection.layout_id)
             if layout is None:
@@ -1492,11 +1314,12 @@ def select_camera_layout(selection: CameraLayoutSelection):
             layout = None
         current = load_layout(db)
         if (current and current["id"]) != selection.layout_id:
-            require_idle_mvs()
+            require_collectors_stopped()
             db.execute("UPDATE camera_layouts SET selected=0 WHERE selected=1")
             if layout:
                 db.execute("UPDATE camera_layouts SET selected=1 WHERE id=?", (layout["id"],))
-            mvs_batch = None
+            migrate_layout_collectors(db, DATA, legacy_collector_settings(db).json())
+            reset_mvs_batch(db)
         return {"layout": load_layout(db)}
 
 
@@ -1515,9 +1338,90 @@ def layout_position(layout, camera_id):
                 "fov_width_mm": right - left}
 
 
-def mvs_settings(db):
+def legacy_mvs_settings(db):
     row = db.execute("SELECT config FROM mvs_workcell WHERE id=1").fetchone()
     return MvsWorkcellSettings.parse_raw(row["config"]) if row else MvsWorkcellSettings()
+
+
+def collector_settings(db, group):
+    layout = selected_layout(db)
+    if layout:
+        row = db.execute("SELECT config FROM layout_collector_settings WHERE layout_id=? AND group_id=?",
+                         (layout["id"], group)).fetchone()
+        if not row:
+            return CollectorSettings()
+    else:
+        row = db.execute("SELECT config FROM collector_group_settings WHERE group_id=?", (group,)).fetchone()
+        if not row:
+            row = db.execute("SELECT config FROM collector_settings WHERE id=1").fetchone()
+    if row:
+        return CollectorSettings.parse_raw(row["config"])
+    return legacy_collector_settings(db)
+
+
+def legacy_collector_settings(db):
+    legacy = legacy_mvs_settings(db)
+    baseline = CollectorProfile(**legacy.dict())
+    baseline.profile = os.getenv("INSPECTION_PROFILE") == "1"
+    baseline.cpu_fast_blackhat = os.getenv("INSPECTION_CPU_FAST_BLACKHAT", "1") == "1"
+    return CollectorSettings(detection_backend=legacy.detection_backend, cpu=baseline,
+                             gpu=baseline.copy(update={
+                                 "detect_threads": 1,
+                                 "fast_blackhat": os.getenv("INSPECTION_FAST_BLACKHAT") == "1",
+                                 "batch_ccl": os.getenv("INSPECTION_BATCH_CCL") == "1",
+                                 "profile_ccl": os.getenv("INSPECTION_PROFILE_CCL") == "1",
+                             }))
+
+
+def mvs_settings(db, group=DEFAULT_GROUP):
+    settings = collector_settings(db, group)
+    active = getattr(settings, settings.detection_backend)
+    return ActiveCollectorProfile(**active.dict(), detection_backend=settings.detection_backend,
+                                  speed_m_min=legacy_mvs_settings(db).speed_m_min)
+
+
+def layout_collector_groups(db):
+    layout = load_layout(db)
+    return sorted(set(layout["capture_groups"].values())) if layout else []
+
+
+@app.get("/api/collector-settings")
+def get_collector_settings(group: int | None = None):
+    with closing(connect_db()) as db:
+        groups = layout_collector_groups(db)
+        if group not in groups:
+            group = groups[0] if groups else None
+        layout = selected_layout(db)
+        deployments = current_deployment(DATA)[3]
+        return {"group": group, "groups": groups, "layout_id": layout["id"] if layout else None,
+                "deployed_groups": [item for item in groups if item in deployments],
+                "settings": collector_settings(db, group) if group is not None else None}
+
+
+@app.put("/api/collector-settings")
+def save_collector_settings(settings: CollectorSettings, group: int = DEFAULT_GROUP, layout_id: str = ""):
+    for label, profile in (("CPU", settings.cpu), ("GPU", settings.gpu)):
+        if profile.area_fps_mode == "custom" and profile.custom_fps is None:
+            raise HTTPException(422, f"请输入 {label} 的自定义面阵帧率")
+    settings.gpu.detect_threads = 1
+    with camera_action_lock, jobs_lock, closing(connect_db()) as db, db:
+        layout = selected_layout(db)
+        if not layout or layout_id != layout["id"] or group not in layout_collector_groups(db):
+            raise HTTPException(409, "当前布局已变化，请重新打开采集配置")
+        proc, _ = find_service(ROOT, socket=worker_socket(DATA, group, layout_id))
+        if proc:
+            require_online([group])
+        if any(run.group == group and run.is_active() for run in runs.values()):
+            raise HTTPException(409, f"请等待采集组 {group} 停止后再保存配置")
+        db.execute("INSERT OR REPLACE INTO layout_collector_settings VALUES(?,?,?)",
+                   (layout_id, group, settings.json()))
+    return settings
+
+
+def require_job_options(groups):
+    for group in groups:
+        if group_supports_job_options.get(group) is False:
+            raise HTTPException(409, f"采集组 {group} 的 C++ 版本过旧，请部署新版采集进程")
 
 
 def prepare_camera(row, thresholds, settings=None, layout=None):
@@ -1540,18 +1444,25 @@ def prepare_camera(row, thresholds, settings=None, layout=None):
 
 def current_mvs_batch(settings):
     global mvs_batch
-    if not any(run.mvs_batch and run.thread.is_alive() for run in runs.values()):
-        mvs_batch = MvsBatch(uuid4().hex, time.monotonic_ns() // 1_000_000, settings)
+    if not mvs_batch or (not any(run.mvs_batch and run.is_active() for run in runs.values())
+                         and not any(group_errors.values())):
+        mvs_batch = MvsBatch(uuid4().hex, time.monotonic_ns() // 1_000_000,
+                             MvsWorkcellSettings(speed_m_min=settings.speed_m_min))
+        with closing(connect_db()) as db, db:
+            db.execute("INSERT OR REPLACE INTO production_batch VALUES (1, ?)",
+                       (json.dumps(mvs_batch.specification()),))
+            db.execute("INSERT INTO production_rolls VALUES (?, ?, ?)",
+                       (mvs_batch.id, mvs_batch.epoch_ms, mvs_batch.id))
     return mvs_batch
 
 
-def launch_camera(row, config, batch=None, layout=None):
-    group = layout["capture_groups"].get(row["id"]) if layout else None
-    key = (layout["id"], group) if group is not None else None
-    run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch, camera_number=row["camera_number"],
-                    capture_group=key)
+def launch_camera(row, config, batch=None, layout=None, collection=None):
+    group = camera_group(row["id"], layout, config)
+    require_online([group])
+    run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch,
+                    camera_number=row["camera_number"], group=group, collection=collection)
+    run.start()
     runs[row["id"]] = run
-    run.thread.start()
 
 
 @app.get("/api/camera-run")
@@ -1559,8 +1470,20 @@ def camera_run_status():
     with jobs_lock, closing(connect_db()) as db:
         settings = mvs_settings(db)
         batch = mvs_batch
-        active = any(run.mvs_batch and run.thread.is_alive() for run in runs.values())
+        active = any(run.mvs_batch and run.is_active() for run in runs.values())
         layout, assigned = selected_mvs_cameras(db)
+        collector_groups = []
+        groups = current_deployment(DATA)[3]
+        for group in sorted(set(groups) | set((layout or {}).get("capture_groups", {}).values())):
+            profile = mvs_settings(db, group)
+            deployment = groups.get(group)
+            collector_groups.append({
+                "group": group, "gpu": deployment.gpu if deployment else None, "pid": group_pids.get(group),
+                "error": group_errors.get(group, "") if deployment else f"部署配置中没有采集组 {group}",
+                "area_fps_mode": profile.area_fps_mode, "custom_fps": profile.custom_fps,
+                "detection_backend": profile.detection_backend,
+                "detect_threads": profile.effective_detect_threads, "writer_threads": profile.writer_threads,
+            })
         rows = [row for row in assigned if row["enabled"]]
         scan_types = sorted({json.loads(row["config"]).get("scan_type", "area")
                              for row in (assigned if layout else rows)})
@@ -1571,10 +1494,13 @@ def camera_run_status():
         for camera, row in zip(cameras, rows):
             camera["capture_group"] = layout["capture_groups"].get(row["id"]) if layout else None
             run = runs.get(row["id"])
-            with run.control_lock if run else nullcontext():
-                worker = run.process if run else None
-                camera["capture_pid"] = (worker.group.process.pid if isinstance(worker, GroupCapture)
-                                         else worker.pid if worker else None)
+            camera["capture_pid"] = run.pid if run and run.is_active() else None
+            target = camera["capture_group"] or next(iter(groups), DEFAULT_GROUP)
+            error = (group_errors.get(target) if target in groups
+                     else f"部署配置中没有采集组 {target}")
+            camera["collector_available"] = target in groups and not error
+            if error:
+                camera.update(state="stopped", error=error)
             camera["layout_position"] = (layout_position(layout, row["id"])
                                          if camera["fov_height_mm"] is not None else None)
         results, mapped = [], {"defects": [], "gaps": []}
@@ -1597,32 +1523,41 @@ def camera_run_status():
         roll_id = batch.current_roll if batch else None
     return {"settings": settings.dict(), "active": active, "batch": roll_id,
             "cameras": cameras, "layout": layout, "unavailable": unavailable, "scan_types": scan_types,
-            "results": results, "recent_counts": counts, **mapped}
+            "results": results, "recent_counts": counts,
+            "collector_groups": collector_groups, **mapped}
 
 
 @app.post("/api/camera-run/change-paper")
 def change_mvs_paper(batch: str):
     global mvs_batch
-    with jobs_lock:
-        if mvs_batch is None or mvs_batch.current_roll != batch:
+    with jobs_lock, closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        current = read_production_batch(db)
+        if current is None or batch != current.current_roll:
             raise HTTPException(409, "当前卷已更新，请刷新后重试")
-        if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()):
-            mvs_batch.paper_changes.append((time.monotonic_ns() // 1_000_000, uuid4().hex))
-        else:
+        if not any(run.mvs_batch and run.is_active() for run in runs.values()):
+            require_online(current_deployment(DATA)[3])
+            db.execute("DELETE FROM production_batch WHERE id=1")
             mvs_batch = None
+        else:
+            last = db.execute("SELECT MAX(epoch) FROM production_rolls WHERE batch=?", (current.id,)).fetchone()[0]
+            epoch = max(last + 1, time.monotonic_ns() // 1_000_000)
+            roll = uuid4().hex
+            db.execute("INSERT INTO production_rolls VALUES (?, ?, ?)", (current.id, epoch, roll))
+            mvs_batch = MvsBatch(current.id, current.epoch_ms, current.settings, roll)
         return {"batch": mvs_batch.current_roll if mvs_batch else None}
 
 
 @app.put("/api/camera-run/settings")
-def set_camera_run_settings(settings: MvsWorkcellSettings):
-    if settings.area_fps_mode == "custom" and settings.custom_fps is None:
-        raise HTTPException(422, "请输入自定义面阵帧率")
+def set_camera_run_settings(speed: WorkcellSpeed):
     with jobs_lock, closing(connect_db()) as db, db:
-        if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()):
+        require_online(current_deployment(DATA)[3])
+        if any(run.mvs_batch and run.is_active() for run in runs.values()):
             raise HTTPException(409, "请停止所有 MVS 相机后再修改工位参数")
+        settings = legacy_mvs_settings(db).copy(update={"speed_m_min": speed.speed_m_min})
         db.execute("""INSERT INTO mvs_workcell(id, config) VALUES(1, ?)
                       ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (settings.json(),))
-    return settings
+    return speed
 
 
 def mvs_virtual_producer_in_use():
@@ -1670,7 +1605,7 @@ def check_mvs_virtual_access(pending, recover_access):
         return []
     if not recover_access:
         return stale
-    if any(run.mvs_batch and run.thread.is_alive() for run in runs.values()) or mvs_virtual_producer_in_use():
+    if any(run.mvs_batch and run.is_active() for run in runs.values()) or mvs_virtual_producer_in_use():
         raise HTTPException(409, "MVS 虚拟设备仍在使用。请停止 MVS 采集并关闭占用虚拟设备的程序后重试。")
 
     temporary = None
@@ -1715,7 +1650,7 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
             config = CameraConfig.parse_raw(row["config"])
             if row["enabled"] and config.mode == "gige" and config.serial in serials:
                 run = runs.get(row["id"])
-                if run and run.thread.is_alive():
+                if run and run.is_active():
                     raise HTTPException(409, "请先停止目标相机采集")
                 pending.append((row, config))
         if {config.serial for _, config in pending} != serials:
@@ -1724,18 +1659,20 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
         for row, _ in pending:
             run = runs.get(row["id"])
             if run and run.access_blocked:
-                run.access_blocked = False
-                run.error = ""
+                collector_rpc("ack_access", group=run.group, id=row["id"])
         return {"disconnected": disconnected}
 
 
 @app.post("/api/camera-run/{action}")
 @app.post("/api/camera-run/groups/{group}/{action}")
-def control_camera_run(action: Literal["start", "stop"], group: int | None = None):
+def control_camera_run(action: Literal["start", "stop"], group: int | None = None, layout_id: str | None = None):
     with camera_action_lock:
+        if layout_id is not None and current_deployment(DATA)[0] != layout_id:
+            raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
         result = apply_camera_run_action(action, group)
-        if isinstance(result, MvsWorkcellSettings):
-            validate_detection_backend(result)
+        if "count" not in result:
+            for target, settings in result.items():
+                validate_detection_backend(settings, target)
             return apply_camera_run_action(action, group, gpu_checked=True)
         return result
 
@@ -1753,6 +1690,8 @@ def apply_camera_run_action(action, group, *, gpu_checked=False):
             if unavailable:
                 raise HTTPException(409, "请先启用布局成员：" + "、".join(unavailable))
         rows = [row for row in assigned if row["enabled"]]
+        if group is not None:
+            require_online([group])
         if action == "stop":
             for row in rows:
                 run = runs.get(row["id"])
@@ -1761,34 +1700,54 @@ def apply_camera_run_action(action, group, *, gpu_checked=False):
             return {"count": len(rows)}
         if not rows:
             raise HTTPException(409, "请先启用至少一台 MVS 相机")
-        settings = mvs_settings(db)
         thresholds = detection_thresholds(db)
         pending = []
+        profiles = {}
         for row in rows:
             run = runs.get(row["id"])
-            if run and run.thread.is_alive():
-                if run.stop.is_set():
+            if run and run.is_active():
+                if run.is_stopping():
                     raise HTTPException(409, "部分相机正在停止，请稍后启动")
                 continue
-            pending.append((row, prepare_camera(row, thresholds, settings, layout)))
-        if pending and settings.detection_backend == "gpu" and not gpu_checked:
-            return settings
-        stale = check_mvs_virtual_access(pending, recover_access=False)
+            target = camera_group(row["id"], layout, CameraConfig.parse_raw(row["config"]))
+            if target not in profiles:
+                profiles[target] = mvs_settings(db, target)
+            settings = profiles[target]
+            pending.append((row, prepare_camera(row, thresholds, settings, layout), settings))
+        require_online(profiles)
+        require_job_options(profiles)
+        gpu_groups = {target: settings for target, settings in profiles.items() if settings.detection_backend == "gpu"}
+        if gpu_groups and not gpu_checked:
+            return gpu_groups
+        stale = check_mvs_virtual_access([(row, config) for row, config, _ in pending], recover_access=False)
         if stale:
             return {"count": 0, "recovery_required": stale}
         if pending:
-            batch = current_mvs_batch(settings)
-            for row, config in pending:
-                launch_camera(row, config, batch, layout)
+            batch = current_mvs_batch(pending[0][2])
+            started = []
+            try:
+                for row, config, settings in pending:
+                    launch_camera(row, config, batch, layout, settings)
+                    started.append(runs[row["id"]])
+            except HTTPException:
+                for run in started:
+                    try:
+                        run.request_stop()
+                    except HTTPException:
+                        LOG.exception("Cannot roll back camera start %s", run.camera_id)
+                raise
         return {"count": len(pending)}
 
 
 @app.post("/api/cameras/{camera_id}/{action}")
-def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"]):
+def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"], layout_id: str | None = None):
     with camera_action_lock:
+        if layout_id is not None and current_deployment(DATA)[0] != layout_id:
+            raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
         result = apply_camera_action(camera_id, action)
-        if isinstance(result, MvsWorkcellSettings):
-            validate_detection_backend(result)
+        if isinstance(result, tuple):
+            settings, target = result
+            validate_detection_backend(settings, target)
             return apply_camera_action(camera_id, action, gpu_checked=True)
         return result
 
@@ -1802,26 +1761,28 @@ def apply_camera_action(camera_id, action, *, gpu_checked=False):
                 raise HTTPException(409, "请先启动线阵仿真相机")
             run.trigger()
         elif action == "start":
-            if run and run.thread.is_alive() and run.stop.is_set():
+            if run and run.is_active() and run.is_stopping():
                 raise HTTPException(409, "采集正在停止，请稍后再启动")
-            if not run or not run.thread.is_alive():
-                settings = layout = None
-                if json.loads(row["config"])["mode"] != "virtual_line":
-                    with closing(connect_db()) as db:
-                        layout = load_layout(db)
-                        settings = mvs_settings(db)
-                        if layout and camera_id not in layout["cameras"]:
-                            raise HTTPException(409, "此相机不在当前选用的布局内")
-                        if layout:
-                            validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
+            if not run or not run.is_active():
                 with closing(connect_db()) as db:
-                    config = prepare_camera(row, detection_thresholds(db), settings, layout)
-                if settings and settings.detection_backend == "gpu" and not gpu_checked:
-                    return settings
+                    raw = CameraConfig.parse_raw(row["config"])
+                    virtual = raw.mode == "virtual_line"
+                    layout = None if virtual else load_layout(db)
+                    if layout and camera_id not in layout["cameras"]:
+                        raise HTTPException(409, "此相机不在当前选用的布局内")
+                    if layout:
+                        validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
+                    target = camera_group(camera_id, layout, raw)
+                    settings = mvs_settings(db, target)
+                    config = prepare_camera(row, detection_thresholds(db), None if virtual else settings, layout)
+                require_online([target])
+                require_job_options([target])
+                if settings.detection_backend == "gpu" and not gpu_checked:
+                    return settings, target
                 stale = check_mvs_virtual_access([(row, config)], recover_access=False)
                 if stale:
                     return {"recovery_required": stale}
-                launch_camera(row, config, current_mvs_batch(settings) if settings else None, layout)
+                launch_camera(row, config, None if virtual else current_mvs_batch(settings), layout, settings)
         elif run:
             run.request_stop()
         return public_camera(row)
@@ -1876,10 +1837,13 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
         image = path / "input"
         try:
             await write_upload(request, image)
-            result = await asyncio.to_thread(engine_command, ["replay", str(image), str(path), *args, *fov,
-                                                              *physical_args(recipe), str(recipe.stain_area_mm2),
-                                                              detection_options(recipe)], 15)
-            return await asyncio.to_thread(save_result, None, "图片回放", None, recipe, run_id, result)
+            saved = await asyncio.to_thread(
+                engine_command, ["replay", str(image), str(path), *args, *fov, *physical_args(recipe),
+                      str(recipe.stain_area_mm2), detection_options(recipe)], 60,
+                record={"run": run_id, "recipe": recipe.dict()})
+            with closing(connect_db()) as db:
+                row = db.execute(f"SELECT {RESULT_FIELDS} FROM inspections WHERE id=?", (saved["id"],)).fetchone()
+                return result_row(row)
         finally:
             image.unlink(missing_ok=True)
             if not any(path.iterdir()):
@@ -2033,13 +1997,9 @@ def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "
     legacy = result.get("evidence")
     if not original and legacy and re.fullmatch(r"[0-9]+\.jpg", legacy) and (directory / legacy).is_file():
         box = [str(defect[key]) for key in ("x", "y", "width", "height")]
-        try:
-            process = subprocess.run([str(ENGINE), "crop-evidence", str(directory / legacy), *box],
-                                     capture_output=True, timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise HTTPException(503, "历史证据图裁剪失败") from exc
-        if process.returncode == 0 and process.stdout:
-            return Response(process.stdout, media_type="image/jpeg")
+        result = engine_command(["crop-evidence", str(directory / legacy), *box], 5)
+        if result.get("binary_hex"):
+            return Response(bytes.fromhex(result["binary_hex"]), media_type="image/jpeg")
     raise HTTPException(404, "缺陷局部图不存在")
 
 

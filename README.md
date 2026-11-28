@@ -1,10 +1,10 @@
 # ai-inspection · 多相机外观缺陷检测
 
-本地外观检测原型。C++17 程序通过海康 MVS 采图，用 OpenCV 检测黑点、头发丝和破损。FastAPI 提供设备配置、图片回放、证据查询及统计，结果保存在 SQLite。一个相机对应一个服务端监控线程和一个独立的 C++ 采集检测进程，各自重连。关闭网页后，已启动的相机继续运行。
+本地外观检测原型。C++17 程序通过海康 MVS 采图，用 OpenCV 检测黑点、头发丝和破损。FastAPI 提供设备配置、图片回放、证据查询及统计，结果保存在 SQLite。C++ 采集服务在同一进程内管理各相机的采集、检测、重连和 SQLite 入库。Web 通过本机 Unix 套接字发控制请求，直接从 SQLite 查询历史。
 
 ## 启动
 
-需要 C++17、CMake、OpenCV C++ 开发包和 Python 3.10+。连接海康设备时在构建前安装 MVS SDK，默认目录为 `/opt/MVS`。没有 SDK 时可构建纯回放版本。
+需要 C++17、CMake、OpenCV C++ 开发包、SQLite 3.35+、cJSON 和 Python 3.10+。Ubuntu 可安装 `libsqlite3-dev` 和 `libcjson-dev`。连接海康设备时在构建前安装 MVS SDK，默认目录为 `/opt/MVS`。没有 SDK 时可构建纯回放版本。
 
 ```bash
 ./ctl.sh build
@@ -16,9 +16,25 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 
 `./ctl.sh start` 在前台运行 Web 服务，按 Ctrl+C 停止 Web。`./ctl.sh daemon` 在后台启动 Web，`./ctl.sh restart` 重启 Web，`./ctl.sh status` 查看 Web 状态，`./ctl.sh stop` 停止 Web。后台启动会等待健康检查，Web 日志写入数据目录下的 `uvicorn.log`。自定义端口时给 Web 命令传相同的 `PORT`。
 
-首次启动 Web 时会自动启动独立的采集服务。它管理 C++ 采集进程并写入 SQLite，日志在数据目录下的 `collector.log`。Web 停止或重启期间，正在运行的采集会继续，重新打开页面可查看同一采集会话和期间写入的结果。可用 `./ctl.sh collector-status` 查看采集服务，`./ctl.sh collector-start` 单独启动它。要关闭采集服务及其管理的采集进程，用 `./ctl.sh collector-stop`。自定义数据目录时，为这些命令和 Web 启动命令传相同的 `INSPECTION_DATA`。采集服务默认加载 `build/inspection_engine`。
+## 按采集组部署
 
-从旧版升级时，旧 Web 进程仍拥有其已启动的采集进程。首次切换请安排在停采窗口，并在新版启动后重新启动采集。
+每个采集组运行一个常驻 C++ 进程。Web 使用该组独立的 Unix 套接字控制组内的相机，各组使用同一 SQLite 数据库。每帧记录包含采集组、相机、会话和检测配方。各组按采集时间归入同一生产卷，Web 重启期间仍会持续采集和入库。
+
+采集组以布局 ID 和组号共同标识。同号组在不同布局中分别保存检测配置、GPU UUID、采集卡接口和恢复策略。先在「MVS 相机」选择布局，再在「服务管理」为未部署的组保存部署并启动进程，在「采集配置」保存检测参数，最后回到「MVS 相机」启动采集。GPU UUID 留空表示只用 CPU。切换布局前，先在「服务管理」停止旧布局的采集进程。
+
+升级时，原有 SQLite 组配置和 `collector-groups.json` 的部署会一次性迁到当前选中的布局，其他布局可以在页面独立配置。首次升级先安排停采，执行 `./ctl.sh collector-stop` 停止旧进程，构建并重启 Web 后，再启动当前布局所需的组。无布局时保留兼容的默认进程，用于仿真和命令行操作。各命令和 Web 使用相同的 `INSPECTION_DATA`。
+
+```bash
+./ctl.sh collector-start        # 启动所有组进程，等待页面启动相机
+./ctl.sh collector-status       # 查看各组状态
+./ctl.sh collector-stop 2       # 停止组 2 的进程和采集
+./ctl.sh collector-restart 2    # 重启组 2 的进程，重启后等待操作员启动相机
+./ctl.sh restart                # Web 已在运行时，只重启 Web
+```
+
+组日志为数据目录下的 `collector-<布局标识>-group-<组号>.log`。要由 systemd 用户会话自动重启异常退出的组，使用 `INSPECTION_GROUP_SUPERVISOR=systemd ./ctl.sh collector-start`，需要可用的 systemd 用户会话。在已运行普通后台组进程的机器上切换到 systemd 前，先安排停采并停止对应进程。启用 `resume` 时，异常退出的组重新启动后会恢复异常前已启动的相机，建立新会话并写入中断记录。网页主动停采和 `collector-stop` 清除恢复状态。瞬态 systemd 服务在主机重启后需要重新启动。
+
+数据库和历史证据沿用。调整组号、GPU 或采集卡绑定前先停止受影响的组进程。
 
 1. **检测项目与参数**：「缺陷检测配置」保存全局检测阈值。在「设备配置」为各台相机选择检测项目和良品参考图。黑白可选黑点、头发丝和破损，彩色仅检测异色脏污。图片回放在「检测结果」选择相机参数，使用其检测项目、参考图和视野，以及已保存的全局阈值。破损回放需要同尺寸、同工装位置的良品参考图，工件应亮于背景。
 2. **连接相机**：在「设备配置」点击「新增」或相机行的「编辑」，再在弹窗中点击「发现设备」选择绑定，也可手动填写。GigE 通过相机 IP 或序列号匹配。采集卡通过 MVS 发现的 CXP／Camera Link 接口 ID 和相机序列号匹配。保存相机及配方后，在配置列表拖动滑块启用，再到「MVS 相机」启动采集。MVS 新配置和升级前已有配置默认未启用。停采后可编辑配置或关闭启用。线阵仿真也通过「设备配置」的滑块启用，启用后在同一页启停或手动触发。删除配置会解除布局绑定并保留历史检测记录。
@@ -31,8 +47,9 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 检测结果记录实际使用的 `spot_kernel_size`。命令行对照脚本仍可通过 `INSPECTION_SPOT_KERNEL=7`、`9` 或 `21`
 测试仅启用黑点且未传核半径的旧格式命令。
 
-`INSPECTION_PROFILE=1` 可在短时压测中开启逐帧检测分段计时。停采后用
-`./ctl.sh collector-stop` 和 `INSPECTION_PROFILE=1 ./ctl.sh collector-start` 启用，再启动采集组。
+在「采集配置」选择采集组，设置 CPU 和 GPU 两套参数，并为该组选择唯一的生效模式。停止目标组后保存配置，再从「MVS 相机」启动该组。帧率、线程和检测优化开关在新采集任务开始时加载，无需重启 Web 或 C++ 进程。其他采集组可继续运行。未单独保存的组沿用旧版配置。环境变量实验开关仍可用于直接运行检测引擎和命令行对照测试。
+
+逐帧分段计时适合短时压测，可在「采集配置」开启。
 检测记录的 `timing_ms` 包含 CUDA stream 事件耗时和主机侧耗时。`first_frame` 标记每个检测线程的首帧。
 黑白路径分别记录启用的黑点、头发丝和破损连通域。两种暗缺陷共用核时只做一次暗候选连通域。
 同时设置 `INSPECTION_PROFILE_CCL=1` 可把每次连通域细分为标记、汇总、摘要回传及主机等待。
@@ -48,7 +65,7 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 ./ctl.sh restart
 ```
 
-脚本会优先使用项目内的 `build/opencv-cuda-sdk/lib/cmake/opencv4`。外部安装可用 `OpenCV_DIR=/path/to/opencv/lib/cmake/opencv4 ./ctl.sh build` 指定，必要时用 `CMAKE_CUDA_ARCHITECTURES=86` 指定目标架构。停采后在「MVS 相机」工位参数选择 CPU 或 GPU，保存并启动。运行表会显示最近一帧实际使用的后端。
+脚本会优先使用项目内的 `build/opencv-cuda-sdk/lib/cmake/opencv4`。外部安装可用 `OpenCV_DIR=/path/to/opencv/lib/cmake/opencv4 ./ctl.sh build` 指定，必要时用 `CMAKE_CUDA_ARCHITECTURES=86` 指定目标架构。停止目标组后在「采集配置」选择 CPU 或 GPU，保存后在「MVS 相机」启动该组。运行表会显示最近一帧实际使用的后端。
 
 GPU 路径处理黑帽形态学、破损掩膜、色斑 Lab 和色差、连通域标记以及面积和外接框汇总。黑点和头发丝的外接旋转矩形仍由 CPU 根据局部标签计算。色差接近判定阈值、连通域过多或 CUDA 执行失败时会回退到 CPU。当前 MVS SDK 仍将帧送到主机内存，由检测引擎上传 GPU。直接写显存需要适配采集卡的 GPUDirect SDK。对于命令行回放，可用 `INSPECTION_OPENCV_CUDA=0` 在同一 CUDA 构建中对比 CPU 耗时。
 

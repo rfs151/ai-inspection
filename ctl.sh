@@ -8,7 +8,7 @@ fi
 python="${PYTHON:-$python}"
 
 command="${1:-start}"
-if [[ "$command" == start || "$command" == daemon || "$command" == restart || "$command" == collector-start ]]; then
+if [[ "$command" == start || "$command" == daemon || "$command" == restart || "$command" == collector-start || "$command" == collector-restart ]]; then
   export HOST="${HOST:-0.0.0.0}"
   export INSPECTION_ENGINE="${INSPECTION_ENGINE:-$PWD/build/inspection_engine}"
   if [[ ! -x "$INSPECTION_ENGINE" ]]; then
@@ -36,9 +36,10 @@ case "$command" in
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMVS_ROOT="${MVS_ROOT:-/opt/MVS}" "${options[@]}"
     cmake --build build --parallel
     ;;
-  start|daemon|status|stop|restart|collector-start|collector-status|collector-stop)
-    exec "$python" - "$command" <<'PY'
+  start|daemon|status|stop|restart|collector-start|collector-status|collector-stop|collector-restart)
+    exec "$python" - "$command" "${2:-}" <<'PY'
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,39 +50,9 @@ import sys
 import time
 import urllib.request
 
-from api.worker_socket import WorkerConnection, worker_socket
-
-
-def option(args, name, default):
-    for index, arg in enumerate(args):
-        if arg == name and index + 1 < len(args):
-            return args[index + 1]
-        if arg.startswith(name + "="):
-            return arg.split("=", 1)[1]
-    return default
-
-
-def find_service(root, *, port=None, socket=None):
-    services = []
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            if not proc.name.isdecimal() or (proc / "cwd").readlink() != root:
-                continue
-            args = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
-            if args[1:3] != ["-m", "uvicorn"] or len(args) < 4:
-                continue
-            if socket is not None:
-                matches = args[3] == "api.app:app" and option(args, "--uds", None) == str(socket)
-            else:
-                matches = (args[3] in ("api.web:app", "api.app:app") and not option(args, "--uds", None)
-                           and int(option(args, "--port", "8000")) == port)
-            if matches:
-                services.append((proc, args))
-        except (OSError, ValueError):
-            continue
-    if len(services) > 1:
-        sys.exit(f"{socket or port} 找到多个项目服务，请检查进程后再试")
-    return services[0] if services else (None, [])
+from api.service_process import collector_artifacts, find_service, option
+from api.collector_groups import CollectorGroup, current_deployment, has_group_config
+from api.worker_socket import WorkerConnection, layout_namespace, worker_socket
 
 
 def stop_service(proc):
@@ -92,7 +63,7 @@ def stop_service(proc):
     try:
         signal.pidfd_send_signal(fd, signal.SIGTERM)
         if not select.select([fd], [], [], 30)[0]:
-            sys.exit("服务未在 30 秒内完成关闭，请查看服务日志")
+            raise RuntimeError("服务未在 30 秒内完成关闭，请查看服务日志")
     except ProcessLookupError:
         pass
     finally:
@@ -105,7 +76,7 @@ def data_directory(root, env):
 
 
 def web_args(interpreter, host, port):
-    return [interpreter, "-m", "uvicorn", "api.web:app", "--host", host, "--port", str(port),
+    return [interpreter, "-m", "uvicorn", "api.app:app", "--host", host, "--port", str(port),
             "--no-access-log", "--timeout-graceful-shutdown", "8"]
 
 
@@ -140,7 +111,7 @@ def start_background(root, port, host, interpreter, env):
 def collector_healthy(socket):
     connection = WorkerConnection(socket, timeout=0.5)
     try:
-        connection.request("GET", "/api/health")
+        connection.request("POST", "/rpc", '{"action":"health"}')
         with connection.getresponse() as response:
             return response.status == 200 and json.load(response).get("status") == "ok"
     except (OSError, ValueError, EOFError):
@@ -149,67 +120,132 @@ def collector_healthy(socket):
         connection.close()
 
 
-def manage_collector(root, interpreter, env, action):
+def manage_collector(root, interpreter, env, action, selected="", allow_partial=False):
     data = data_directory(root, env)
-    socket = worker_socket(data)
-    if action == "status":
-        proc, _ = find_service(root, socket=socket)
-        if proc is None:
-            print("采集服务未运行")
-            sys.exit(1)
-        print(f"采集服务正在运行（PID {proc.name}）")
-        return
-    if action == "stop" and not socket.parent.is_dir():
-        print("采集服务未运行")
-        return
-    socket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (socket.parent / "control.lock").open("a") as lock:
+    socket_dir = worker_socket(data).parent
+    socket_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (socket_dir / "control.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        proc, _ = find_service(root, socket=socket)
-        if action == "stop":
-            if proc:
-                stop_service(proc)
-            else:
-                print("采集服务未运行")
-            return
-        if proc:
-            if not collector_healthy(socket):
-                sys.exit(f"现有采集服务未响应（PID {proc.name}），请查看 {data / 'collector.log'}")
-            print(f"采集服务已运行（PID {proc.name}）")
-            return
-
-        if collector_healthy(socket):
-            print("采集服务已运行")
-            return
-        if socket.is_socket():
-            socket.unlink()
-        log = data / "collector.log"
-        with log.open("ab") as output:
-            service = subprocess.Popen([interpreter, "-m", "uvicorn", "api.app:app", "--uds", str(socket),
-                                        "--no-access-log", "--no-proxy-headers"],
-                                       cwd=root, env={**env, "INSPECTION_DATA": str(data)},
-                                       stdin=subprocess.DEVNULL, stdout=output,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and service.poll() is None:
-            if collector_healthy(socket) and service.poll() is None:
-                print(f"采集服务已启动（PID {service.pid}），日志：{log}")
-                return
-            time.sleep(0.2)
-        if service.poll() is None:
-            service.terminate()
+        legacy, _ = find_service(root, socket=worker_socket(data))
+        service_env = {**env, "INSPECTION_DATA": str(data)}
+        service_env.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
+        if action in ("start", "restart"):
+            subprocess.run([interpreter, "-c", "from api.app import initialize; initialize()"],
+                           cwd=root, env=service_env, check=True)
+        try:
+            layout, _, layout_groups, groups = current_deployment(data, env)
+            selected_group = int(selected) if selected else None
+        except ValueError as exc:
+            sys.exit(str(exc))
+        if "INSPECTION_EXPECT_LAYOUT" in env and env["INSPECTION_EXPECT_LAYOUT"] != layout:
+            sys.exit("当前布局已变化，请刷新服务管理页面")
+        if selected_group is not None and selected_group not in groups:
+            sys.exit(f"当前布局未部署采集组 {selected_group}")
+        targets = [(layout, group, groups.get(group, CollectorGroup()))
+                   for group in ([selected_group] if selected_group is not None else
+                                 (list(groups) if action != "status" else layout_groups))]
+        expected = {worker_socket(data, group, layout) for group in groups}
+        stale = [socket for socket in collector_artifacts(data) if socket not in expected and
+                 (socket.with_suffix(".systemd").exists() or find_service(root, socket=socket)[0])]
+        if action in ("start", "restart") and (legacy or stale):
+            sys.exit("其他布局或旧版采集进程仍在运行，请先执行 ./ctl.sh collector-stop")
+        if action == "stop" and selected_group is None:
+            if legacy:
+                stop_service(legacy)
+            for socket in stale:
+                group = int(socket.stem.rsplit("-", 1)[1])
+                scope = socket.stem.split("-group-")[0] if "-group-" in socket.stem else ""
+                control_group(root, service_env, data, group, CollectorGroup(), "stop", socket, scope)
+        errors = []
+        for scope, group, config in targets:
             try:
-                service.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                service.kill()
-                service.wait()
-        sys.exit(f"采集服务未能启动，请查看日志：{log}")
+                control_group(root, service_env, data, group, config, action,
+                              worker_socket(data, group, scope), layout_namespace(scope))
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                errors.append(f"采集组 {group} · {exc}")
+        if errors:
+            message = "\n".join(errors)
+            if not allow_partial or len(errors) == len(targets):
+                sys.exit(message)
+            print(message, file=sys.stderr)
+
+
+def control_group(root, env, data, group, config, action, socket, scope):
+    proc, _ = find_service(root, socket=socket)
+    key = hashlib.sha256(os.fsencode(data)).hexdigest()[:12]
+    unit = f"ai-inspection-{key}-{socket.stem}"
+    unit_file = socket.with_suffix(".systemd")
+    managed = unit_file.exists()
+    if action == "status":
+        if proc is None:
+            print(f"采集组 {group} 未运行")
+        else:
+            state = "运行中" if collector_healthy(socket) else "未响应"
+            print(f"采集组 {group} {state}（PID {proc.name}，GPU {config.gpu or '默认/CPU'}）")
+        return
+    if action in ("stop", "restart"):
+        if managed:
+            stop = subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, text=True)
+            if stop.returncode:
+                state = subprocess.run(["systemctl", "--user", "show", "-p", "LoadState", "--value", unit],
+                                       capture_output=True, text=True)
+                if state.stdout.strip() != "not-found":
+                    raise RuntimeError(stop.stderr.strip() or f"无法停止 systemd 服务 {unit}")
+            unit_file.unlink()
+        elif proc:
+            stop_service(proc)
+        socket.with_suffix(".jobs.json").unlink(missing_ok=True)
+        if action == "stop":
+            return
+        proc = None
+    if proc and collector_healthy(socket):
+        print(f"采集组 {group} 已运行（PID {proc.name}）")
+        return
+    if proc:
+        raise RuntimeError(f"现有进程未响应（PID {proc.name}）")
+    if managed and action == "start":
+        raise RuntimeError(f"systemd 已管理该组，恢复中或已退出，可查看日志或执行 ./ctl.sh collector-restart {group}")
+    log = data / f"collector-{socket.stem}.log"
+    child_env = {**env, "INSPECTION_COLLECTOR_GROUP": str(group),
+                 "INSPECTION_RESUME_GROUP": str(int(config.resume))}
+    if (scope or has_group_config(data, env)) and not config.inherit_gpu:
+        child_env["CUDA_VISIBLE_DEVICES"] = config.gpu or ""
+    args = [str(Path(env["INSPECTION_ENGINE"]).resolve()), "collector", str(socket), str(data)]
+    if env.get("INSPECTION_GROUP_SUPERVISOR") == "systemd" or managed:
+        settings = [f"--setenv={key}={value}" for key, value in child_env.items()
+                    if key.startswith(("INSPECTION_", "MVCAM_", "MVSDK_", "CUDA_", "OPENCV_"))
+                    or key in ("LD_LIBRARY_PATH", "PATH")]
+        subprocess.run(["systemd-run", "--user", "--collect", "--unit", unit,
+                        "--working-directory", str(root), "--property=Restart=on-failure",
+                        "--property=RestartSec=3s", "--property=TimeoutStopSec=30s",
+                        f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}",
+                        *settings, *args], check=True)
+        unit_file.touch()
+        service = None
+    else:
+        with log.open("ab") as output:
+            service = subprocess.Popen(args, cwd=root, env=child_env, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and (service is None or service.poll() is None):
+        if collector_healthy(socket):
+            print(f"采集组 {group} 已启动，日志 {log}")
+            return
+        time.sleep(0.2)
+    if service and service.poll() is None:
+        service.terminate()
+        try:
+            service.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            service.kill()
+            service.wait()
+    raise RuntimeError(f"未能启动，请查看 {log}")
 
 
 root = Path.cwd()
 command = sys.argv[1]
 if command.startswith("collector-"):
-    manage_collector(root, sys.executable, os.environ, command.removeprefix("collector-"))
+    manage_collector(root, sys.executable, os.environ, command.removeprefix("collector-"), sys.argv[2])
     sys.exit(0)
 port_value = os.getenv("PORT") or "8100"
 if not port_value.isdecimal() or not 1 <= int(port_value) <= 65535:
@@ -241,20 +277,28 @@ with (runtime / f".ctl-{port}.lock").open("a") as lock:
             env = dict(entry.split("=", 1) for entry in entries if "=" in entry)
         except FileNotFoundError:
             pass
-    if proc:
-        stop_service(proc)
-    elif command == "stop":
-        print(f"端口 {port} 的项目服务未运行")
     if command in ("start", "daemon", "restart"):
         env.update(os.environ)
         host = env["HOST"]
         interpreter = sys.executable if not args or os.getenv("PYTHON") else args[0]
-        manage_collector(root, interpreter, env, "start")
-        if command != "start":
-            start_background(root, port, host, interpreter, env)
+        if command != "restart" or not proc:
+            manage_collector(root, interpreter, env, "start", allow_partial=True)
+        else:
+            legacy, _ = find_service(root, socket=worker_socket(data_directory(root, env)))
+            if legacy:
+                sys.exit("请在页面停采后执行 ./ctl.sh collector-stop 和 ./ctl.sh collector-start，再重启 Web")
+    if proc:
+        try:
+            stop_service(proc)
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+    elif command == "stop":
+        print(f"端口 {port} 的项目服务未运行")
+    if command in ("daemon", "restart"):
+        start_background(root, port, host, interpreter, env)
 if command == "start":
     os.execvpe(interpreter, web_args(interpreter, host, port), env)
 PY
     ;;
-  *) echo "用法：$0 build | start | daemon | status | stop | restart | collector-start | collector-status | collector-stop" >&2; exit 1 ;;
+  *) echo "用法：$0 build | start | daemon | status | stop | restart | collector-start | collector-status [组号] | collector-stop [组号] | collector-restart [组号]" >&2; exit 1 ;;
 esac
