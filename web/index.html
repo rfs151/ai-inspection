@@ -271,7 +271,9 @@ a { color: #9bcfff }
   <form id="recipe">
     <div class="row">
       <button type="submit" id="save-recipe" disabled>保存检测参数</button>
-      <button type="button" id="recipe-doc">应用产线文档阈值</button>
+      <button type="button" id="recipe-doc" disabled>应用产线文档阈值</button>
+      <button type="button" id="recipe-retry" hidden>重新读取参数</button>
+      <span id="recipe-status" role="status">正在读取全局检测参数…</span>
     </div>
     <p>启用毫米阈值的相机需要标定横向和纵向视野（FOV）。</p>
     <fieldset>
@@ -440,7 +442,10 @@ async function api(path, options) {
   const response = await fetch(path, options);
   if (response.status === 204) return;
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail));
+  if (!response.ok) {
+    const message = typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail);
+    throw Object.assign(new Error(message), {status: response.status});
+  }
   return result;
 }
 const json = (method, data) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
@@ -1008,10 +1013,27 @@ async function saveCamera() {
 }
 on('camera', 'submit', saveCamera);
 async function loadDetectionThresholds() {
-  const thresholds = await api('/api/detection-thresholds');
-  for (const [key, value] of Object.entries(thresholds)) recipeForm.elements[key].value = value;
-  byId('save-recipe').disabled = false;
+  const status = byId('recipe-status');
+  const retry = byId('recipe-retry');
+  status.textContent = '正在读取全局检测参数…';
+  retry.hidden = true;
+  try {
+    const thresholds = await api('/api/detection-thresholds', {signal:AbortSignal.timeout(10000)});
+    for (const [key, value] of Object.entries(thresholds)) {
+      const field = recipeForm.elements.namedItem(key);
+      if (field) field.value = value;
+    }
+    status.textContent = '';
+    byId('save-recipe').disabled = false;
+    byId('recipe-doc').disabled = false;
+  } catch (error) {
+    status.textContent = error.status === 404 || error.status === 405
+      ? '采集服务尚未加载全局参数接口。请在停采后重启采集服务，再重新读取。'
+      : '无法读取全局检测参数，请确认采集服务正常运行后重试。';
+    retry.hidden = false;
+  }
 }
+on('recipe-retry', 'click', loadDetectionThresholds);
 on('recipe', 'submit', async () => {
   const button = byId('save-recipe');
   if (button.disabled) return;
@@ -1097,7 +1119,7 @@ on('clear-results', 'click', async () => {
   }
 });
 modeFields();
-loadDetectionThresholds().catch(error => notice(error.message));
+loadDetectionThresholds();
 refresh().catch(error => notice(error.message));
 setInterval(() => { if (!document.hidden) refresh().catch(error => notice(error.message)); }, 3000);
 const demoForm = byId('demo-form');
