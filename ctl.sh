@@ -8,7 +8,7 @@ fi
 python="${PYTHON:-$python}"
 
 command="${1:-start}"
-if [[ "$command" == start || "$command" == restart ]]; then
+if [[ "$command" == start || "$command" == daemon || "$command" == restart ]]; then
   export HOST="${HOST:-0.0.0.0}"
   export INSPECTION_ENGINE="${INSPECTION_ENGINE:-$PWD/build/inspection_engine}"
   if [[ ! -x "$INSPECTION_ENGINE" ]]; then
@@ -39,7 +39,7 @@ case "$command" in
   start)
     exec "$python" -m uvicorn api.app:app --host "$HOST" --port "${PORT:-8100}" --no-access-log --timeout-graceful-shutdown 8
     ;;
-  status|stop|restart)
+  daemon|status|stop|restart)
     exec "$python" - "$command" <<'PY'
 import fcntl
 import json
@@ -147,6 +147,9 @@ runtime.mkdir(exist_ok=True)
 with (runtime / f".ctl-{port}.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     proc, args = find_service(root, port)
+    if proc and command == "daemon":
+        print(f"端口 {port} 的项目服务已运行（PID {proc.name}）")
+        sys.exit(0)
     env = {}
     if proc and command == "restart":
         try:
@@ -158,12 +161,12 @@ with (runtime / f".ctl-{port}.lock").open("a") as lock:
         stop_service(proc)
     elif command == "stop":
         print(f"端口 {port} 的项目服务未运行")
-    if command == "restart":
+    if command in ("daemon", "restart"):
         env.update(os.environ)
         host = env["HOST"]
         interpreter = sys.executable if not args or os.getenv("PYTHON") else args[0]
         start_background(root, port, host, interpreter, env)
 PY
     ;;
-  *) echo "用法：$0 build | start | status | stop | restart" >&2; exit 1 ;;
+  *) echo "用法：$0 build | start | daemon | status | stop | restart" >&2; exit 1 ;;
 esac
