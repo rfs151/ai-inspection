@@ -41,13 +41,15 @@ def tail_profile(frames):
 
 
 def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, fast=None, defects="bhd",
-             profile_ccl=False, batch=None):
+             profile_ccl=False, batch=None, cpu_fast=None):
     env = {**os.environ, "INSPECTION_OPENCV_CUDA": "1" if backend == "gpu" else "0",
            "INSPECTION_PROFILE": "1" if profile else "0", "INSPECTION_FAST_BLACKHAT": "1" if fast else "0",
            "INSPECTION_PROFILE_CCL": "1" if profile_ccl else "0",
-           "INSPECTION_BATCH_CCL": "1" if batch else "0"}
+           "INSPECTION_BATCH_CCL": "1" if batch else "0",
+           "INSPECTION_CPU_FAST_BLACKHAT": "1" if cpu_fast else "0"}
     if spot_kernel is not None:
         env["INSPECTION_SPOT_KERNEL"] = str(spot_kernel)
+    compare_results = fast is not None or cpu_fast is not None
     with tempfile.TemporaryDirectory(prefix="mono-ab-") as temp:
         directory = Path(temp)
         output = directory / "results.jsonl"
@@ -56,11 +58,11 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
         command = [
             str(engine), "virtual-area", str(directory), str(ROOT / "samples/white-tissue.png"),
             "3200", "2048", str(fps), "2500", str(epoch), "151", "96.256",
-            "74" if batch is not None else "0", "0", "1",
+            "74" if compare_results else "0", "0", "1",
             "0", "0", "0", "b" if spot_kernel is not None else defects,
             "35", "8", "24", "80", "", "0.2", "5", "1", "5", "1", "1", "1", "300",
         ]
-        if fast is not None:
+        if fast is not None or cpu_fast is not None:
             command.extend(("0", "3"))
         with output.open("wb") as stdout, errors.open("wb") as stderr:
             with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE,
@@ -87,6 +89,8 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
             raise RuntimeError(f"Engine did not confirm fast blackhat={fast}")
         if batch is not None and any(bool(row.get("batched_ccl")) != batch for row in frames):
             raise RuntimeError(f"Engine did not confirm batched CCL={batch}")
+        if cpu_fast is not None and any(bool(row.get("fast_cpu_blackhat")) != cpu_fast for row in frames):
+            raise RuntimeError(f"Engine did not confirm fast CPU blackhat={cpu_fast}")
         observed = Counter(row.get("detection_backend") for row in frames)
         if observed != {backend: len(frames)}:
             reasons = Counter(row.get("cuda_fallback", "unspecified") for row in frames)
@@ -102,9 +106,9 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
             "last_metrics": {key: metrics[-1].get(key) for key in
                              ("received", "detected", "capture_drops", "pool_drops", "writer_drops")} if metrics else {},
         }
-        if spot_kernel is not None or batch is not None:
+        if spot_kernel is not None or compare_results:
             summary["defects"] = dict(Counter(defect["type"] for row in frames for defect in row["defects"]))
-        if batch is not None:
+        if compare_results:
             summary["_frame_results"] = {
                 row["frame"]: (row["verdict"], [{k: v for k, v in defect.items() if k != "image"}
                                               for defect in row["defects"]])
@@ -127,12 +131,12 @@ def compare_frames(serial, batched):
             "batched_only_frames": len(batched.keys() - common)}
 
 
-def engine_check(command, timeout, description):
+def engine_check(command, timeout, description, env=None):
     for attempt in range(2):
         print(f"{description}（第 {attempt + 1} 次，最多等待 {timeout:g} 秒）…", flush=True)
         try:
             return subprocess.run(command, capture_output=True, check=True, text=True, timeout=timeout,
-                                  env={**os.environ, "INSPECTION_OPENCV_CUDA": "1"}).stdout
+                                  env={**os.environ, "INSPECTION_OPENCV_CUDA": "1", **(env or {})}).stdout
         except subprocess.TimeoutExpired as error:
             partial = error.stdout or b""
             if isinstance(partial, bytes):
@@ -145,15 +149,16 @@ def engine_check(command, timeout, description):
             raise RuntimeError(f"{description}失败（退出码 {error.returncode}）\n{detail[-2000:]}") from None
 
 
-def verify_fast_mask(engine, timeout):
+def verify_fast_mask(engine, timeout, cpu=False):
     rng = Random(2026)
     with tempfile.TemporaryDirectory(prefix="blackhat-verify-") as temp:
         fixture = Path(temp) / "edge.pgm"
         fixture.write_bytes(b"P5\n67 41\n255\n" + bytes(rng.randrange(256) for _ in range(67 * 41)))
         cases = [(image, size, contrast) for size in (7, 21)
                  for image, contrast in ((fixture, 0), (fixture, 35), (ROOT / "samples/white-tissue.png", 35))]
-        command = [str(engine), "verify-blackhat", *(str(arg) for case in cases for arg in case)]
-        rows = engine_check(command, timeout, "GPU 初始化和黑帽掩膜校验").splitlines()
+        command = [str(engine), "verify-cpu-blackhat" if cpu else "verify-blackhat",
+                   *(str(arg) for case in cases for arg in case)]
+        rows = engine_check(command, timeout, "CPU 黑帽掩膜校验" if cpu else "GPU 初始化和黑帽掩膜校验").splitlines()
         if len(rows) != len(cases):
             raise RuntimeError(f"收到 {len(rows)} 条掩膜校验结果，预期 {len(cases)} 条")
         for (image, size, contrast), row in zip(cases, rows):
@@ -162,13 +167,51 @@ def verify_fast_mask(engine, timeout):
             print(f"{size}×{size} {image.name} contrast={contrast} {row}", flush=True)
 
 
+def verify_known_defects(engine, timeout, batch):
+    width, height = 257, 127
+    pixels = bytearray([180]) * (width * height)
+    for x, y, cols, rows in ((48, 40, 4, 4), (160, 58, 38, 2)):
+        for row in range(y, y + rows):
+            pixels[row * width + x:row * width + x + cols] = bytes([25]) * cols
+    with tempfile.TemporaryDirectory(prefix="blackhat-defects-") as temp:
+        directory = Path(temp)
+        image = directory / "known-defects.pgm"
+        image.write_bytes(f"P5\n{width} {height}\n255\n".encode() + pixels)
+        outputs = []
+        for optimized in (False, True):
+            target = directory / str(int(optimized))
+            target.mkdir()
+            command = [str(engine), "replay", str(image), str(target), "bh", "35", "8", "24", "80",
+                       "", "0", "0", "0", "0", "0", "5", "0", "3"]
+            switches = {"INSPECTION_FAST_BLACKHAT": "1" if batch or optimized else "0",
+                        "INSPECTION_BATCH_CCL": "1" if batch and optimized else "0",
+                        "INSPECTION_PROFILE": "0"}
+            result = json.loads(engine_check(command, timeout, "黑点和头发丝已知缺陷校验", switches))
+            if (result.get("detection_backend") != "gpu" or
+                    bool(result.get("fast_blackhat")) != (batch or optimized) or
+                    bool(result.get("batched_ccl")) != (batch and optimized)):
+                raise RuntimeError("已知缺陷校验未使用预期的 GPU 路径")
+            expected = {"black_spot": (49, 41), "hair": (178, 58)}
+            detections = result["defects"]
+            if Counter(d["type"] for d in detections) != {"black_spot": 1, "hair": 1}:
+                raise RuntimeError(f"已知缺陷检出不符合预期：{detections}")
+            for d in detections:
+                x, y = expected[d["type"]]
+                if not (d["x"] <= x < d["x"] + d["width"] and d["y"] <= y < d["y"] + d["height"]):
+                    raise RuntimeError(f"已知缺陷位置不符合预期：{d}")
+            outputs.append(detections)
+        if outputs[0] != outputs[1]:
+            raise RuntimeError("已知黑点或头发丝的新旧路径结果不一致")
+        print("已知黑点 1 个、头发丝 1 个，两条 GPU 路径检出和定位一致。", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, default=HERE / "before-build/inspection_engine")
     parser.add_argument("--after", type=Path, default=ROOT / "build/inspection_engine")
-    parser.add_argument("--backend", choices=("gpu", "cpu"), default="gpu")
+    parser.add_argument("--backend", choices=("gpu", "cpu"))
     parser.add_argument("--seconds", type=float, default=30)
-    parser.add_argument("--fps", type=float, default=20)
+    parser.add_argument("--fps", type=float)
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--startup-timeout", type=float, default=45,
@@ -177,6 +220,7 @@ def main():
     mode.add_argument("--spot-kernels", action="store_true", help="Compare 21, 9 and 7 on black spots only")
     mode.add_argument("--fast-blackhat", action="store_true", help="Verify the new GPU masks, then compare old and new kernels")
     mode.add_argument("--batch-ccl", action="store_true", help="Compare serial and batched CCL with fast blackhat in both")
+    mode.add_argument("--cpu-blackhat", action="store_true", help="Compare the CPU blackhat paths with identical 7/21 kernels")
     parser.add_argument("--profile-tail", action="store_true",
                         help="With --fast-blackhat, separately profile the median band and slowest 5%% of frames")
     parser.add_argument("--profile-ccl", action="store_true",
@@ -184,11 +228,16 @@ def main():
     parser.add_argument("--defects", choices=("b", "h", "bh", "bhd"), default="bhd",
                         help="Enabled black spots (b), hairs (h) and damage (d)")
     args = parser.parse_args()
+    args.backend = args.backend or ("cpu" if args.cpu_blackhat else "gpu")
+    if args.fps is None:
+        args.fps = 8 if args.cpu_blackhat else 20
     if min(args.seconds, args.fps, args.rounds, args.startup_timeout) <= 0 or args.warmup < 0:
         parser.error("seconds, fps, rounds and startup-timeout must be positive; warmup must be nonnegative")
     gpu_compare = args.fast_blackhat or args.batch_ccl
     if gpu_compare and args.backend != "gpu":
         parser.error("--fast-blackhat and --batch-ccl require GPU")
+    if args.cpu_blackhat and args.backend != "cpu":
+        parser.error("--cpu-blackhat requires CPU")
     if (args.profile_tail or args.profile_ccl) and not gpu_compare:
         parser.error("--profile-tail and --profile-ccl require --fast-blackhat or --batch-ccl")
     if args.batch_ccl and args.defects not in ("bh", "bhd"):
@@ -200,32 +249,43 @@ def main():
             if not probe.get("cuda_devices"):
                 parser.error(f"{engine} sees no CUDA devices")
     if args.spot_kernels:
-        cases = [(f"spot-{size}", after, False, size, None, None) for size in (21, 9, 7)]
+        cases = [(f"spot-{size}", after, False, size, None, None, None) for size in (21, 9, 7)]
     elif gpu_compare:
         verify_fast_mask(after, args.startup_timeout)
+        verify_known_defects(after, args.startup_timeout, args.batch_ccl)
         profile = args.profile_tail or args.profile_ccl
         if args.batch_ccl:
-            cases = [("serial", after, profile, None, True, False), ("batched", after, profile, None, True, True)]
+            cases = [("serial", after, profile, None, True, False, None), ("batched", after, profile, None, True, True, None)]
         else:
-            cases = [("opencv", after, profile, None, False, None), ("fast", after, profile, None, True, None)]
+            cases = [("opencv", after, profile, None, False, None, None), ("fast", after, profile, None, True, None, None)]
+    elif args.cpu_blackhat:
+        verify_fast_mask(after, args.startup_timeout, cpu=True)
+        cases = [("cpu-opencv", after, False, None, None, None, False),
+                 ("cpu-fast", after, False, None, None, None, True)]
     else:
-        cases = [("before", before, False, None, None, None), ("after-off", after, False, None, None, None),
-                 ("after-on", after, True, None, None, None)]
+        cases = [("before", before, False, None, None, None, None), ("after-off", after, False, None, None, None, None),
+                 ("after-on", after, True, None, None, None, None)]
     reports = []
     comparisons = []
     for round_index in range(args.rounds):
         order = cases if round_index % 2 == 0 else reversed(cases)
         pair = {}
-        for label, engine, profile, spot_kernel, fast, batch in order:
+        for label, engine, profile, spot_kernel, fast, batch, cpu_fast in order:
             result = run_case(engine, profile, args.seconds, args.warmup, args.backend, args.fps,
-                              spot_kernel, fast, args.defects, args.profile_ccl, batch)
-            if args.batch_ccl:
+                              spot_kernel, fast, args.defects, args.profile_ccl, batch, cpu_fast)
+            if args.fast_blackhat or args.batch_ccl or args.cpu_blackhat:
                 pair[label] = result.pop("_frame_results")
             report = {"round": round_index + 1, "case": label, **result}
             reports.append(report)
             print(json.dumps(report, ensure_ascii=False), flush=True)
         if pair:
-            comparison = {"round": round_index + 1, **compare_frames(pair["serial"], pair["batched"])}
+            if args.batch_ccl:
+                names = ("serial", "batched")
+            elif args.cpu_blackhat:
+                names = ("cpu-opencv", "cpu-fast")
+            else:
+                names = ("opencv", "fast")
+            comparison = {"round": round_index + 1, **compare_frames(*(pair[name] for name in names))}
             comparisons.append(comparison)
             print(json.dumps({"equivalence": comparison}, ensure_ascii=False), flush=True)
     destination = HERE / f"report-{args.backend}-{time.time_ns()}.json"

@@ -56,6 +56,9 @@ GPU 路径处理黑帽形态学、破损掩膜、色斑 Lab 和色差、连通�
 启用前可用 `./build/inspection_engine verify-blackhat 灰度图片 21 35` 与 OpenCV CUDA 的阈值掩膜逐像素比较。
 采集结果中的 `fast_blackhat=true` 表示该帧使用了专用路径。其他核尺寸沿用 OpenCV。
 
+CPU 的 7×7、21×21 黑帽默认使用分块实现，沿用 OpenCV CPU 的边界规则。
+`INSPECTION_CPU_FAST_BLACKHAT=0` 可切回 OpenCV。`data/mono-ab/compare.py --cpu-blackhat` 可用同一配方做性能和逐帧判定对照。
+
 `INSPECTION_BATCH_CCL=1` 是合并连通域同步的实验开关。无参考掩膜且检测至少有两条 GPU 候选路径时，
 同一帧的黑点、头发丝及透射破损可连续提交，并在读取摘要前统一等待。结果以 `batched_ccl=true` 标记。
 设置细分计时后，统一同步的主机耗时记录在 `host_label_batch_wait`。

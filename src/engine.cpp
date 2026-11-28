@@ -2,6 +2,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "cuda_detection.h"
+#include "cpu_blackhat.h"
 #include "pipeline.h"
 
 #include <algorithm>
@@ -239,6 +240,7 @@ struct Inspection {
     bool detect_error = false;
     bool used_cuda = false;
     bool used_fast_blackhat = false;
+    bool used_fast_cpu_blackhat = false;
     bool used_batched_ccl = false;
     const char* cuda_fallback = nullptr;
     int spot_kernel_size = 0;
@@ -288,11 +290,23 @@ static const cv::Mat& spot_blackhat_kernel(int size) {
     return kernels[(size - 1) / 2];
 }
 
-static cv::Mat dark_defect_mask(const cv::Mat& luma, const cv::Mat& kernel, int contrast) {
+static cv::Mat opencv_cpu_blackhat_mask(const cv::Mat& luma, const cv::Mat& kernel, int contrast) {
     cv::Mat residual, mask;
     cv::morphologyEx(luma, residual, cv::MORPH_BLACKHAT, kernel);
     cv::threshold(residual, mask, contrast, 255, cv::THRESH_BINARY);
     return mask;
+}
+
+static cv::Mat dark_defect_mask(const cv::Mat& luma, const cv::Mat& kernel, int contrast, bool& used_fast) {
+    static const bool fast = [] {
+        const char* value = std::getenv("INSPECTION_CPU_FAST_BLACKHAT");
+        return !value || std::string(value) == "1";
+    }();
+    if (fast && supports_fast_cpu_blackhat(luma, kernel.cols)) {
+        used_fast = true;
+        return fast_cpu_blackhat_mask(luma, kernel, contrast);
+    }
+    return opencv_cpu_blackhat_mask(luma, kernel, contrast);
 }
 
 static std::vector<MaskComponent> cpu_components(const cv::Mat& mask, cv::Mat& labels) {
@@ -415,7 +429,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         else
 #endif
         {
-            cv::Mat mask = dark_defect_mask(luma, kernel, recipe.contrast);
+            cv::Mat mask = dark_defect_mask(luma, kernel, recipe.contrast, result.used_fast_cpu_blackhat);
             if (!search_area.empty()) {
                 cv::Mat common, interior;
                 cv::bitwise_and(search_area, observed, common);
@@ -540,6 +554,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     const auto start = Clock::now();
     result.used_cuda = false;
     result.used_fast_blackhat = false;
+    result.used_fast_cpu_blackhat = false;
     result.used_batched_ccl = false;
     result.cuda_fallback = nullptr;
     static const bool profile = [] {
@@ -654,6 +669,7 @@ static void publish_inspection(const Inspection& result) {
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
     if (result.used_fast_blackhat) json << ",\"fast_blackhat\":true";
+    if (result.used_fast_cpu_blackhat) json << ",\"fast_cpu_blackhat\":true";
     if (result.used_cuda && result.used_batched_ccl) json << ",\"batched_ccl\":true";
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
     if (result.spot_kernel_size) json << ",\"spot_kernel_size\":" << result.spot_kernel_size;
