@@ -26,6 +26,13 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 
 ## OpenCV CUDA 检测
 
+`INSPECTION_PROFILE=1` 可在短时压测中开启逐帧检测分段计时。停采后用
+`./ctl.sh collector-stop` 和 `INSPECTION_PROFILE=1 ./ctl.sh collector-start` 启用，再启动采集组。
+检测记录的 `timing_ms` 包含 CUDA stream 事件耗时和主机侧耗时。`first_frame` 标记每个检测线程的首帧。
+黑白路径的黑帽与两次连通域分别计时，连通域时间包含汇总和摘要回传。
+主机计时包含候选读回、几何计算与证据裁剪，几何时间包含其中调用的裁剪时间。
+主机和 GPU 时间存在重叠，不能直接加总。比较稳态时按相机分别跳过会话初期帧。
+
 `./ctl.sh build` 默认启用 CUDA，生成同一个支持 CPU/GPU 检测的引擎。构建需要 CUDA Toolkit、CMake 3.18+ 和 CUDA 版 OpenCV C++ 库。使用相同版本的 OpenCV 和 `opencv_contrib` 源码构建时，设置 `WITH_CUDA=ON`、`OPENCV_EXTRA_MODULES_PATH=/path/to/opencv_contrib/modules` 和本机 GPU 的 `CUDA_ARCH_BIN`，并在构建列表中包含 `core,imgproc,imgcodecs,cudev,cudaarithm,cudafilters,cudaimgproc`。
 
 ```bash

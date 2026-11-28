@@ -91,6 +91,10 @@ dim3 grid_for(int width, int height) {
 
 CudaDetection::~CudaDetection() {
     drain();
+    for (const auto& events : events_) {
+        if (events.start) cudaEventDestroy(events.start);
+        if (events.end) cudaEventDestroy(events.end);
+    }
 }
 
 void CudaDetection::drain() noexcept {
@@ -98,10 +102,45 @@ void CudaDetection::drain() noexcept {
     cudaStreamSynchronize(cv::cuda::StreamAccessor::getStream(stream_));
 }
 
+void CudaDetection::begin_profile(bool enabled) {
+    profiling_ = enabled;
+    if (enabled)
+        for (auto& events : events_) events.recorded = false;
+}
+
+void CudaDetection::start_phase(CudaPhase phase) {
+    if (!profiling_) return;
+    auto& events = events_[static_cast<size_t>(phase)];
+    if (!events.start) check_cuda(cudaEventCreate(&events.start));
+    if (!events.end) check_cuda(cudaEventCreate(&events.end));
+    check_cuda(cudaEventRecord(events.start, cv::cuda::StreamAccessor::getStream(stream_)));
+}
+
+void CudaDetection::end_phase(CudaPhase phase) {
+    if (!profiling_) return;
+    auto& events = events_[static_cast<size_t>(phase)];
+    check_cuda(cudaEventRecord(events.end, cv::cuda::StreamAccessor::getStream(stream_)));
+    events.recorded = true;
+}
+
+void CudaDetection::read_profile(CudaTimings& timings) const {
+    for (size_t i = 0; i < events_.size(); ++i) {
+        const auto& events = events_[i];
+        if (events.recorded)
+            check_cuda(cudaEventElapsedTime(&timings[i], events.start, events.end));
+    }
+}
+
 const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame) {
-    upload_pinned(frame, input_, host_input_, stream_);
+    host_input_.create(frame.size(), frame.type());
+    frame.copyTo(host_input_.createMatHeader());
+    start_phase(CudaPhase::upload);
+    input_.upload(host_input_, stream_);
+    end_phase(CudaPhase::upload);
     if (frame.channels() == 1) return input_;
+    start_phase(CudaPhase::grayscale);
     cv::cuda::cvtColor(input_, luma_, frame.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY, 0, stream_);
+    end_phase(CudaPhase::grayscale);
     return luma_;
 }
 
@@ -124,7 +163,10 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
                                                 cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
         erode_ = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
     }
+    start_phase(CudaPhase::blackhat);
     blackhat_->apply(luma, residual_, stream_);
+    end_phase(CudaPhase::blackhat);
+    start_phase(CudaPhase::dark_mask);
     cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
     if (!search_area.empty()) {
         const auto& roi = static_mask(search_area);
@@ -134,11 +176,13 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
         cv::cuda::bitwise_and(mask_, residual_, mask_, cv::noArray(), stream_);
     }
     close_->apply(mask_, residual_, stream_);
+    end_phase(CudaPhase::dark_mask);
     return residual_;
 }
 
 const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
                                              const cv::Mat& observed, bool transmitted) {
+    start_phase(CudaPhase::damage_mask);
     if (transmitted) cv::cuda::threshold(luma, mask_, 244, 255, cv::THRESH_BINARY, stream_);
     else {
         upload_pinned(observed, observed_, host_observed_, stream_);
@@ -146,12 +190,14 @@ const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, cons
         cv::cuda::bitwise_not(observed_, residual_, cv::noArray(), stream_);
         cv::cuda::bitwise_and(residual_, roi, mask_, cv::noArray(), stream_);
     }
+    end_phase(CudaPhase::damage_mask);
     return mask_;
 }
 
 const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
                                             const cv::Mat& search_area, double threshold) {
     if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
+    start_phase(CudaPhase::stain_mask);
     const auto convert = [&](const cv::Mat& source, cv::cuda::GpuMat& output, cv::cuda::HostMem& host) {
         upload_pinned(source, input_, host, stream_);
         input_.convertTo(residual_, CV_32F, 1.0 / 255, 0.0, stream_);
@@ -173,10 +219,13 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
     if (!search_area.empty()) {
         cv::cuda::bitwise_and(mask_, static_mask(search_area), mask_, cv::noArray(), stream_);
     }
+    end_phase(CudaPhase::stain_mask);
     return mask_;
 }
 
-std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, bool with_color) {
+std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, CudaPhase phase) {
+    const bool with_color = phase == CudaPhase::stain_ccl;
+    start_phase(phase);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
     labels_.create(mask.size(), CV_32SC1);
     last_pixel_.create(1, 1, CV_8UC1);
@@ -202,6 +251,7 @@ std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, bo
                                              cudaMemcpyDeviceToHost, raw));
     check_cuda(cudaMemcpyAsync(host_summaries_.data, summaries, slots_count * sizeof(Summary),
                                cudaMemcpyDeviceToHost, raw));
+    end_phase(phase);
     stream_.waitForCompletion();
     Count size{};
     std::memcpy(&size, host_count_.data, sizeof(size));

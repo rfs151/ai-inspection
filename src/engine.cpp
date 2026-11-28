@@ -167,6 +167,28 @@ struct Defect {
     double measure_mm = 0, delta_e = 0;
 };
 
+struct DetectionTiming {
+    CudaTimings cuda{};
+    double host_input = 0, host_silhouette = 0, host_component_readback = 0;
+    double host_geometry = 0, host_evidence_crop = 0, host_cuda_attempt = 0;
+    bool first_frame = false;
+};
+
+class DetectionTimer {
+public:
+    explicit DetectionTimer(double* milliseconds) : milliseconds_(milliseconds) {
+        if (milliseconds_) start_ = Clock::now();
+    }
+    ~DetectionTimer() {
+        if (milliseconds_)
+            *milliseconds_ += std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+    }
+
+private:
+    double* milliseconds_;
+    Clock::time_point start_{};
+};
+
 struct Inspection {
     unsigned long index = 0;
     uint64_t frame = 0;
@@ -177,6 +199,7 @@ struct Inspection {
     std::optional<double> roll_y_mm;
     std::optional<int64_t> captured_at_ms;
     double elapsed_ms = 0;
+    std::optional<DetectionTiming> timing;
     const char* sample_kind = nullptr;
     std::vector<Defect> defects;
     bool detect_error = false;
@@ -238,16 +261,26 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     const double y_mm = calibrated ? result.fov.height / image.rows : 0;
     if (recipe.has('d') && !recipe.transmitted && recipe.reference_mask.size() != image.size())
         throw std::runtime_error("Damage reference size differs from image size");
-    const cv::Mat observed = needs_silhouette ? silhouette(luma) : cv::Mat{};
+    auto* timing = result.timing ? &*result.timing : nullptr;
+    cv::Mat observed;
+    if (needs_silhouette) {
+        const DetectionTimer timer(timing ? &timing->host_silhouette : nullptr);
+        observed = silhouette(luma);
+    }
     const cv::Mat& search_area = tissue_roi.empty() ? recipe.reference_mask : tissue_roi;
     const bool dark = recipe.has('b') || recipe.has('h');
 #ifdef WITH_OPENCV_CUDA
-    const auto* gpu_luma = gpu && (dark || recipe.has('d')) ? &gpu->gray(image) : nullptr;
+    const cv::cuda::GpuMat* gpu_luma = nullptr;
+    if (gpu && (dark || recipe.has('d'))) {
+        const DetectionTimer timer(timing ? &timing->host_input : nullptr);
+        gpu_luma = &gpu->gray(image);
+    }
 #endif
     constexpr size_t crop_budget = 16 * 1024 * 1024;
     size_t crop_bytes = 0;
     auto record = [&](const char* kind, cv::Rect box, int area, double length, double width,
                       double measured_mm = 0, double delta = 0) {
+        const DetectionTimer timer(timing ? &timing->host_evidence_crop : nullptr);
         const auto local = crop_defect(image, box, result.fov);
         Defect defect{kind, box, area, length, width, {}, local.region, {}, measured_mm, delta};
         const auto& crop = local.pixels;
@@ -265,7 +298,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         cv::Mat labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->dark(*gpu_luma, kernel, search_area, observed, recipe.contrast));
+        if (gpu) components = gpu->label(gpu->dark(*gpu_luma, kernel, search_area, observed, recipe.contrast),
+                                         CudaPhase::dark_ccl);
         else
 #endif
         {
@@ -293,11 +327,17 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 (recipe.hair_mm > 0 || max_length >= recipe.hair_length);
             if (!spot_candidate && !hair_candidate) continue;
             std::vector<cv::Point> points;
+            cv::Mat component_pixels;
 #ifdef WITH_OPENCV_CUDA
-            if (gpu) cv::findNonZero(gpu->component_mask(component), points);
+            if (gpu) {
+                const DetectionTimer timer(timing ? &timing->host_component_readback : nullptr);
+                component_pixels = gpu->component_mask(component);
+            }
             else
 #endif
-                cv::findNonZero(labels(box) == component.label, points);
+                component_pixels = labels(box) == component.label;
+            const DetectionTimer timer(timing ? &timing->host_geometry : nullptr);
+            cv::findNonZero(component_pixels, points);
             const auto rect = cv::minAreaRect(points);
             const double length = std::max(rect.size.width, rect.size.height) + 1;
             const double width = std::min(rect.size.width, rect.size.height) + 1;
@@ -322,7 +362,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     if (recipe.has('d')) {
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->damage(*gpu_luma, recipe.reference_mask, observed, recipe.transmitted));
+        if (gpu) components = gpu->label(gpu->damage(*gpu_luma, recipe.reference_mask, observed, recipe.transmitted),
+                                         CudaPhase::damage_ccl);
         else
 #endif
         {
@@ -348,7 +389,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         cv::Mat delta, labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, search_area, recipe.delta_e), true);
+        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, search_area, recipe.delta_e),
+                                         CudaPhase::stain_ccl);
         else
 #endif
         {
@@ -384,6 +426,15 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     const auto start = Clock::now();
     result.used_cuda = false;
     result.cuda_fallback = nullptr;
+    static const bool profile = [] {
+        const char* value = std::getenv("INSPECTION_PROFILE");
+        return value && std::string(value) == "1";
+    }();
+    if (profile) {
+        thread_local bool first_frame = true;
+        result.timing.emplace().first_frame = first_frame;
+        first_frame = false;
+    }
 #ifdef WITH_OPENCV_CUDA
     static const bool requested = cuda_requested();
     static const bool available = requested && cuda_device_count() > 0;
@@ -392,10 +443,13 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     else if (available && !enabled) result.cuda_fallback = "detector_disabled";
     else if (enabled && image.isSubmatrix()) result.cuda_fallback = "submatrix";
     if (enabled && !image.isSubmatrix()) {
+        const DetectionTimer timer(result.timing ? &result.timing->host_cuda_attempt : nullptr);
         try {
             thread_local CudaDetection gpu;
+            gpu.begin_profile(profile);
             try {
                 inspect_frame(result, image, recipe, tissue_roi, &gpu);
+                if (result.timing) gpu.read_profile(result.timing->cuda);
             } catch (...) {
                 gpu.drain();
                 throw;
@@ -474,6 +528,20 @@ static void publish_inspection(const Inspection& result) {
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
+    if (result.timing) {
+        const auto& timing = *result.timing;
+        json << ",\"timing_ms\":{\"first_frame\":" << (timing.first_frame ? "true" : "false")
+             << ",\"host_cuda_attempt\":" << timing.host_cuda_attempt
+             << ",\"host_input\":" << timing.host_input
+             << ",\"host_silhouette\":" << timing.host_silhouette
+             << ",\"host_component_readback\":" << timing.host_component_readback
+             << ",\"host_geometry\":" << timing.host_geometry
+             << ",\"host_evidence_crop\":" << timing.host_evidence_crop;
+        if (result.used_cuda)
+            for (size_t i = 0; i < timing.cuda.size(); ++i)
+                json << ",\"" << cuda_phase_names[i] << "\":" << timing.cuda[i];
+        json << '}';
+    }
     if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
     if (result.evidence_error) json << ",\"evidence_error\":true";
     if (result.evidence_omitted) json << ",\"evidence_omitted\":" << result.evidence_omitted;
