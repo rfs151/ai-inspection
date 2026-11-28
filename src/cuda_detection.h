@@ -35,6 +35,7 @@ public:
     void drain() noexcept;
     void begin_profile(bool enabled);
     void read_profile(CudaTimings& timings) const;
+    bool used_fast_blackhat() const { return used_fast_blackhat_; }
     const cv::cuda::GpuMat& dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                  const cv::Mat& search_area, const cv::Mat& observed, int contrast, int close_radius,
                                  bool separate_hair);
@@ -57,6 +58,7 @@ private:
     };
     std::array<PhaseEvents, cuda_phase_names.size()> events_;
     bool profiling_ = false;
+    bool used_fast_blackhat_ = false;
 
     // Owned by the detector thread. Buffers remain valid until its stream drains.
     mutable cv::cuda::Stream stream_{cudaStreamNonBlocking};
@@ -64,6 +66,7 @@ private:
     mutable cv::cuda::HostMem host_labels_;
     cv::cuda::GpuMat last_pixel_, uncertain_;
     cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, color_, reference_, delta_;
+    cv::cuda::GpuMat blackhat_dilated_;
     cv::cuda::GpuMat labels_, slots_, summaries_, count_;
     cv::Mat reference_image_, roi_image_;
     struct DarkFilters {
@@ -75,6 +78,7 @@ private:
     cv::Ptr<cv::cuda::Filter> close_;
 };
 
+int blackhat_mask_differences(const cv::Mat& image, int size, int contrast);
 #else
 class CudaDetection;
 #endif

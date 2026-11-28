@@ -4,6 +4,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+from random import Random
 from statistics import mean, median
 import subprocess
 import tempfile
@@ -23,9 +24,25 @@ def summarize(values):
     )
 
 
-def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None):
+def tail_profile(frames):
+    ordered = sorted(frames, key=lambda row: row["elapsed_ms"])
+    size = (len(ordered) + 19) // 20
+    center = (len(ordered) - size) // 2
+    stages = [key for key in ordered[0]["timing_ms"] if key != "first_frame"]
+    result = {}
+    for name, rows in (("median_band", ordered[center:center + size]), ("slowest_5_percent", ordered[-size:])):
+        result[name] = {
+            "frames": len(rows),
+            "elapsed_ms": summarize([row["elapsed_ms"] for row in rows]),
+            "mean_stage_ms": {key: round(mean(row["timing_ms"][key] for row in rows), 3) for key in stages},
+            "mean_defects": round(mean(len(row["defects"]) for row in rows), 3),
+        }
+    return result
+
+
+def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, fast=None, defects="bhd"):
     env = {**os.environ, "INSPECTION_OPENCV_CUDA": "1" if backend == "gpu" else "0",
-           "INSPECTION_PROFILE": "1" if profile else "0"}
+           "INSPECTION_PROFILE": "1" if profile else "0", "INSPECTION_FAST_BLACKHAT": "1" if fast else "0"}
     if spot_kernel is not None:
         env["INSPECTION_SPOT_KERNEL"] = str(spot_kernel)
     with tempfile.TemporaryDirectory(prefix="mono-ab-") as temp:
@@ -37,9 +54,11 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None):
             str(engine), "virtual-area", str(directory), str(ROOT / "samples/white-tissue.png"),
             "3200", "2048", str(fps), "2500", str(epoch), "151", "96.256",
             "0", "0", "1",
-            "0", "0", "0", "b" if spot_kernel is not None else "bhd",
+            "0", "0", "0", "b" if spot_kernel is not None else defects,
             "35", "8", "24", "80", "", "0.2", "5", "1", "5", "1", "1", "1", "300",
         ]
+        if fast is not None:
+            command.extend(("0", "3"))
         with output.open("wb") as stdout, errors.open("wb") as stderr:
             with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                   stdout=stdout, stderr=stderr) as process:
@@ -61,6 +80,8 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None):
             raise RuntimeError(f"No steady-state frames from {engine}: {errors.read_text()[-1500:]}")
         if spot_kernel is not None and any(row.get("spot_kernel_size") != spot_kernel for row in frames):
             raise RuntimeError(f"Engine did not confirm the requested {spot_kernel}×{spot_kernel} kernel")
+        if fast is not None and any(bool(row.get("fast_blackhat")) != fast for row in frames):
+            raise RuntimeError(f"Engine did not confirm fast blackhat={fast}")
         observed = Counter(row.get("detection_backend") for row in frames)
         if observed != {backend: len(frames)}:
             reasons = Counter(row.get("cuda_fallback", "unspecified") for row in frames)
@@ -79,6 +100,8 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None):
         if profile:
             summary["timing_ms"] = {key: summarize([timing[key] for timing in profiled])
                                     for key in profiled[0] if key != "first_frame"}
+            if fast is not None:
+                summary["tail_profile"] = tail_profile(frames)
         return summary
 
 
@@ -100,6 +123,23 @@ def engine_check(command, timeout, description):
             raise RuntimeError(f"{description}失败（退出码 {error.returncode}）\n{detail[-2000:]}") from None
 
 
+def verify_fast_mask(engine, timeout):
+    rng = Random(2026)
+    with tempfile.TemporaryDirectory(prefix="blackhat-verify-") as temp:
+        fixture = Path(temp) / "edge.pgm"
+        fixture.write_bytes(b"P5\n67 41\n255\n" + bytes(rng.randrange(256) for _ in range(67 * 41)))
+        cases = [(image, size, contrast) for size in (7, 21)
+                 for image, contrast in ((fixture, 0), (fixture, 35), (ROOT / "samples/white-tissue.png", 35))]
+        command = [str(engine), "verify-blackhat", *(str(arg) for case in cases for arg in case)]
+        rows = engine_check(command, timeout, "GPU 初始化和黑帽掩膜校验").splitlines()
+        if len(rows) != len(cases):
+            raise RuntimeError(f"收到 {len(rows)} 条掩膜校验结果，预期 {len(cases)} 条")
+        for (image, size, contrast), row in zip(cases, rows):
+            if json.loads(row).get("differences") != 0:
+                raise RuntimeError(f"黑帽掩膜不一致：{image.name}，核 {size}×{size}")
+            print(f"{size}×{size} {image.name} contrast={contrast} {row}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, default=HERE / "before-build/inspection_engine")
@@ -111,27 +151,42 @@ def main():
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--startup-timeout", type=float, default=45,
                         help="Timeout in seconds for each GPU startup or mask verification attempt")
-    parser.add_argument("--spot-kernels", action="store_true", help="Compare 21, 9 and 7 on black spots only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--spot-kernels", action="store_true", help="Compare 21, 9 and 7 on black spots only")
+    mode.add_argument("--fast-blackhat", action="store_true", help="Verify the new GPU masks, then compare old and new kernels")
+    parser.add_argument("--profile-tail", action="store_true",
+                        help="With --fast-blackhat, separately profile the median band and slowest 5%% of frames")
+    parser.add_argument("--defects", choices=("b", "h", "bh", "bhd"), default="bhd",
+                        help="Enabled black spots (b), hairs (h) and damage (d)")
     args = parser.parse_args()
     if min(args.seconds, args.fps, args.rounds, args.startup_timeout) <= 0 or args.warmup < 0:
         parser.error("seconds, fps, rounds and startup-timeout must be positive; warmup must be nonnegative")
+    gpu_compare = args.fast_blackhat
+    if gpu_compare and args.backend != "gpu":
+        parser.error("--fast-blackhat requires GPU")
+    if args.profile_tail and not gpu_compare:
+        parser.error("--profile-tail requires --fast-blackhat")
     before, after = args.before.resolve(), args.after.resolve()
-    if args.backend == "gpu":
+    if args.backend == "gpu" and not gpu_compare:
         for engine in ((after,) if args.spot_kernels else (before, after)):
             probe = json.loads(engine_check([str(engine), "opencv-info"], args.startup_timeout, "CUDA 设备探测"))
             if not probe.get("cuda_devices"):
                 parser.error(f"{engine} sees no CUDA devices")
     if args.spot_kernels:
-        cases = [(f"spot-{size}", after, False, size) for size in (21, 9, 7)]
+        cases = [(f"spot-{size}", after, False, size, None) for size in (21, 9, 7)]
+    elif gpu_compare:
+        verify_fast_mask(after, args.startup_timeout)
+        profile = args.profile_tail
+        cases = [("opencv", after, profile, None, False), ("fast", after, profile, None, True)]
     else:
-        cases = [("before", before, False, None), ("after-off", after, False, None),
-                 ("after-on", after, True, None)]
+        cases = [("before", before, False, None, None), ("after-off", after, False, None, None),
+                 ("after-on", after, True, None, None)]
     reports = []
     for round_index in range(args.rounds):
         order = cases if round_index % 2 == 0 else reversed(cases)
-        for label, engine, profile, spot_kernel in order:
+        for label, engine, profile, spot_kernel, fast in order:
             result = run_case(engine, profile, args.seconds, args.warmup, args.backend, args.fps,
-                              spot_kernel)
+                              spot_kernel, fast, args.defects)
             report = {"round": round_index + 1, "case": label, **result}
             reports.append(report)
             print(json.dumps(report, ensure_ascii=False), flush=True)

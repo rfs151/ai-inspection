@@ -236,6 +236,7 @@ struct Inspection {
     std::vector<Defect> defects;
     bool detect_error = false;
     bool used_cuda = false;
+    bool used_fast_blackhat = false;
     const char* cuda_fallback = nullptr;
     int spot_kernel_size = 0;
     bool evidence_error = false;
@@ -517,6 +518,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
                     const cv::Mat& tissue_roi = {}) {
     const auto start = Clock::now();
     result.used_cuda = false;
+    result.used_fast_blackhat = false;
     result.cuda_fallback = nullptr;
     static const bool profile = [] {
         const char* value = std::getenv("INSPECTION_PROFILE");
@@ -542,6 +544,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
             try {
                 inspect_frame(result, image, recipe, tissue_roi, &gpu);
                 if (result.timing) gpu.read_profile(result.timing->cuda);
+                result.used_fast_blackhat = gpu.used_fast_blackhat();
             } catch (...) {
                 gpu.drain();
                 throw;
@@ -619,6 +622,7 @@ static void publish_inspection(const Inspection& result) {
         json << ",\"captured_at_ms\":" << *result.captured_at_ms;
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
+    if (result.used_fast_blackhat) json << ",\"fast_blackhat\":true";
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
     if (result.spot_kernel_size) json << ",\"spot_kernel_size\":" << result.spot_kernel_size;
     if (result.timing) {
@@ -1653,6 +1657,20 @@ int main(int argc, char** argv) {
                  << "\",\"cuda_built\":" << built_with_cuda << ",\"cuda_devices\":" << devices
                  << ",\"cuda_enabled\":" << (devices > 0 && cuda_requested()) << "}";
             send_result(info.str());
+#ifdef WITH_OPENCV_CUDA
+        } else if (command == "verify-blackhat" && argc >= 5 && (argc - 2) % 3 == 0) {
+            if (!cuda_device_count()) throw std::runtime_error("No CUDA device available for blackhat verification");
+            int status = 0;
+            for (int index = 2; index < argc; index += 3) {
+                const auto image = gray(cv::imread(argv[index], cv::IMREAD_UNCHANGED));
+                const int size = std::stoi(argv[index + 1]), contrast = std::stoi(argv[index + 2]);
+                const int differences = blackhat_mask_differences(image, size, contrast);
+                send_result("{\"differences\":" + std::to_string(differences) +
+                            ",\"pixels\":" + std::to_string(image.total()) + "}");
+                if (differences != 0) status = 1;
+            }
+            return status;
+#endif
         } else if (command == "validate-reference" && argc == 3) {
             gray(cv::imread(argv[2], cv::IMREAD_UNCHANGED));
             send_result("{}");

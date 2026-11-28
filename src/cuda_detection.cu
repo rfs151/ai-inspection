@@ -6,8 +6,10 @@
 #include <opencv2/core/cuda_stream_accessor.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string_view>
 #include <tuple>
 
 namespace inspection_cuda {
@@ -33,6 +35,119 @@ struct Count { int size, overflow; };
 
 void check_cuda(cudaError_t status) {
     if (status != cudaSuccess) CV_Error(cv::Error::GpuApiCallError, cudaGetErrorString(status));
+}
+
+bool fast_blackhat_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("INSPECTION_FAST_BLACKHAT");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+struct RowSpan {
+    int radius, level;
+};
+
+template<int Radius>
+struct EllipseSpans {
+    RowSpan rows[2 * Radius + 1];
+};
+
+template<int Radius>
+EllipseSpans<Radius> ellipse_spans() {
+    const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {2 * Radius + 1, 2 * Radius + 1});
+    EllipseSpans<Radius> result{};
+    for (int y = 0; y < kernel.rows; ++y) {
+        int left = 0;
+        while (!kernel.at<unsigned char>(y, left)) ++left;
+        const int length = 2 * (Radius - left) + 1;
+        int level = 0;
+        while ((2 << level) <= length) ++level;
+        result.rows[y] = {Radius - left, level};
+    }
+    return result;
+}
+
+__device__ int reflect101(int index, int size) {
+    // The halo radius is smaller than the frame dimension.
+    return index < 0 ? -index : index >= size ? 2 * size - index - 2 : index;
+}
+
+constexpr int blackhat_block_x = 32, blackhat_block_y = 8;
+
+template<bool Erode>
+__device__ unsigned char extreme(unsigned char a, unsigned char b) {
+    return Erode ? (a < b ? a : b) : (a > b ? a : b);
+}
+
+template<int Radius, int Levels, bool Erode>
+__global__ void ellipse_extrema(cv::cuda::PtrStepSz<unsigned char> source,
+                                cv::cuda::PtrStepSz<unsigned char> original,
+                                cv::cuda::PtrStepSz<unsigned char> destination,
+                                EllipseSpans<Radius> spans, int contrast) {
+    constexpr int tile_width = blackhat_block_x + 2 * Radius;
+    constexpr int tile_height = blackhat_block_y + 2 * Radius;
+    __shared__ unsigned char tile[Levels][tile_height][tile_width];
+    const int origin_x = blockIdx.x * blackhat_block_x;
+    const int origin_y = blockIdx.y * blackhat_block_y;
+    const int lane = threadIdx.y * blackhat_block_x + threadIdx.x;
+    // Load only the tile and halo used by valid output threads in edge blocks.
+    const int load_width = min(blackhat_block_x, source.cols - origin_x) + 2 * Radius;
+    const int load_height = min(blackhat_block_y, source.rows - origin_y) + 2 * Radius;
+    for (int i = lane; i < load_width * load_height; i += blackhat_block_x * blackhat_block_y) {
+        const int y = i / load_width, x = i % load_width;
+        tile[0][y][x] = source(reflect101(origin_y + y - Radius, source.rows),
+                               reflect101(origin_x + x - Radius, source.cols));
+    }
+    __syncthreads();
+    // Store horizontal extrema for spans of 1, 2, 4, ... pixels.
+    for (int level = 1; level < Levels; ++level) {
+        const int half = 1 << (level - 1);
+        const int keep_width = load_width - 2 * half + 1;
+        for (int i = lane; i < keep_width * load_height; i += blackhat_block_x * blackhat_block_y) {
+            const int y = i / keep_width, x = i % keep_width;
+            tile[level][y][x] = extreme<Erode>(tile[level - 1][y][x], tile[level - 1][y][x + half]);
+        }
+        __syncthreads();
+    }
+    const int x = origin_x + threadIdx.x, y = origin_y + threadIdx.y;
+    if (x >= source.cols || y >= source.rows) return;
+    unsigned char value = Erode ? 255 : 0;
+    for (int row = 0; row < 2 * Radius + 1; ++row) {
+        const auto span = spans.rows[row];
+        const int left = threadIdx.x + Radius - span.radius;
+        const int right = threadIdx.x + Radius + span.radius + 1 - (1 << span.level);
+        const int tile_y = threadIdx.y + row;
+        // Overlapping extrema are exact because min and max are idempotent.
+        value = extreme<Erode>(value, extreme<Erode>(tile[span.level][tile_y][left],
+                                                     tile[span.level][tile_y][right]));
+    }
+    if constexpr (Erode)
+        destination(y, x) = int(value) - original(y, x) > contrast ? 255 : 0;
+    else
+        destination(y, x) = value;
+}
+
+template<int Radius, int Levels>
+void fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& dilated,
+                        cv::cuda::GpuMat& mask, int contrast, cv::cuda::Stream& stream) {
+    static const auto spans = ellipse_spans<Radius>();
+    dilated.create(luma.size(), CV_8UC1);
+    mask.create(luma.size(), CV_8UC1);
+    const dim3 block(blackhat_block_x, blackhat_block_y);
+    const dim3 grid((luma.cols + block.x - 1) / block.x, (luma.rows + block.y - 1) / block.y);
+    const auto raw = cv::cuda::StreamAccessor::getStream(stream);
+    ellipse_extrema<Radius, Levels, false><<<grid, block, 0, raw>>>(luma, luma, dilated, spans, contrast);
+    check_cuda(cudaGetLastError());
+    ellipse_extrema<Radius, Levels, true><<<grid, block, 0, raw>>>(dilated, luma, mask, spans, contrast);
+    check_cuda(cudaGetLastError());
+}
+
+void fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& dilated, cv::cuda::GpuMat& mask,
+                        int size, int contrast, cv::cuda::Stream& stream) {
+    if (size == 7) fast_blackhat_mask<3, 3>(luma, dilated, mask, contrast, stream);
+    else fast_blackhat_mask<10, 5>(luma, dilated, mask, contrast, stream);
 }
 
 __global__ void summarize(cv::cuda::PtrStepSz<int> labels, cv::cuda::PtrStepSz<float> delta,
@@ -104,6 +219,7 @@ void CudaDetection::drain() noexcept {
 
 void CudaDetection::begin_profile(bool enabled) {
     profiling_ = enabled;
+    used_fast_blackhat_ = false;
     if (enabled)
         for (auto& events : events_) events.recorded = false;
 }
@@ -160,11 +276,16 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
                                            bool separate_hair) {
     if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{"small_frame"};
     auto& filters = separate_hair ? hair_filters_ : spot_filters_;
+    const bool fast = fast_blackhat_enabled() && (kernel.cols == 7 || kernel.cols == 21);
     if (filters.size != kernel.size()) {
-        filters.blackhat = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
-        filters.erode = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
+        filters.blackhat.release();
+        filters.erode.release();
         filters.size = kernel.size();
     }
+    if (!fast && !filters.blackhat)
+        filters.blackhat = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
+    if (!search_area.empty() && !filters.erode)
+        filters.erode = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
     if (close_radius && close_radius != close_radius_) {
         const int width = 2 * close_radius + 1;
         close_ = cv::cuda::createMorphologyFilter(cv::MORPH_CLOSE, CV_8UC1,
@@ -174,10 +295,15 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
     const auto blackhat_phase = separate_hair ? CudaPhase::hair_blackhat : CudaPhase::blackhat;
     const auto mask_phase = separate_hair ? CudaPhase::hair_mask : CudaPhase::dark_mask;
     start_phase(blackhat_phase);
-    filters.blackhat->apply(luma, residual_, stream_);
+    if (fast) {
+        fast_blackhat_mask(luma, blackhat_dilated_, mask_, kernel.cols, contrast, stream_);
+        used_fast_blackhat_ = true;
+    } else {
+        filters.blackhat->apply(luma, residual_, stream_);
+    }
     end_phase(blackhat_phase);
     start_phase(mask_phase);
-    cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
+    if (!fast) cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
     if (!search_area.empty()) {
         const auto& roi = static_mask(search_area);
         upload_pinned(observed, observed_, host_observed_, stream_);
@@ -188,6 +314,24 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
     if (close_radius) close_->apply(mask_, residual_, stream_);
     end_phase(mask_phase);
     return close_radius ? residual_ : mask_;
+}
+
+int blackhat_mask_differences(const cv::Mat& image, int size, int contrast) {
+    if ((size != 7 && size != 21) || image.type() != CV_8UC1 || image.cols < size || image.rows < size ||
+        contrast < 0 || contrast > 255)
+        throw std::runtime_error("Blackhat verification needs Mono8, kernel 7 or 21, and contrast 0–255");
+    cv::cuda::Stream stream(cudaStreamNonBlocking);
+    cv::cuda::GpuMat luma(image), dilated, residual, expected, actual;
+    const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {size, size});
+    auto filter = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
+    filter->apply(luma, residual, stream);
+    cv::cuda::threshold(residual, expected, contrast, 255, cv::THRESH_BINARY, stream);
+    fast_blackhat_mask(luma, dilated, actual, size, contrast, stream);
+    stream.waitForCompletion();
+    cv::Mat expected_mask, actual_mask;
+    expected.download(expected_mask);
+    actual.download(actual_mask);
+    return cv::countNonZero(expected_mask != actual_mask);
 }
 
 const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
