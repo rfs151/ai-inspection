@@ -54,6 +54,15 @@ struct Recipe {
     bool transmitted = false;
     double stain_area_mm2 = 0;
     cv::Mat color_reference_image{};
+    int spot_kernel_radius = 0; // Zero preserves the legacy engine command format.
+    double spot_max_aspect = 4;
+    int spot_max_length_px = 21;
+    int hair_kernel_radius = 10;
+    double hair_min_aspect = 4;
+    int hair_max_width_px = 12;
+    int damage_min_gray = 245;
+    double stain_min_chroma = 0.25;
+    int dark_close_radius = 1;
 
     bool has(char type) const { return enabled.find(type) != std::string::npos; }
 };
@@ -97,10 +106,33 @@ static void set_color_reference(Recipe& recipe, const cv::Mat& image) {
 #endif
 }
 
-static Recipe recipe_from(char** args, char** physical = nullptr, double stain_area = 0) {
+static Recipe recipe_from(char** args, char** physical = nullptr, double stain_area = 0,
+                          const char* detection_options = nullptr) {
     Recipe recipe{args[0], std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3]),
                   std::stoi(args[4]), {}, {}};
     recipe.stain_area_mm2 = stain_area;
+    if (detection_options) {
+        std::string values(detection_options);
+        const bool only_radius = values.find(',') == std::string::npos;
+        std::replace(values.begin(), values.end(), ',', ' ');
+        std::istringstream input(values);
+        input >> recipe.spot_kernel_radius;
+        if (!only_radius)
+            input >> recipe.spot_max_aspect >> recipe.spot_max_length_px >> recipe.hair_kernel_radius
+                  >> recipe.hair_min_aspect >> recipe.hair_max_width_px >> recipe.damage_min_gray
+                  >> recipe.stain_min_chroma >> recipe.dark_close_radius;
+        if (!input || (input >> std::ws).peek() != EOF ||
+            recipe.spot_kernel_radius < 1 || recipe.spot_kernel_radius > 15 ||
+            !(recipe.spot_max_aspect > 1 && recipe.spot_max_aspect <= 100) ||
+            recipe.spot_max_length_px < 1 || recipe.spot_max_length_px > 10000 ||
+            recipe.hair_kernel_radius < 1 || recipe.hair_kernel_radius > 15 ||
+            !(recipe.hair_min_aspect >= 1 && recipe.hair_min_aspect <= 100) ||
+            recipe.hair_max_width_px < 1 || recipe.hair_max_width_px > 10000 ||
+            recipe.damage_min_gray < 1 || recipe.damage_min_gray > 255 ||
+            !(recipe.stain_min_chroma >= 0 && recipe.stain_min_chroma <= 100) ||
+            recipe.dark_close_radius < 0 || recipe.dark_close_radius > 5)
+            throw std::runtime_error("Invalid detection options");
+    }
     if (physical) {
         recipe.spot_mm = std::stod(physical[0]);
         recipe.hair_mm = std::stod(physical[1]);
@@ -240,6 +272,18 @@ static int experimental_spot_kernel_size() {
     return size;
 }
 
+static const cv::Mat& spot_blackhat_kernel(int size) {
+    static const auto kernels = [] {
+        std::array<cv::Mat, 16> result;
+        for (int radius = 1; radius <= 15; ++radius) {
+            const int width = 2 * radius + 1;
+            result[radius] = cv::getStructuringElement(cv::MORPH_ELLIPSE, {width, width});
+        }
+        return result;
+    }();
+    return kernels[(size - 1) / 2];
+}
+
 static cv::Mat dark_defect_mask(const cv::Mat& luma, const cv::Mat& kernel, int contrast) {
     cv::Mat residual, mask;
     cv::morphologyEx(luma, residual, cv::MORPH_BLACKHAT, kernel);
@@ -283,12 +327,42 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     }
     const cv::Mat& search_area = tissue_roi.empty() ? recipe.reference_mask : tissue_roi;
     const bool dark = recipe.has('b') || recipe.has('h');
+    const bool damage = recipe.has('d');
+    struct DarkPass {
+        int size;
+        bool spots, hairs;
+        CudaPhase phase;
+    };
+    std::array<DarkPass, 2> dark_passes{};
+    size_t dark_count = 0;
+    if (dark) {
+        const bool spots = recipe.has('b'), hairs = recipe.has('h');
+        const int spot_size = !spots ? 0 : recipe.spot_kernel_radius ?
+            2 * recipe.spot_kernel_radius + 1 : !hairs ? experimental_spot_kernel_size() : 0;
+        result.spot_kernel_size = spot_size;
+        const int hair_size = 2 * recipe.hair_kernel_radius + 1;
+        const int effective_spot_size = spot_size ? spot_size : 21;
+        if (spots && hairs && effective_spot_size != hair_size) {
+            dark_passes[dark_count++] = {effective_spot_size, true, false, CudaPhase::dark_ccl};
+            dark_passes[dark_count++] = {hair_size, false, true, CudaPhase::hair_ccl};
+        } else {
+            dark_passes[dark_count++] = {spots ? effective_spot_size : hair_size, spots, hairs, CudaPhase::dark_ccl};
+        }
+    }
 #ifdef WITH_OPENCV_CUDA
     const cv::cuda::GpuMat* gpu_luma = nullptr;
-    if (gpu && (dark || recipe.has('d'))) {
+    if (gpu && (dark || damage)) {
         const DetectionTimer timer(timing ? &timing->host_input : nullptr);
         gpu_luma = &gpu->gray(image);
     }
+    const auto dark_mask = [&](const cv::Mat& kernel, CudaPhase phase) -> const cv::cuda::GpuMat& {
+        return gpu->dark(*gpu_luma, kernel, search_area, observed, recipe.contrast,
+                         recipe.dark_close_radius, phase == CudaPhase::hair_ccl);
+    };
+    const auto damage_mask = [&]() -> const cv::cuda::GpuMat& {
+        return gpu->damage(*gpu_luma, recipe.reference_mask, observed, recipe.transmitted, recipe.damage_min_gray);
+    };
+
 #endif
     constexpr size_t crop_budget = 16 * 1024 * 1024;
     size_t crop_bytes = 0;
@@ -307,18 +381,16 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         }
         result.defects.push_back(std::move(defect));
     };
-    if (dark) {
-        static const auto legacy_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {21, 21});
-        const int spot_size = recipe.has('b') && !recipe.has('h') ? experimental_spot_kernel_size() : 0;
-        result.spot_kernel_size = spot_size;
-        static const auto spot7 = cv::getStructuringElement(cv::MORPH_ELLIPSE, {7, 7});
-        static const auto spot9 = cv::getStructuringElement(cv::MORPH_ELLIPSE, {9, 9});
-        const auto& kernel = spot_size == 7 ? spot7 : spot_size == 9 ? spot9 : legacy_kernel;
+    for (size_t index = 0; index < dark_count; ++index) {
+        const auto& pass = dark_passes[index];
+        const auto& kernel = spot_blackhat_kernel(pass.size);
+        const bool spots = pass.spots, hairs = pass.hairs;
         cv::Mat labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->dark(*gpu_luma, kernel, search_area, observed, recipe.contrast),
-                                         CudaPhase::dark_ccl);
+        if (gpu) {
+            components = gpu->label(dark_mask(kernel, pass.phase), pass.phase);
+        }
         else
 #endif
         {
@@ -329,20 +401,20 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 cv::erode(common, interior, kernel);
                 cv::bitwise_and(mask, interior, mask);
             }
-            cv::morphologyEx(mask, mask, cv::MORPH_CLOSE,
-                             cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
+            if (recipe.dark_close_radius)
+                cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, spot_blackhat_kernel(2 * recipe.dark_close_radius + 1));
             components = cpu_components(mask, labels);
         }
         for (const auto& component : components) {
             const auto& box = component.box;
             const int area = component.area;
             const double diameter = 2 * std::sqrt(area * x_mm * y_mm / CV_PI);
-            const bool spot_candidate = recipe.has('b') &&
+            const bool spot_candidate = spots &&
                 (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : area >= recipe.min_area);
             // The box diagonal bounds the rotated rectangle's long side. Leave
             // an extra pixel for rounding in the floating-point geometry.
             const double max_length = std::hypot(box.width - 1, box.height - 1) + 2;
-            const bool hair_candidate = recipe.has('h') && max_length >= 4 &&
+            const bool hair_candidate = hairs && max_length >= recipe.hair_min_aspect &&
                 (recipe.hair_mm > 0 || max_length >= recipe.hair_length);
             if (!spot_candidate && !hair_candidate) continue;
             std::vector<cv::Point> points;
@@ -360,7 +432,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             const auto rect = cv::minAreaRect(points);
             const double length = std::max(rect.size.width, rect.size.height) + 1;
             const double width = std::min(rect.size.width, rect.size.height) + 1;
-            if (length >= 4 * width && width <= 12 && recipe.has('h')) {
+            if (length >= recipe.hair_min_aspect * width && width <= recipe.hair_max_width_px && hairs) {
                 double measured = 0;
                 if (calibrated) {
                     std::vector<cv::Point2f> physical;
@@ -372,22 +444,22 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 }
                 if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : length >= recipe.hair_length)
                     record("hair", box, area, length, width, measured);
-            } else if (length < 4 * width && (recipe.spot_mm > 0 || length <= 21) && recipe.has('b')) {
+            } else if (length < recipe.spot_max_aspect * width &&
+                       (recipe.spot_mm > 0 || length <= recipe.spot_max_length_px)) {
                 if (spot_candidate)
                     record("black_spot", box, area, length, width, diameter);
             }
         }
     }
-    if (recipe.has('d')) {
+    if (damage) {
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->damage(*gpu_luma, recipe.reference_mask, observed, recipe.transmitted),
-                                         CudaPhase::damage_ccl);
+        if (gpu) components = gpu->label(damage_mask(), CudaPhase::damage_ccl);
         else
 #endif
         {
             cv::Mat outside, missing, labels;
-            if (recipe.transmitted) missing = luma >= 245;
+            if (recipe.transmitted) missing = luma >= recipe.damage_min_gray;
             else {
                 cv::bitwise_not(observed, outside);
                 cv::bitwise_and(outside, recipe.reference_mask, missing);
@@ -408,7 +480,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         cv::Mat delta, labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, search_area, recipe.delta_e),
+        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, search_area,
+                                                    recipe.delta_e, recipe.stain_min_chroma),
                                          CudaPhase::stain_ccl);
         else
 #endif
@@ -421,7 +494,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 for (int x = 0; x < image.cols; ++x) {
                     const auto& v = diff[x];
                     const double chroma = v[1] * v[1] + v[2] * v[2];
-                    row[x] = chroma > 0.25 * 0.25 ? std::sqrt(v.dot(v)) : 0;
+                    row[x] = chroma > recipe.stain_min_chroma * recipe.stain_min_chroma ? std::sqrt(v.dot(v)) : 0;
                 }
             }
             cv::Mat mask = delta >= recipe.delta_e;
@@ -546,8 +619,8 @@ static void publish_inspection(const Inspection& result) {
         json << ",\"captured_at_ms\":" << *result.captured_at_ms;
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
-    if (result.spot_kernel_size) json << ",\"spot_kernel_size\":" << result.spot_kernel_size;
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
+    if (result.spot_kernel_size) json << ",\"spot_kernel_size\":" << result.spot_kernel_size;
     if (result.timing) {
         const auto& timing = *result.timing;
         json << ",\"timing_ms\":{\"first_frame\":" << (timing.first_frame ? "true" : "false")
@@ -557,9 +630,11 @@ static void publish_inspection(const Inspection& result) {
              << ",\"host_component_readback\":" << timing.host_component_readback
              << ",\"host_geometry\":" << timing.host_geometry
              << ",\"host_evidence_crop\":" << timing.host_evidence_crop;
-        if (result.used_cuda)
+        if (result.used_cuda) {
             for (size_t i = 0; i < timing.cuda.size(); ++i)
                 json << ",\"" << cuda_phase_names[i] << "\":" << timing.cuda[i];
+
+        }
         json << '}';
     }
     if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
@@ -1465,9 +1540,12 @@ static void capture_command(int argc, char** argv, const std::atomic_bool* cance
         scan.detectors = std::stoi(argv[33]);
         scan.writers = std::stoi(argv[34]);
     }
-    const double stain_area = (argc == 32 || argc == 36) ? std::stod(argv[argc - 1]) :
+    const bool has_spot_radius = argc == 33 || argc == 37;
+    const double stain_area = (argc == 32 || argc == 36 || has_spot_radius) ?
+                              std::stod(argv[argc - (has_spot_radius ? 2 : 1)]) :
                               (scan.speed > 0 && scan.fov.valid() ? 1 : 0);
-    capture(argv + 2, recipe_from(argv + 11, argc >= 31 ? argv + 23 : nullptr, stain_area), scan, cancelled);
+    capture(argv + 2, recipe_from(argv + 11, argc >= 31 ? argv + 23 : nullptr, stain_area,
+                                  has_spot_radius ? argv[argc - 1] : nullptr), scan, cancelled);
 }
 
 static void capture_group() {
@@ -1526,7 +1604,8 @@ static void capture_group() {
                 result_route = route;
                 std::string error;
                 try {
-                    if (args.size() != 36) throw std::runtime_error("Invalid grouped capture arguments");
+                    if (args.size() != 36 && args.size() != 37)
+                        throw std::runtime_error("Invalid grouped capture arguments");
                     std::vector<char*> argv;
                     for (auto& value : args) argv.push_back(value.data());
                     capture_command(argv.size(), argv.data(), &state->cancelled);
@@ -1581,29 +1660,30 @@ int main(int argc, char** argv) {
                 std::fwrite(encoded.data(), 1, encoded.size(), protocol) != encoded.size() ||
                 std::fflush(protocol) != 0)
                 throw std::runtime_error("Cannot encode defect crop");
-        } else if (command == "virtual-area" && (argc == 27 || argc == 30 || argc == 31 || argc == 32)) {
+        } else if (command == "virtual-area" && (argc == 27 || (argc >= 30 && argc <= 33))) {
             const auto threads = argc >= 30 ? std::array{std::stoi(argv[27]), std::stoi(argv[28]), std::stoi(argv[29])}
                                             : std::array{1, 1, 1};
-            simulate_area(argv + 2, recipe_from(argv + 17, argv + 23, argc == 32 ? std::stod(argv[31]) : 1),
+            simulate_area(argv + 2, recipe_from(argv + 17, argv + 23, argc >= 32 ? std::stod(argv[31]) : 1,
+                                                argc == 33 ? argv[32] : nullptr),
                           threads, argc >= 31 ? std::stoi(argv[30]) : 300);
-        } else if (command == "virtual-line" && (argc == 15 || argc == 17 || argc == 25 || argc == 26)) {
+        } else if (command == "virtual-line" && (argc == 15 || argc == 17 || argc == 25 || argc == 26 || argc == 27)) {
             std::string trigger = argv[5];
             if (trigger != "On" && trigger != "Off") throw std::runtime_error("Invalid trigger mode");
             simulate_line(std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]),
                           trigger == "On", argv[6], argv[7], argv[8], recipe_from(argv + 9, argc >= 25 ? argv + 17 : nullptr,
-                                      argc == 26 ? std::stod(argv[25]) : 0),
+                                      argc >= 26 ? std::stod(argv[25]) : 0, argc == 27 ? argv[26] : nullptr),
                           argc >= 17 ? Fov{std::stod(argv[15]), std::stod(argv[16])} : Fov{},
                           argc >= 25 ? argv[21] : "full",
                           argc >= 25 ? Placement{std::stod(argv[22]), std::stod(argv[23]), std::stoi(argv[24])}
                                      : Placement{});
-        } else if (command == "replay" && (argc == 10 || argc == 16 || argc == 17)) {
+        } else if (command == "replay" && (argc == 10 || argc == 16 || argc == 17 || argc == 18)) {
             const auto image = cv::imread(argv[2], cv::IMREAD_UNCHANGED);
             Inspection result;
             result.index = result.frame = 1;
             result.size = image.size();
             if (argc >= 16) result.fov = {std::stod(argv[10]), std::stod(argv[11])};
             inspect(result, image, recipe_from(argv + 4, argc >= 16 ? argv + 12 : nullptr,
-                                               argc == 17 ? std::stod(argv[16]) : 0));
+                                               argc >= 17 ? std::stod(argv[16]) : 0, argc == 18 ? argv[17] : nullptr));
             write_inspection(result, argv[3]);
             publish_inspection(result);
 #ifdef WITH_MVS
@@ -1612,7 +1692,9 @@ int main(int argc, char** argv) {
             char* args[] = {mode.data(), empty.data(), empty.data(), empty.data(), empty.data(),
                             empty.data(), zero.data(), zero.data(), zero.data()};
             capture(args, {});
-        } else if (command == "capture" && (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 35 || argc == 36)) {
+        } else if (command == "capture" &&
+                   (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 33 ||
+                    argc == 35 || argc == 36 || argc == 37)) {
             capture_command(argc, argv);
         } else if (command == "capture-group" && argc == 2) {
             capture_group();

@@ -44,11 +44,20 @@ PIXEL_FORMATS = Literal["Auto", "Mono8", "BayerRG8", "BayerBG8", "BayerGR8", "Ba
 
 class DetectionThresholds(BaseModel):
     spot_mm: float = Field(default=0, ge=0, le=100)
+    spot_kernel_radius: int = Field(default=3, ge=1, le=15)
+    spot_max_aspect: float = Field(default=4, gt=1, le=100)
+    spot_max_length_px: int = Field(default=21, ge=1, le=10000)
     hair_mm: float = Field(default=0, ge=0, le=10000)
+    hair_kernel_radius: int = Field(default=10, ge=1, le=15)
+    hair_min_aspect: float = Field(default=4, ge=1, le=100)
+    hair_max_width_px: int = Field(default=12, ge=1, le=10000)
     damage_mm2: float = Field(default=0, ge=0, le=1000000)
+    damage_min_gray: int = Field(default=245, ge=1, le=255)
     delta_e: float = Field(default=5, gt=0, le=200)
     stain_area_mm2: float = Field(default=0, ge=0, le=1000000)
+    stain_min_chroma: float = Field(default=0.25, ge=0, le=100)
     contrast: int = Field(default=20, ge=1, le=255)
+    dark_close_radius: int = Field(default=1, ge=0, le=5)
     min_area: int = Field(default=8, ge=1, le=100000)
     hair_length: int = Field(default=24, ge=2, le=10000)
     damage_area: int = Field(default=80, ge=1, le=1000000)
@@ -281,6 +290,12 @@ def recipe_args(recipe, virtual=False):
 
 def physical_args(recipe):
     return [str(value) for value in (recipe.spot_mm, recipe.hair_mm, recipe.damage_mm2, recipe.delta_e)]
+
+
+def detection_options(recipe):
+    return ",".join(map(str, (recipe.spot_kernel_radius, recipe.spot_max_aspect, recipe.spot_max_length_px,
+                              recipe.hair_kernel_radius, recipe.hair_min_aspect, recipe.hair_max_width_px,
+                              recipe.damage_min_gray, recipe.stain_min_chroma, recipe.dark_close_radius)))
 
 
 def validate_metric(recipe, width, height):
@@ -617,7 +632,7 @@ class CameraRun:
                 if self.demo:
                     initial_threads = self.requested_threads
                     command = ["virtual-area", *self.demo_args(path), *args, *thresholds, *map(str, initial_threads), str(self.demo[1].workcell)]
-                command.append(str(cfg.recipe.stain_area_mm2))
+                command.extend((str(cfg.recipe.stain_area_mm2), detection_options(cfg.recipe)))
                 env = None
                 if self.mvs_batch:
                     env = {**os.environ, "INSPECTION_OPENCV_CUDA":
@@ -1781,7 +1796,8 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
         try:
             await write_upload(request, image)
             result = await asyncio.to_thread(engine_command, ["replay", str(image), str(path), *args, *fov,
-                                                              *physical_args(recipe), str(recipe.stain_area_mm2)], 15)
+                                                              *physical_args(recipe), str(recipe.stain_area_mm2),
+                                                              detection_options(recipe)], 15)
             return await asyncio.to_thread(save_result, None, "图片回放", None, recipe, run_id, result)
         finally:
             image.unlink(missing_ok=True)

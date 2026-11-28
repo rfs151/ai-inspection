@@ -65,7 +65,7 @@ __global__ void compact(const Summary* slots, Summary* results, Count* count) {
 
 __global__ void color_difference(cv::cuda::PtrStepSz<float3> color, cv::cuda::PtrStepSz<float3> reference,
                                  cv::cuda::PtrStepSz<float> delta, cv::cuda::PtrStepSz<unsigned char> mask,
-                                 double threshold, int* uncertain) {
+                                 double threshold, double min_chroma, int* uncertain) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= color.cols || y >= color.rows) return;
@@ -73,14 +73,14 @@ __global__ void color_difference(cv::cuda::PtrStepSz<float3> color, cv::cuda::Pt
     const float l = a.x - b.x, u = a.y - b.y, v = a.z - b.z;
     const float chroma = sqrtf(u * u + v * v);
     const float distance = sqrtf(l * l + u * u + v * v);
-    const float value = chroma > 0.25f ? distance : 0;
+    const float value = chroma > min_chroma ? distance : 0;
     delta(y, x) = value;
     mask(y, x) = value >= threshold ? 255 : 0;
     // Each Lab value differed by at most 0.55 in the 8-bit palette check.
     // A frame/reference difference can combine the errors of both conversions.
     constexpr float lab_guard = 1.2f;
-    if ((chroma > 0.25f && fabs(distance - threshold) <= lab_guard) ||
-        (distance >= threshold - lab_guard && fabsf(chroma - 0.25f) <= lab_guard))
+    if ((chroma > min_chroma && fabs(distance - threshold) <= lab_guard) ||
+        (distance >= threshold - lab_guard && fabs(chroma - min_chroma) <= lab_guard))
         atomicExch(uncertain, 1);
 }
 
@@ -155,37 +155,45 @@ const cv::cuda::GpuMat& CudaDetection::static_mask(const cv::Mat& mask) {
 }
 
 const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
-                                           const cv::Mat& search_area, const cv::Mat& observed, int contrast) {
+                                           const cv::Mat& search_area, const cv::Mat& observed, int contrast,
+                                           int close_radius,
+                                           bool separate_hair) {
     if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{"small_frame"};
-    if (dark_kernel_size_ != kernel.size()) {
-        blackhat_ = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
-        erode_ = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
-        dark_kernel_size_ = kernel.size();
+    auto& filters = separate_hair ? hair_filters_ : spot_filters_;
+    if (filters.size != kernel.size()) {
+        filters.blackhat = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
+        filters.erode = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
+        filters.size = kernel.size();
     }
-    if (!close_)
+    if (close_radius && close_radius != close_radius_) {
+        const int width = 2 * close_radius + 1;
         close_ = cv::cuda::createMorphologyFilter(cv::MORPH_CLOSE, CV_8UC1,
-                                                cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
-    start_phase(CudaPhase::blackhat);
-    blackhat_->apply(luma, residual_, stream_);
-    end_phase(CudaPhase::blackhat);
-    start_phase(CudaPhase::dark_mask);
+                                                cv::getStructuringElement(cv::MORPH_ELLIPSE, {width, width}));
+        close_radius_ = close_radius;
+    }
+    const auto blackhat_phase = separate_hair ? CudaPhase::hair_blackhat : CudaPhase::blackhat;
+    const auto mask_phase = separate_hair ? CudaPhase::hair_mask : CudaPhase::dark_mask;
+    start_phase(blackhat_phase);
+    filters.blackhat->apply(luma, residual_, stream_);
+    end_phase(blackhat_phase);
+    start_phase(mask_phase);
     cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
     if (!search_area.empty()) {
         const auto& roi = static_mask(search_area);
         upload_pinned(observed, observed_, host_observed_, stream_);
         cv::cuda::bitwise_and(roi, observed_, roi_overlap_, cv::noArray(), stream_);
-        erode_->apply(roi_overlap_, residual_, stream_);
+        filters.erode->apply(roi_overlap_, residual_, stream_);
         cv::cuda::bitwise_and(mask_, residual_, mask_, cv::noArray(), stream_);
     }
-    close_->apply(mask_, residual_, stream_);
-    end_phase(CudaPhase::dark_mask);
-    return residual_;
+    if (close_radius) close_->apply(mask_, residual_, stream_);
+    end_phase(mask_phase);
+    return close_radius ? residual_ : mask_;
 }
 
 const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
-                                             const cv::Mat& observed, bool transmitted) {
+                                             const cv::Mat& observed, bool transmitted, int min_gray) {
     start_phase(CudaPhase::damage_mask);
-    if (transmitted) cv::cuda::threshold(luma, mask_, 244, 255, cv::THRESH_BINARY, stream_);
+    if (transmitted) cv::cuda::threshold(luma, mask_, min_gray - 1, 255, cv::THRESH_BINARY, stream_);
     else {
         upload_pinned(observed, observed_, host_observed_, stream_);
         const auto& roi = static_mask(reference);
@@ -197,7 +205,7 @@ const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, cons
 }
 
 const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
-                                            const cv::Mat& search_area, double threshold) {
+                                            const cv::Mat& search_area, double threshold, double min_chroma) {
     if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
     start_phase(CudaPhase::stain_mask);
     const auto convert = [&](const cv::Mat& source, cv::cuda::GpuMat& output, cv::cuda::HostMem& host) {
@@ -216,7 +224,7 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
     check_cuda(cudaMemsetAsync(uncertain_.data, 0, sizeof(int), raw));
     color_difference<<<grid_for(frame.cols, frame.rows), dim3(32, 8), 0, raw>>>(
-        color_, reference_, delta_, mask_, threshold, reinterpret_cast<int*>(uncertain_.data));
+        color_, reference_, delta_, mask_, threshold, min_chroma, reinterpret_cast<int*>(uncertain_.data));
     check_cuda(cudaGetLastError());
     if (!search_area.empty()) {
         cv::cuda::bitwise_and(mask_, static_mask(search_area), mask_, cv::noArray(), stream_);

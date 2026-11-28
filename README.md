@@ -26,7 +26,10 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 
 ## OpenCV CUDA 检测
 
-`INSPECTION_SPOT_KERNEL=7`、`9` 或 `21` 可在仅启用黑点的回放和仿真中对照椭圆黑帽核。
+「缺陷检测配置」的黑点黑帽核半径默认 3 px（7×7），头发丝默认 10 px（21×21）。两类都启用时，核尺寸相同即可复用同一张候选掩膜。
+页面还提供暗候选闭运算、黑点形状、头发丝形状、透射亮度和异色色度阈值。保存后需停止并重新启动相关采集或仿真。
+检测结果记录实际使用的 `spot_kernel_size`。命令行对照脚本仍可通过 `INSPECTION_SPOT_KERNEL=7`、`9` 或 `21`
+测试仅启用黑点且未传核半径的旧格式命令。
 
 `INSPECTION_PROFILE=1` 可在短时压测中开启逐帧检测分段计时。停采后用
 `./ctl.sh collector-stop` 和 `INSPECTION_PROFILE=1 ./ctl.sh collector-start` 启用，再启动采集组。

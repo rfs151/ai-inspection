@@ -278,29 +278,35 @@ a { color: #9bcfff }
       <legend>黑点与头发丝共用</legend>
       <div class="grid">
         <label>暗残差阈值（灰度）<input name="contrast" type="number" min="1" max="255" value="20" required></label>
+        <label>候选闭运算半径（px）<input name="dark_close_radius" type="number" min="0" max="5" value="1" required></label>
       </div>
-      <p class="recipe-note">暗残差调低可检出更浅的暗缺陷，也可能引入纸纹误报。</p>
+      <p class="recipe-note">暗残差调低可检出更浅的暗缺陷，也可能引入纸纹误报。闭运算连接邻近的候选像素，填 0 时关闭。</p>
     </fieldset>
     <div class="grid">
       <fieldset>
         <legend>黑点</legend>
+        <label>黑帽核半径（px）<input name="spot_kernel_radius" type="number" min="1" max="15" step="1" value="3" required></label>
         <label>最小等效直径（mm）<input name="spot_mm" type="number" min="0" max="100" step="any" value="0"></label>
         <label>最小像素面积（px²）<input name="min_area" type="number" min="1" max="100000" value="8" required></label>
-
-        <p class="recipe-note">等效直径设为 0 时，按最小像素面积筛选。</p>
+        <label>最大长宽比（不含上限）<input name="spot_max_aspect" type="number" min="1.000001" max="100" step="any" value="4" required></label>
+        <label>像素模式最大长度（px）<input name="spot_max_length_px" type="number" min="1" max="10000" value="21" required></label>
+        <p class="recipe-note">半径 3 对应文档的 7×7 核。长宽比用来排除细长暗斑。等效直径设为 0 时，启用像素面积和最大长度限制。</p>
       </fieldset>
       <fieldset>
         <legend>头发丝</legend>
+        <label>黑帽核半径（px）<input name="hair_kernel_radius" type="number" min="1" max="15" value="10" required></label>
         <label>最小长度（mm）<input name="hair_mm" type="number" min="0" max="10000" step="any" value="0"></label>
         <label>最小像素长度（px）<input name="hair_length" type="number" min="2" max="10000" value="24" required></label>
-
-        <p class="recipe-note">毫米长度设为 0 时，按像素长度筛选。</p>
+        <label>最小长宽比<input name="hair_min_aspect" type="number" min="1" max="100" step="any" value="4" required></label>
+        <label>最大宽度（px）<input name="hair_max_width_px" type="number" min="1" max="10000" value="12" required></label>
+        <p class="recipe-note">当前用椭圆黑帽。长宽比和宽度用于保留细长候选。毫米长度设为 0 时，按像素长度筛选。</p>
       </fieldset>
       <fieldset>
         <legend>破损</legend>
         <label>最小面积（mm²）<input name="damage_mm2" type="number" min="0" max="1000000" step="any" value="0"></label>
         <label>最小像素面积（px²）<input name="damage_area" type="number" min="1" max="1000000" value="80" required></label>
-        <p class="recipe-note">毫米面积设为 0 时，按最小像素面积筛选。</p>
+        <label>透射最小亮度（灰度）<input name="damage_min_gray" type="number" min="1" max="255" value="245" required></label>
+        <p class="recipe-note">亮度仅用于透射破损候选。毫米面积设为 0 时，按最小像素面积筛选。</p>
       </fieldset>
     </div>
     <fieldset>
@@ -308,8 +314,9 @@ a { color: #9bcfff }
       <div class="grid">
         <label>最小色差（ΔE76）<input name="delta_e" type="number" min="0.001" max="200" step="any" value="5" required></label>
         <label>最小面积（mm²）<input name="stain_area_mm2" type="number" min="0" max="1000000" step="any" value="0" required></label>
+        <label>最小色度差（Lab）<input name="stain_min_chroma" type="number" min="0" max="100" step="any" value="0.25" required></label>
       </div>
-      <p class="recipe-note">色差和面积仅用于异色脏污。降低 ΔE76 可检出更轻微的颜色变化。面积设为 0 时，只按色差和色度筛选。</p>
+      <p class="recipe-note">色度差用于排除只有亮度变化的候选。降低 ΔE76 可检出更轻微的颜色变化。面积设为 0 时，只按色差和色度筛选。</p>
     </fieldset>
   </form>
 </section>
@@ -1028,8 +1035,7 @@ byId('replay-camera').addEventListener('change', event => {
   else resetCameraEditor();
 });
 on('recipe-doc', 'click', () => {
-  const preset = {spot_mm:.20, hair_mm:5, damage_mm2:1, delta_e:5, stain_area_mm2:1};
-  for (const [key, value] of Object.entries(preset)) recipeForm.elements[key].value = value;
+  for (const [key, value] of Object.entries({spot_kernel_radius:3, spot_mm:.20, hair_mm:5, damage_mm2:1, delta_e:5, stain_area_mm2:1})) recipeForm.elements[key].value = value;
   notice('已填入文档阈值，请点击「保存检测参数」');
 });
 on('upload-reference', 'click', async () => {
