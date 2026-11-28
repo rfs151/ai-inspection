@@ -105,9 +105,19 @@ const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame) {
     return luma_;
 }
 
+const cv::cuda::GpuMat& CudaDetection::static_mask(const cv::Mat& mask) {
+    // The recipe and pipeline masks are immutable. Keep a reference to their storage.
+    if (roi_image_.data != mask.data || roi_image_.size() != mask.size() ||
+        roi_image_.step[0] != mask.step[0]) {
+        upload_pinned(mask, roi_, host_roi_, stream_);
+        roi_image_ = mask;
+    }
+    return roi_;
+}
+
 const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                            const cv::Mat& search_area, const cv::Mat& observed, int contrast) {
-    if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{};
+    if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{"small_frame"};
     if (!blackhat_) {
         blackhat_ = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
         close_ = cv::cuda::createMorphologyFilter(cv::MORPH_CLOSE, CV_8UC1,
@@ -117,10 +127,10 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
     blackhat_->apply(luma, residual_, stream_);
     cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
     if (!search_area.empty()) {
-        upload_pinned(search_area, roi_, host_roi_, stream_);
+        const auto& roi = static_mask(search_area);
         upload_pinned(observed, observed_, host_observed_, stream_);
-        cv::cuda::bitwise_and(roi_, observed_, roi_, cv::noArray(), stream_);
-        erode_->apply(roi_, residual_, stream_);
+        cv::cuda::bitwise_and(roi, observed_, roi_overlap_, cv::noArray(), stream_);
+        erode_->apply(roi_overlap_, residual_, stream_);
         cv::cuda::bitwise_and(mask_, residual_, mask_, cv::noArray(), stream_);
     }
     close_->apply(mask_, residual_, stream_);
@@ -132,16 +142,16 @@ const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, cons
     if (transmitted) cv::cuda::threshold(luma, mask_, 244, 255, cv::THRESH_BINARY, stream_);
     else {
         upload_pinned(observed, observed_, host_observed_, stream_);
-        upload_pinned(reference, roi_, host_roi_, stream_);
+        const auto& roi = static_mask(reference);
         cv::cuda::bitwise_not(observed_, residual_, cv::noArray(), stream_);
-        cv::cuda::bitwise_and(residual_, roi_, mask_, cv::noArray(), stream_);
+        cv::cuda::bitwise_and(residual_, roi, mask_, cv::noArray(), stream_);
     }
     return mask_;
 }
 
 const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
                                             const cv::Mat& search_area, double threshold) {
-    if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{};
+    if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
     const auto convert = [&](const cv::Mat& source, cv::cuda::GpuMat& output, cv::cuda::HostMem& host) {
         upload_pinned(source, input_, host, stream_);
         input_.convertTo(residual_, CV_32F, 1.0 / 255, 0.0, stream_);
@@ -161,8 +171,7 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
         color_, reference_, delta_, mask_, threshold, reinterpret_cast<int*>(uncertain_.data));
     check_cuda(cudaGetLastError());
     if (!search_area.empty()) {
-        upload_pinned(search_area, roi_, host_roi_, stream_);
-        cv::cuda::bitwise_and(mask_, roi_, mask_, cv::noArray(), stream_);
+        cv::cuda::bitwise_and(mask_, static_mask(search_area), mask_, cv::noArray(), stream_);
     }
     return mask_;
 }
@@ -198,7 +207,8 @@ std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, bo
     std::memcpy(&size, host_count_.data, sizeof(size));
     int uncertain = 0;
     if (with_color) std::memcpy(&uncertain, host_count_.data + sizeof(Count), sizeof(uncertain));
-    if (size.overflow || uncertain) throw CudaFrameFallback{};
+    if (size.overflow) throw CudaFrameFallback{"component_table_overflow"};
+    if (uncertain) throw CudaFrameFallback{"lab_threshold_uncertain"};
     const auto* packed = reinterpret_cast<const Summary*>(host_summaries_.data);
     std::vector<MaskComponent> result;
     result.reserve(size.size);
@@ -219,7 +229,7 @@ cv::Mat CudaDetection::component_mask(const MaskComponent& component) const {
     const auto region = labels_(component.box);
     const size_t row_bytes = region.cols * sizeof(int);
     const size_t needed = row_bytes * region.rows;
-    if (needed > static_cast<size_t>(std::numeric_limits<int>::max())) throw CudaFrameFallback{};
+    if (needed > static_cast<size_t>(std::numeric_limits<int>::max())) throw CudaFrameFallback{"component_mask_size"};
     if (size_t(host_labels_.cols) < needed)
         host_labels_.create(1, static_cast<int>(std::max<size_t>(needed, 256 * 1024)), CV_8UC1);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);

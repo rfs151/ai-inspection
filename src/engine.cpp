@@ -181,6 +181,7 @@ struct Inspection {
     std::vector<Defect> defects;
     bool detect_error = false;
     bool used_cuda = false;
+    const char* cuda_fallback = nullptr;
     bool evidence_error = false;
     size_t evidence_omitted = 0;
 };
@@ -282,6 +283,15 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         for (const auto& component : components) {
             const auto& box = component.box;
             const int area = component.area;
+            const double diameter = 2 * std::sqrt(area * x_mm * y_mm / CV_PI);
+            const bool spot_candidate = recipe.has('b') &&
+                (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : area >= recipe.min_area);
+            // The box diagonal bounds the rotated rectangle's long side. Leave
+            // an extra pixel for rounding in the floating-point geometry.
+            const double max_length = std::hypot(box.width - 1, box.height - 1) + 2;
+            const bool hair_candidate = recipe.has('h') && max_length >= 4 &&
+                (recipe.hair_mm > 0 || max_length >= recipe.hair_length);
+            if (!spot_candidate && !hair_candidate) continue;
             std::vector<cv::Point> points;
 #ifdef WITH_OPENCV_CUDA
             if (gpu) cv::findNonZero(gpu->component_mask(component), points);
@@ -304,8 +314,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : length >= recipe.hair_length)
                     record("hair", box, area, length, width, measured);
             } else if (length < 4 * width && (recipe.spot_mm > 0 || length <= 21) && recipe.has('b')) {
-                const double diameter = 2 * std::sqrt(area * x_mm * y_mm / CV_PI);
-                if (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : area >= recipe.min_area)
+                if (spot_candidate)
                     record("black_spot", box, area, length, width, diameter);
             }
         }
@@ -374,27 +383,34 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
                     const cv::Mat& tissue_roi = {}) {
     const auto start = Clock::now();
     result.used_cuda = false;
+    result.cuda_fallback = nullptr;
 #ifdef WITH_OPENCV_CUDA
-    static const bool available = cuda_requested() && cuda_device_count() > 0;
+    static const bool requested = cuda_requested();
+    static const bool available = requested && cuda_device_count() > 0;
     thread_local bool enabled = available;
+    if (requested && !available) result.cuda_fallback = "device_unavailable";
+    else if (available && !enabled) result.cuda_fallback = "detector_disabled";
+    else if (enabled && image.isSubmatrix()) result.cuda_fallback = "submatrix";
     if (enabled && !image.isSubmatrix()) {
         try {
             thread_local CudaDetection gpu;
             try {
                 inspect_frame(result, image, recipe, tissue_roi, &gpu);
-            } catch (const CudaFrameFallback&) {
-                throw;
             } catch (...) {
                 gpu.drain();
                 throw;
             }
             result.used_cuda = true;
-        } catch (const CudaFrameFallback&) {
+        } catch (const CudaFrameFallback& fallback) {
+            result.cuda_fallback = fallback.reason;
         } catch (const cv::Exception& error) {
             enabled = false;
+            result.cuda_fallback = "opencv_error";
             std::cerr << "OpenCV CUDA failed; using CPU for this detector: " << error.what() << '\n';
         }
     }
+#else
+    if (cuda_requested()) result.cuda_fallback = "not_built";
 #endif
     if (!result.used_cuda) {
         result.defects.clear();
@@ -457,6 +473,7 @@ static void publish_inspection(const Inspection& result) {
         json << ",\"captured_at_ms\":" << *result.captured_at_ms;
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
+    if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
     if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
     if (result.evidence_error) json << ",\"evidence_error\":true";
     if (result.evidence_omitted) json << ",\"evidence_omitted\":" << result.evidence_omitted;

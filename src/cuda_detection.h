@@ -14,7 +14,9 @@ struct MaskComponent {
 #include <cuda_runtime_api.h>
 #include <opencv2/cudafilters.hpp>
 
-struct CudaFrameFallback {};
+struct CudaFrameFallback {
+    const char* reason;
+};
 
 class CudaDetection {
 public:
@@ -37,9 +39,9 @@ private:
     cv::cuda::HostMem host_input_, host_reference_, host_roi_, host_observed_, host_count_, host_summaries_;
     mutable cv::cuda::HostMem host_labels_;
     cv::cuda::GpuMat last_pixel_, uncertain_;
-    cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, observed_, color_, reference_, delta_;
+    cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, color_, reference_, delta_;
     cv::cuda::GpuMat labels_, slots_, summaries_, count_;
-    cv::Mat reference_image_;
+    cv::Mat reference_image_, roi_image_;
     cv::Ptr<cv::cuda::Filter> blackhat_, close_, erode_;
 };
 #else
