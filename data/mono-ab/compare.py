@@ -41,10 +41,11 @@ def tail_profile(frames):
 
 
 def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, fast=None, defects="bhd",
-             profile_ccl=False):
+             profile_ccl=False, batch=None):
     env = {**os.environ, "INSPECTION_OPENCV_CUDA": "1" if backend == "gpu" else "0",
            "INSPECTION_PROFILE": "1" if profile else "0", "INSPECTION_FAST_BLACKHAT": "1" if fast else "0",
-           "INSPECTION_PROFILE_CCL": "1" if profile_ccl else "0"}
+           "INSPECTION_PROFILE_CCL": "1" if profile_ccl else "0",
+           "INSPECTION_BATCH_CCL": "1" if batch else "0"}
     if spot_kernel is not None:
         env["INSPECTION_SPOT_KERNEL"] = str(spot_kernel)
     with tempfile.TemporaryDirectory(prefix="mono-ab-") as temp:
@@ -55,7 +56,7 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
         command = [
             str(engine), "virtual-area", str(directory), str(ROOT / "samples/white-tissue.png"),
             "3200", "2048", str(fps), "2500", str(epoch), "151", "96.256",
-            "0", "0", "1",
+            "74" if batch is not None else "0", "0", "1",
             "0", "0", "0", "b" if spot_kernel is not None else defects,
             "35", "8", "24", "80", "", "0.2", "5", "1", "5", "1", "1", "1", "300",
         ]
@@ -84,6 +85,8 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
             raise RuntimeError(f"Engine did not confirm the requested {spot_kernel}×{spot_kernel} kernel")
         if fast is not None and any(bool(row.get("fast_blackhat")) != fast for row in frames):
             raise RuntimeError(f"Engine did not confirm fast blackhat={fast}")
+        if batch is not None and any(bool(row.get("batched_ccl")) != batch for row in frames):
+            raise RuntimeError(f"Engine did not confirm batched CCL={batch}")
         observed = Counter(row.get("detection_backend") for row in frames)
         if observed != {backend: len(frames)}:
             reasons = Counter(row.get("cuda_fallback", "unspecified") for row in frames)
@@ -99,14 +102,29 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
             "last_metrics": {key: metrics[-1].get(key) for key in
                              ("received", "detected", "capture_drops", "pool_drops", "writer_drops")} if metrics else {},
         }
-        if spot_kernel is not None:
+        if spot_kernel is not None or batch is not None:
             summary["defects"] = dict(Counter(defect["type"] for row in frames for defect in row["defects"]))
+        if batch is not None:
+            summary["_frame_results"] = {
+                row["frame"]: (row["verdict"], [{k: v for k, v in defect.items() if k != "image"}
+                                              for defect in row["defects"]])
+                for row in frames
+            }
         if profile:
             summary["timing_ms"] = {key: summarize([timing[key] for timing in profiled])
                                     for key in profiled[0] if key != "first_frame"}
             if fast is not None:
                 summary["tail_profile"] = tail_profile(frames)
         return summary
+
+
+def compare_frames(serial, batched):
+    common = serial.keys() & batched.keys()
+    different = sorted(frame for frame in common if serial[frame] != batched[frame])
+    return {"compared_frames": len(common), "different_frames": len(different),
+            "first_differences": different[:10],
+            "serial_only_frames": len(serial.keys() - common),
+            "batched_only_frames": len(batched.keys() - common)}
 
 
 def engine_check(command, timeout, description):
@@ -158,6 +176,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--spot-kernels", action="store_true", help="Compare 21, 9 and 7 on black spots only")
     mode.add_argument("--fast-blackhat", action="store_true", help="Verify the new GPU masks, then compare old and new kernels")
+    mode.add_argument("--batch-ccl", action="store_true", help="Compare serial and batched CCL with fast blackhat in both")
     parser.add_argument("--profile-tail", action="store_true",
                         help="With --fast-blackhat, separately profile the median band and slowest 5%% of frames")
     parser.add_argument("--profile-ccl", action="store_true",
@@ -167,11 +186,13 @@ def main():
     args = parser.parse_args()
     if min(args.seconds, args.fps, args.rounds, args.startup_timeout) <= 0 or args.warmup < 0:
         parser.error("seconds, fps, rounds and startup-timeout must be positive; warmup must be nonnegative")
-    gpu_compare = args.fast_blackhat
+    gpu_compare = args.fast_blackhat or args.batch_ccl
     if gpu_compare and args.backend != "gpu":
-        parser.error("--fast-blackhat requires GPU")
+        parser.error("--fast-blackhat and --batch-ccl require GPU")
     if (args.profile_tail or args.profile_ccl) and not gpu_compare:
-        parser.error("--profile-tail and --profile-ccl require --fast-blackhat")
+        parser.error("--profile-tail and --profile-ccl require --fast-blackhat or --batch-ccl")
+    if args.batch_ccl and args.defects not in ("bh", "bhd"):
+        parser.error("--batch-ccl requires at least two branches: --defects bh or bhd")
     before, after = args.before.resolve(), args.after.resolve()
     if args.backend == "gpu" and not gpu_compare:
         for engine in ((after,) if args.spot_kernels else (before, after)):
@@ -179,27 +200,40 @@ def main():
             if not probe.get("cuda_devices"):
                 parser.error(f"{engine} sees no CUDA devices")
     if args.spot_kernels:
-        cases = [(f"spot-{size}", after, False, size, None) for size in (21, 9, 7)]
+        cases = [(f"spot-{size}", after, False, size, None, None) for size in (21, 9, 7)]
     elif gpu_compare:
         verify_fast_mask(after, args.startup_timeout)
         profile = args.profile_tail or args.profile_ccl
-        cases = [("opencv", after, profile, None, False), ("fast", after, profile, None, True)]
+        if args.batch_ccl:
+            cases = [("serial", after, profile, None, True, False), ("batched", after, profile, None, True, True)]
+        else:
+            cases = [("opencv", after, profile, None, False, None), ("fast", after, profile, None, True, None)]
     else:
-        cases = [("before", before, False, None, None), ("after-off", after, False, None, None),
-                 ("after-on", after, True, None, None)]
+        cases = [("before", before, False, None, None, None), ("after-off", after, False, None, None, None),
+                 ("after-on", after, True, None, None, None)]
     reports = []
+    comparisons = []
     for round_index in range(args.rounds):
         order = cases if round_index % 2 == 0 else reversed(cases)
-        for label, engine, profile, spot_kernel, fast in order:
+        pair = {}
+        for label, engine, profile, spot_kernel, fast, batch in order:
             result = run_case(engine, profile, args.seconds, args.warmup, args.backend, args.fps,
-                              spot_kernel, fast, args.defects, args.profile_ccl)
+                              spot_kernel, fast, args.defects, args.profile_ccl, batch)
+            if args.batch_ccl:
+                pair[label] = result.pop("_frame_results")
             report = {"round": round_index + 1, "case": label, **result}
             reports.append(report)
             print(json.dumps(report, ensure_ascii=False), flush=True)
+        if pair:
+            comparison = {"round": round_index + 1, **compare_frames(pair["serial"], pair["batched"])}
+            comparisons.append(comparison)
+            print(json.dumps({"equivalence": comparison}, ensure_ascii=False), flush=True)
     destination = HERE / f"report-{args.backend}-{time.time_ns()}.json"
     destination.write_text(json.dumps({"settings": vars(args) | {"before": str(before), "after": str(after)},
-                                       "runs": reports}, indent=2))
+                                       "runs": reports, "equivalence": comparisons}, indent=2))
     print(f"Report: {destination}")
+    if any(not row["compared_frames"] or row["different_frames"] for row in comparisons):
+        raise RuntimeError("逐帧结果校验未通过，请查看报告中的 equivalence")
 
 
 if __name__ == "__main__":

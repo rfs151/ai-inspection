@@ -204,6 +204,7 @@ struct DetectionTiming {
     std::optional<CudaLabelTimings> labels;
     double host_input = 0, host_silhouette = 0, host_component_readback = 0;
     double host_geometry = 0, host_evidence_crop = 0, host_cuda_attempt = 0;
+    double host_label_batch_wait = 0;
     bool first_frame = false;
 };
 
@@ -238,6 +239,7 @@ struct Inspection {
     bool detect_error = false;
     bool used_cuda = false;
     bool used_fast_blackhat = false;
+    bool used_batched_ccl = false;
     const char* cuda_fallback = nullptr;
     int spot_kernel_size = 0;
     bool evidence_error = false;
@@ -364,7 +366,23 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     const auto damage_mask = [&]() -> const cv::cuda::GpuMat& {
         return gpu->damage(*gpu_luma, recipe.reference_mask, observed, recipe.transmitted, recipe.damage_min_gray);
     };
-
+    static const bool batch_enabled = [] {
+        const char* value = std::getenv("INSPECTION_BATCH_CCL");
+        return value && std::string(value) == "1";
+    }();
+    // Reference paths can submit additional pinned uploads between labels.
+    // Keep their original synchronization until those buffers are batched too.
+    const bool batch = batch_enabled && gpu && dark_count + damage > 1 &&
+                       search_area.empty() && !recipe.has('s') && (!damage || recipe.transmitted);
+    if (batch) {
+        for (size_t i = 0; i < dark_count; ++i) {
+            const auto& pass = dark_passes[i];
+            gpu->enqueue_labels(dark_mask(spot_blackhat_kernel(pass.size), pass.phase), pass.phase, true);
+        }
+        if (damage) gpu->enqueue_labels(damage_mask(), CudaPhase::damage_ccl, true);
+        gpu->finish_label_batch();
+        result.used_batched_ccl = true;
+    }
 #endif
     constexpr size_t crop_budget = 16 * 1024 * 1024;
     size_t crop_bytes = 0;
@@ -391,7 +409,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
         if (gpu) {
-            components = gpu->label(dark_mask(kernel, pass.phase), pass.phase);
+            components = batch ? gpu->read_labels(pass.phase, true)
+                               : gpu->label(dark_mask(kernel, pass.phase), pass.phase);
         }
         else
 #endif
@@ -424,7 +443,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
 #ifdef WITH_OPENCV_CUDA
             if (gpu) {
                 const DetectionTimer timer(timing ? &timing->host_component_readback : nullptr);
-                component_pixels = gpu->component_mask(component);
+                component_pixels = gpu->component_mask(component, pass.phase, batch);
             }
             else
 #endif
@@ -456,7 +475,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     if (damage) {
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(damage_mask(), CudaPhase::damage_ccl);
+        if (gpu) components = batch ? gpu->read_labels(CudaPhase::damage_ccl, true)
+                                    : gpu->label(damage_mask(), CudaPhase::damage_ccl);
         else
 #endif
         {
@@ -520,6 +540,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     const auto start = Clock::now();
     result.used_cuda = false;
     result.used_fast_blackhat = false;
+    result.used_batched_ccl = false;
     result.cuda_fallback = nullptr;
     static const bool profile = [] {
         const char* value = std::getenv("INSPECTION_PROFILE");
@@ -552,6 +573,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
                 if (result.timing) {
                     auto& timing = *result.timing;
                     gpu.read_profile(timing.cuda, timing.labels ? &*timing.labels : nullptr);
+                    timing.host_label_batch_wait = gpu.batch_wait_ms();
                 }
                 result.used_fast_blackhat = gpu.used_fast_blackhat();
             } catch (...) {
@@ -632,6 +654,7 @@ static void publish_inspection(const Inspection& result) {
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
     if (result.used_fast_blackhat) json << ",\"fast_blackhat\":true";
+    if (result.used_cuda && result.used_batched_ccl) json << ",\"batched_ccl\":true";
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
     if (result.spot_kernel_size) json << ",\"spot_kernel_size\":" << result.spot_kernel_size;
     if (result.timing) {
@@ -647,6 +670,7 @@ static void publish_inspection(const Inspection& result) {
             for (size_t i = 0; i < timing.cuda.size(); ++i)
                 json << ",\"" << cuda_phase_names[i] << "\":" << timing.cuda[i];
             if (timing.labels) {
+                json << ",\"host_label_batch_wait\":" << timing.host_label_batch_wait;
                 for (size_t i = 0; i < timing.labels->size(); ++i) {
                     const char* name = cuda_label_names[i];
                     const auto& label = (*timing.labels)[i];

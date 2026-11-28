@@ -47,6 +47,7 @@ public:
     void drain() noexcept;
     void begin_profile(bool enabled, bool detailed_labels);
     void read_profile(CudaTimings& timings, CudaLabelTimings* label_timings) const;
+    double batch_wait_ms() const { return batch_wait_ms_; }
     bool used_fast_blackhat() const { return used_fast_blackhat_; }
     const cv::cuda::GpuMat& dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                  const cv::Mat& search_area, const cv::Mat& observed, int contrast, int close_radius,
@@ -57,13 +58,24 @@ public:
                                   const cv::Mat& search_area, double threshold, double min_chroma);
     const cv::cuda::GpuMat& gray(const cv::Mat& frame);
     std::vector<MaskComponent> label(const cv::cuda::GpuMat& mask, CudaPhase phase);
-    cv::Mat component_mask(const MaskComponent& component) const;
+    void enqueue_labels(const cv::cuda::GpuMat& mask, CudaPhase phase, bool deferred);
+    void finish_label_batch();
+    std::vector<MaskComponent> read_labels(CudaPhase phase, bool deferred) const;
+    cv::Mat component_mask(const MaskComponent& component, CudaPhase phase, bool deferred) const;
 
 private:
     const cv::cuda::GpuMat& static_mask(const cv::Mat& mask);
     void start_phase(CudaPhase phase);
     void end_phase(CudaPhase phase);
+    double wait_for_labels();
+
+    struct LabelOutput {
+        cv::cuda::GpuMat labels;
+        cv::cuda::HostMem count, summaries;
+    };
     size_t label_index(CudaPhase phase) const;
+    LabelOutput& label_output(CudaPhase phase, bool deferred);
+    const LabelOutput& label_output(CudaPhase phase, bool deferred) const;
 
     struct PhaseEvents {
         cudaEvent_t start = nullptr, end = nullptr;
@@ -78,15 +90,17 @@ private:
     bool profiling_ = false;
     bool profiling_labels_ = false;
     bool used_fast_blackhat_ = false;
+    double batch_wait_ms_ = 0;
 
     // Owned by the detector thread. Buffers remain valid until its stream drains.
     mutable cv::cuda::Stream stream_{cudaStreamNonBlocking};
-    cv::cuda::HostMem host_input_, host_reference_, host_roi_, host_observed_, host_count_, host_summaries_;
+    cv::cuda::HostMem host_input_, host_reference_, host_roi_, host_observed_;
     mutable cv::cuda::HostMem host_labels_;
     cv::cuda::GpuMat last_pixel_, uncertain_;
     cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, color_, reference_, delta_;
     cv::cuda::GpuMat blackhat_dilated_;
-    cv::cuda::GpuMat labels_, slots_, summaries_, count_;
+    cv::cuda::GpuMat slots_, summaries_, count_;
+    std::array<LabelOutput, 3> label_outputs_;
     cv::Mat reference_image_, roi_image_;
     struct DarkFilters {
         cv::Size size;

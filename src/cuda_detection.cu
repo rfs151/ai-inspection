@@ -231,8 +231,12 @@ void CudaDetection::begin_profile(bool enabled, bool detailed_labels) {
     profiling_ = enabled;
     profiling_labels_ = enabled && detailed_labels;
     used_fast_blackhat_ = false;
-    if (enabled)
+    batch_wait_ms_ = 0;
+    if (enabled) {
         for (auto& events : events_) events.recorded = false;
+        if (profiling_labels_)
+            for (auto& events : label_events_) events.wait = 0;
+    }
 }
 
 void CudaDetection::start_phase(CudaPhase phase) {
@@ -406,14 +410,32 @@ size_t CudaDetection::label_index(CudaPhase phase) const {
     return match - cuda_label_phases.begin();
 }
 
-std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, CudaPhase phase) {
+// Keep the two dark label images available for geometry after a batched wait.
+// Damage only needs summaries and can reuse the ordinary output slot.
+static size_t label_output_index(CudaPhase phase, bool deferred) {
+    if (!deferred) return 0;
+    if (phase == CudaPhase::dark_ccl) return 1;
+    if (phase == CudaPhase::hair_ccl) return 2;
+    return 0;
+}
+
+CudaDetection::LabelOutput& CudaDetection::label_output(CudaPhase phase, bool deferred) {
+    return label_outputs_[label_output_index(phase, deferred)];
+}
+
+const CudaDetection::LabelOutput& CudaDetection::label_output(CudaPhase phase, bool deferred) const {
+    return label_outputs_[label_output_index(phase, deferred)];
+}
+
+void CudaDetection::enqueue_labels(const cv::cuda::GpuMat& mask, CudaPhase phase, bool deferred) {
     const bool with_color = phase == CudaPhase::stain_ccl;
     start_phase(phase);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
     auto* profile = profiling_labels_ ? &label_events_[label_index(phase)] : nullptr;
-    labels_.create(mask.size(), CV_32SC1);
+    auto& output = label_output(phase, deferred);
+    output.labels.create(mask.size(), CV_32SC1);
     last_pixel_.create(1, 1, CV_8UC1);
-    inspection_cuda::label_components(mask, labels_, last_pixel_.data, raw);
+    inspection_cuda::label_components(mask, output.labels, last_pixel_.data, raw);
     if (profile) record_event(profile->labeled, raw);
     slots_.create(1, slots_count * sizeof(Summary), CV_8UC1);
     summaries_.create(1, slots_count * sizeof(Summary), CV_8UC1);
@@ -425,39 +447,57 @@ std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, Cu
     auto* count = reinterpret_cast<Count*>(count_.data);
     cv::cuda::PtrStepSz<float> color_delta;
     if (with_color) color_delta = delta_;
-    summarize<<<grid_for(mask.cols, mask.rows), dim3(32, 8), 0, raw>>>(labels_, color_delta, slots, count);
+    summarize<<<grid_for(mask.cols, mask.rows), dim3(32, 8), 0, raw>>>(output.labels, color_delta, slots, count);
     check_cuda(cudaGetLastError());
     compact<<<slots_count / 256, 256, 0, raw>>>(slots, summaries, count);
     check_cuda(cudaGetLastError());
     if (profile) record_event(profile->summarized, raw);
-    host_count_.create(1, sizeof(Count) + sizeof(int), CV_8UC1);
-    host_summaries_.create(1, slots_count * sizeof(Summary), CV_8UC1);
-    check_cuda(cudaMemcpyAsync(host_count_.data, count, sizeof(Count), cudaMemcpyDeviceToHost, raw));
-    if (with_color) check_cuda(cudaMemcpyAsync(host_count_.data + sizeof(Count), uncertain_.data, sizeof(int),
+    output.count.create(1, sizeof(Count) + sizeof(int), CV_8UC1);
+    output.summaries.create(1, slots_count * sizeof(Summary), CV_8UC1);
+    check_cuda(cudaMemcpyAsync(output.count.data, count, sizeof(Count), cudaMemcpyDeviceToHost, raw));
+    if (with_color) check_cuda(cudaMemcpyAsync(output.count.data + sizeof(Count), uncertain_.data, sizeof(int),
                                              cudaMemcpyDeviceToHost, raw));
-    check_cuda(cudaMemcpyAsync(host_summaries_.data, summaries, slots_count * sizeof(Summary),
+    check_cuda(cudaMemcpyAsync(output.summaries.data, summaries, slots_count * sizeof(Summary),
                                cudaMemcpyDeviceToHost, raw));
     end_phase(phase);
-    if (profile) {
-        using Clock = std::chrono::steady_clock;
-        const auto start = Clock::now();
+}
+
+double CudaDetection::wait_for_labels() {
+    if (!profiling_labels_) {
         stream_.waitForCompletion();
-        profile->wait = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    } else {
-        stream_.waitForCompletion();
+        return 0;
     }
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    stream_.waitForCompletion();
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void CudaDetection::finish_label_batch() {
+    batch_wait_ms_ = wait_for_labels();
+}
+
+std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, CudaPhase phase) {
+    enqueue_labels(mask, phase, false);
+    const double wait = wait_for_labels();
+    if (profiling_labels_) label_events_[label_index(phase)].wait = wait;
+    return read_labels(phase, false);
+}
+
+std::vector<MaskComponent> CudaDetection::read_labels(CudaPhase phase, bool deferred) const {
+    const auto& output = label_output(phase, deferred);
     Count size{};
-    std::memcpy(&size, host_count_.data, sizeof(size));
+    std::memcpy(&size, output.count.data, sizeof(size));
     int uncertain = 0;
-    if (phase == CudaPhase::stain_ccl) std::memcpy(&uncertain, host_count_.data + sizeof(Count), sizeof(uncertain));
+    if (phase == CudaPhase::stain_ccl) std::memcpy(&uncertain, output.count.data + sizeof(Count), sizeof(uncertain));
     if (size.overflow) throw CudaFrameFallback{"component_table_overflow"};
     if (uncertain) throw CudaFrameFallback{"lab_threshold_uncertain"};
-    const auto* packed = reinterpret_cast<const Summary*>(host_summaries_.data);
+    const auto* packed = reinterpret_cast<const Summary*>(output.summaries.data);
     std::vector<MaskComponent> result;
     result.reserve(size.size);
     for (int index = 0; index < size.size; ++index) {
         const auto& item = packed[index];
-        const int x = mask.cols - 1 - item.reverse_x, y = mask.rows - 1 - item.reverse_y;
+        const int x = output.labels.cols - 1 - item.reverse_x, y = output.labels.rows - 1 - item.reverse_y;
         float maximum;
         std::memcpy(&maximum, &item.maximum, sizeof(maximum));
         result.push_back({item.label, item.area, {x, y, item.max_x - x + 1, item.max_y - y + 1}, maximum});
@@ -468,8 +508,8 @@ std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, Cu
     return result;
 }
 
-cv::Mat CudaDetection::component_mask(const MaskComponent& component) const {
-    const auto region = labels_(component.box);
+cv::Mat CudaDetection::component_mask(const MaskComponent& component, CudaPhase phase, bool deferred) const {
+    const auto region = label_output(phase, deferred).labels(component.box);
     const size_t row_bytes = region.cols * sizeof(int);
     const size_t needed = row_bytes * region.rows;
     if (needed > static_cast<size_t>(std::numeric_limits<int>::max())) throw CudaFrameFallback{"component_mask_size"};
