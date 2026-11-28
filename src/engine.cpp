@@ -1,6 +1,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "cuda_detection.h"
 #include "pipeline.h"
 
 #include <algorithm>
@@ -10,10 +11,12 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -31,11 +34,13 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 volatile std::sig_atomic_t stopped = 0;
 FILE* protocol = nullptr;
+thread_local std::string result_route;
 
 static void send_result(const std::string& line) {
     static std::mutex mutex;
     std::lock_guard lock(mutex);
-    if (std::fputs(line.c_str(), protocol) < 0 || std::fputc('\n', protocol) == EOF ||
+    if ((!result_route.empty() && std::fprintf(protocol, "%s\t", result_route.c_str()) < 0) ||
+        std::fputs(line.c_str(), protocol) < 0 || std::fputc('\n', protocol) == EOF ||
         std::fflush(protocol) != 0)
         throw std::runtime_error("Result pipe closed");
 }
@@ -48,6 +53,7 @@ struct Recipe {
 
     bool transmitted = false;
     double stain_area_mm2 = 0;
+    cv::Mat color_reference_image{};
 
     bool has(char type) const { return enabled.find(type) != std::string::npos; }
 };
@@ -84,6 +90,13 @@ static cv::Mat lab(const cv::Mat& image) {
     return color;
 }
 
+static void set_color_reference(Recipe& recipe, const cv::Mat& image) {
+    recipe.color_reference = lab(image);
+#ifdef WITH_OPENCV_CUDA
+    recipe.color_reference_image = image.clone();
+#endif
+}
+
 static Recipe recipe_from(char** args, char** physical = nullptr, double stain_area = 0) {
     Recipe recipe{args[0], std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3]),
                   std::stoi(args[4]), {}, {}};
@@ -97,7 +110,7 @@ static Recipe recipe_from(char** args, char** physical = nullptr, double stain_a
     if (args[5][0] && (recipe.has('d') || recipe.has('s'))) {
         const auto reference = cv::imread(args[5], cv::IMREAD_UNCHANGED);
         if (recipe.has('d')) recipe.reference_mask = silhouette(gray(reference));
-        if (recipe.has('s')) recipe.color_reference = lab(reference);
+        if (recipe.has('s')) set_color_reference(recipe, reference);
     }
     return recipe;
 }
@@ -167,14 +180,53 @@ struct Inspection {
     const char* sample_kind = nullptr;
     std::vector<Defect> defects;
     bool detect_error = false;
+    bool used_cuda = false;
     bool evidence_error = false;
     size_t evidence_omitted = 0;
 };
 
-static void inspect(Inspection& result, const cv::Mat& image, const Recipe& recipe,
-                    const cv::Mat& tissue_roi = {}) {
-    const auto start = Clock::now();
-    const auto luma = gray(image);
+static int cuda_device_count() {
+#ifdef WITH_OPENCV_CUDA
+    try {
+        return std::max(0, cv::cuda::getCudaEnabledDeviceCount());
+    } catch (const cv::Exception&) {
+        return 0;
+    }
+#else
+    return 0;
+#endif
+}
+
+static bool cuda_requested() {
+    const char* mode = std::getenv("INSPECTION_OPENCV_CUDA");
+    return !mode || std::string(mode) != "0";
+}
+
+static cv::Mat dark_defect_mask(const cv::Mat& luma, const cv::Mat& kernel, int contrast) {
+    cv::Mat residual, mask;
+    cv::morphologyEx(luma, residual, cv::MORPH_BLACKHAT, kernel);
+    cv::threshold(residual, mask, contrast, 255, cv::THRESH_BINARY);
+    return mask;
+}
+
+static std::vector<MaskComponent> cpu_components(const cv::Mat& mask, cv::Mat& labels) {
+    cv::Mat stats, centers;
+    const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
+    std::vector<MaskComponent> components;
+    components.reserve(count - 1);
+    for (int i = 1; i < count; ++i) {
+        const int* row = stats.ptr<int>(i);
+        components.push_back({i, row[cv::CC_STAT_AREA], {row[0], row[1], row[2], row[3]}, 0});
+    }
+    return components;
+}
+
+static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe& recipe,
+                          const cv::Mat& tissue_roi, CudaDetection* gpu) {
+    if (image.empty() || image.depth() != CV_8U)
+        throw std::runtime_error("Expected a nonempty 8-bit image");
+    const bool needs_silhouette = (recipe.has('d') && !recipe.transmitted) || !tissue_roi.empty();
+    const auto luma = !gpu || needs_silhouette ? gray(image) : cv::Mat{};
     const bool calibrated = result.fov.valid();
     if (!calibrated && ((recipe.has('b') && recipe.spot_mm > 0) ||
                         (recipe.has('h') && recipe.hair_mm > 0) ||
@@ -183,10 +235,14 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         throw std::runtime_error("Physical thresholds require calibrated FOV width and height");
     const double x_mm = calibrated ? result.fov.width / image.cols : 0;
     const double y_mm = calibrated ? result.fov.height / image.rows : 0;
-    if (recipe.has('d') && !recipe.transmitted && recipe.reference_mask.size() != luma.size())
+    if (recipe.has('d') && !recipe.transmitted && recipe.reference_mask.size() != image.size())
         throw std::runtime_error("Damage reference size differs from image size");
-    const cv::Mat observed = ((recipe.has('d') && !recipe.transmitted) || !tissue_roi.empty()) ? silhouette(luma) : cv::Mat{};
+    const cv::Mat observed = needs_silhouette ? silhouette(luma) : cv::Mat{};
     const cv::Mat& search_area = tissue_roi.empty() ? recipe.reference_mask : tissue_roi;
+    const bool dark = recipe.has('b') || recipe.has('h');
+#ifdef WITH_OPENCV_CUDA
+    const auto* gpu_luma = gpu && (dark || recipe.has('d')) ? &gpu->gray(image) : nullptr;
+#endif
     constexpr size_t crop_budget = 16 * 1024 * 1024;
     size_t crop_bytes = 0;
     auto record = [&](const char* kind, cv::Rect box, int area, double length, double width,
@@ -203,27 +259,35 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         }
         result.defects.push_back(std::move(defect));
     };
-    if (recipe.has('b') || recipe.has('h')) {
-        cv::Mat residual, mask;
-        const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {21, 21});
-        cv::morphologyEx(luma, residual, cv::MORPH_BLACKHAT, kernel);
-        cv::threshold(residual, mask, recipe.contrast, 255, cv::THRESH_BINARY);
-        if (!search_area.empty()) {
-            cv::Mat common, interior;
-            cv::bitwise_and(search_area, observed, common);
-            cv::erode(common, interior, kernel);
-            cv::bitwise_and(mask, interior, mask);
+    if (dark) {
+        static const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {21, 21});
+        cv::Mat labels;
+        std::vector<MaskComponent> components;
+#ifdef WITH_OPENCV_CUDA
+        if (gpu) components = gpu->label(gpu->dark(*gpu_luma, kernel, search_area, observed, recipe.contrast));
+        else
+#endif
+        {
+            cv::Mat mask = dark_defect_mask(luma, kernel, recipe.contrast);
+            if (!search_area.empty()) {
+                cv::Mat common, interior;
+                cv::bitwise_and(search_area, observed, common);
+                cv::erode(common, interior, kernel);
+                cv::bitwise_and(mask, interior, mask);
+            }
+            cv::morphologyEx(mask, mask, cv::MORPH_CLOSE,
+                             cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
+            components = cpu_components(mask, labels);
         }
-        cv::morphologyEx(mask, mask, cv::MORPH_CLOSE,
-                         cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
-        cv::Mat labels, stats, centers;
-        const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
-        for (int i = 1; i < count; ++i) {
-            const int* row = stats.ptr<int>(i);
-            const cv::Rect box(row[0], row[1], row[2], row[3]);
-            const int area = row[cv::CC_STAT_AREA];
+        for (const auto& component : components) {
+            const auto& box = component.box;
+            const int area = component.area;
             std::vector<cv::Point> points;
-            cv::findNonZero(labels(box) == i, points);
+#ifdef WITH_OPENCV_CUDA
+            if (gpu) cv::findNonZero(gpu->component_mask(component), points);
+            else
+#endif
+                cv::findNonZero(labels(box) == component.label, points);
             const auto rect = cv::minAreaRect(points);
             const double length = std::max(rect.size.width, rect.size.height) + 1;
             const double width = std::min(rect.size.width, rect.size.height) + 1;
@@ -247,50 +311,95 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         }
     }
     if (recipe.has('d')) {
-        cv::Mat outside, missing, labels, stats, centers;
-        if (recipe.transmitted) {
-            missing = luma >= 245;
-        } else {
-            cv::bitwise_not(observed, outside);
-            cv::bitwise_and(outside, recipe.reference_mask, missing);
+        std::vector<MaskComponent> components;
+#ifdef WITH_OPENCV_CUDA
+        if (gpu) components = gpu->label(gpu->damage(*gpu_luma, recipe.reference_mask, observed, recipe.transmitted));
+        else
+#endif
+        {
+            cv::Mat outside, missing, labels;
+            if (recipe.transmitted) missing = luma >= 245;
+            else {
+                cv::bitwise_not(observed, outside);
+                cv::bitwise_and(outside, recipe.reference_mask, missing);
+            }
+            components = cpu_components(missing, labels);
         }
-        const int count = cv::connectedComponentsWithStats(missing, labels, stats, centers);
-        for (int i = 1; i < count; ++i) {
-            const int* row = stats.ptr<int>(i);
-            const double area = row[cv::CC_STAT_AREA] * x_mm * y_mm;
-            if (recipe.damage_mm2 > 0 ? area >= recipe.damage_mm2 : row[cv::CC_STAT_AREA] >= recipe.damage_area)
-                record("damage", {row[0], row[1], row[2], row[3]}, row[4], std::max(row[2], row[3]),
-                       std::min(row[2], row[3]), area);
+        for (const auto& component : components) {
+            const auto& box = component.box;
+            const double area = component.area * x_mm * y_mm;
+            if (recipe.damage_mm2 > 0 ? area >= recipe.damage_mm2 : component.area >= recipe.damage_area)
+                record("damage", box, component.area, std::max(box.width, box.height),
+                       std::min(box.width, box.height), area);
         }
     }
     if (recipe.has('s')) {
         if (recipe.color_reference.size() != image.size())
             throw std::runtime_error("Color reference size differs from image size");
-        const cv::Mat difference = lab(image) - recipe.color_reference;
-        cv::Mat delta(image.size(), CV_32F);
-        for (int y = 0; y < image.rows; ++y) {
-            const auto* diff = difference.ptr<cv::Vec3f>(y);
-            auto* row = delta.ptr<float>(y);
-            for (int x = 0; x < image.cols; ++x) {
-                const auto& v = diff[x];
-                const double chroma = v[1] * v[1] + v[2] * v[2];
-                row[x] = chroma > 0.25 * 0.25 ? std::sqrt(v.dot(v)) : 0;
+        cv::Mat delta, labels;
+        std::vector<MaskComponent> components;
+#ifdef WITH_OPENCV_CUDA
+        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, search_area, recipe.delta_e), true);
+        else
+#endif
+        {
+            const cv::Mat difference = lab(image) - recipe.color_reference;
+            delta.create(image.size(), CV_32F);
+            for (int y = 0; y < image.rows; ++y) {
+                const auto* diff = difference.ptr<cv::Vec3f>(y);
+                auto* row = delta.ptr<float>(y);
+                for (int x = 0; x < image.cols; ++x) {
+                    const auto& v = diff[x];
+                    const double chroma = v[1] * v[1] + v[2] * v[2];
+                    row[x] = chroma > 0.25 * 0.25 ? std::sqrt(v.dot(v)) : 0;
+                }
             }
+            cv::Mat mask = delta >= recipe.delta_e;
+            if (!search_area.empty()) cv::bitwise_and(mask, search_area, mask);
+            components = cpu_components(mask, labels);
         }
-        cv::Mat mask = delta >= recipe.delta_e;
-        if (!search_area.empty()) cv::bitwise_and(mask, search_area, mask);
-        cv::Mat labels, stats, centers;
-        const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
-        for (int i = 1; i < count; ++i) {
-            const int* stats_row = stats.ptr<int>(i);
-            const cv::Rect box(stats_row[0], stats_row[1], stats_row[2], stats_row[3]);
-            const double area_mm2 = stats_row[cv::CC_STAT_AREA] * x_mm * y_mm;
+        for (const auto& component : components) {
+            const auto& box = component.box;
+            const double area_mm2 = component.area * x_mm * y_mm;
             if (area_mm2 < recipe.stain_area_mm2) continue;
-            double maximum;
-            cv::minMaxLoc(delta(box), nullptr, &maximum, nullptr, nullptr, labels(box) == i);
-            record("color_stain", box, stats_row[cv::CC_STAT_AREA], std::max(box.width, box.height),
+            double maximum = component.maximum;
+            if (!gpu) cv::minMaxLoc(delta(box), nullptr, &maximum, nullptr, nullptr, labels(box) == component.label);
+            record("color_stain", box, component.area, std::max(box.width, box.height),
                    std::min(box.width, box.height), area_mm2, maximum);
         }
+    }
+}
+
+static void inspect(Inspection& result, const cv::Mat& image, const Recipe& recipe,
+                    const cv::Mat& tissue_roi = {}) {
+    const auto start = Clock::now();
+    result.used_cuda = false;
+#ifdef WITH_OPENCV_CUDA
+    static const bool available = cuda_requested() && cuda_device_count() > 0;
+    thread_local bool enabled = available;
+    if (enabled && !image.isSubmatrix()) {
+        try {
+            thread_local CudaDetection gpu;
+            try {
+                inspect_frame(result, image, recipe, tissue_roi, &gpu);
+            } catch (const CudaFrameFallback&) {
+                throw;
+            } catch (...) {
+                gpu.drain();
+                throw;
+            }
+            result.used_cuda = true;
+        } catch (const CudaFrameFallback&) {
+        } catch (const cv::Exception& error) {
+            enabled = false;
+            std::cerr << "OpenCV CUDA failed; using CPU for this detector: " << error.what() << '\n';
+        }
+    }
+#endif
+    if (!result.used_cuda) {
+        result.defects.clear();
+        result.evidence_omitted = 0;
+        inspect_frame(result, image, recipe, tissue_roi, nullptr);
     }
     result.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
@@ -347,6 +456,7 @@ static void publish_inspection(const Inspection& result) {
     if (result.captured_at_ms)
         json << ",\"captured_at_ms\":" << *result.captured_at_ms;
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
+    json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
     if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
     if (result.evidence_error) json << ",\"evidence_error\":true";
     if (result.evidence_omitted) json << ",\"evidence_omitted\":" << result.evidence_omitted;
@@ -467,7 +577,7 @@ public:
     PipelineCounters counters;
 
     void set_color_reference(const cv::Mat& image) {
-        recipe_.color_reference = lab(image);
+        ::set_color_reference(recipe_, image);
     }
 
     std::shared_ptr<cv::Mat> acquire() {
@@ -573,6 +683,7 @@ private:
     }
 
     void write_jobs(size_t index, const std::atomic_bool& retiring) {
+        result_route = route_;
         try {
             Inspection job;
             auto next = Clock::now();
@@ -602,6 +713,7 @@ private:
     }
 
     static constexpr size_t queue_capacity = 4;
+    const std::string route_ = result_route;
     Recipe recipe_;
     fs::path destination_;
     cv::Mat mask_;
@@ -687,7 +799,7 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
         cv::cvtColor(clean, color, cv::COLOR_GRAY2BGR);
         samples = {color, stained_tissue(color, paper)};
         kinds = {"clean", "stained"};
-        if (recipe.has('s') && recipe.color_reference.empty()) recipe.color_reference = lab(color);
+        if (recipe.has('s') && recipe.color_reference.empty()) set_color_reference(recipe, color);
     } else {
         const auto mono_samples = tissue_samples(clean, paper, view == "right");
         samples.assign(mono_samples.begin(), mono_samples.end());
@@ -790,7 +902,7 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
     const TissueRoll sample(args[1], width, height, row, workcell, fov, std::stod(args[9]));
     const double pitch = speed / fps;
     if (sample.row == 2) {
-        recipe.color_reference = lab(sample.clean);
+        set_color_reference(recipe, sample.clean);
     } else {
         recipe.transmitted = true;
     }
@@ -1038,7 +1150,8 @@ static void configure_scan(void* handle, const CameraScan& scan) {
         check(MV_CC_SetIntValueEx(handle, "AcquisitionLineRate", scan.rate), "Set internal line rate");
 }
 
-static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {}) {
+static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {},
+                    const std::atomic_bool* cancelled = nullptr) {
     const std::string mode = args[0], serial = args[1], address = args[2], interface = args[3];
     const std::string pixel = args[4];
     const fs::path output = args[5];
@@ -1048,7 +1161,12 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     unsigned int types = MV_GIGE_DEVICE | MV_VIR_GIGE_DEVICE;
     if (mode == "card") types = MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE;
     if (mode == "discover") types |= MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE;
-    Mvs sdk;
+    const auto stopping = [&] { return stopped || (cancelled && cancelled->load()); };
+    static std::mutex open_mutex;
+    std::optional<Mvs> sdk;
+    if (!cancelled) sdk.emplace();
+    std::unique_lock opening(open_mutex);
+    if (stopping()) return;
     MV_CC_DEVICE_INFO_LIST list{};
     check(MV_CC_EnumDevices(types, &list), "Enumerate cameras");
     MV_CC_DEVICE_INFO* selected = nullptr;
@@ -1099,21 +1217,28 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     }
     check(MV_CC_StartGrabbing(camera.handle), "Start camera capture");
     camera.grabbing = true;
+    const bool virtual_device = is_virtual_gige(*selected);
+    opening.unlock();
     send_result("{\"event\":\"ready\"}");
     auto capture_recipe = recipe;
-    const bool virtual_device = is_virtual_gige(*selected);
     const bool render_tissue = virtual_device && scan.mode == "area";
     std::optional<TissueRoll> tissue;
     if (virtual_device && capture_recipe.has('d') && capture_recipe.reference_mask.empty())
         capture_recipe.transmitted = true;
     bool needs_color_reference = virtual_device && capture_recipe.has('s') && capture_recipe.color_reference.empty();
-    Pipeline pipeline(capture_recipe, output, scan.fov, {}, scan.placement, 0, 0, scan.detectors, scan.writers);
+    int detectors = scan.detectors;
+#ifdef WITH_OPENCV_CUDA
+    // A grouped camera owns one detector and one CUDA stream. Other cameras
+    // still run their capture, detection and writing on separate threads.
+    if (cancelled && cuda_requested()) detectors = 1;
+#endif
+    Pipeline pipeline(capture_recipe, output, scan.fov, {}, scan.placement, 0, 0, detectors, scan.writers);
     // Release the SDK connection before draining queued detections and evidence.
     struct CloseBeforeDrain {
         Camera& camera;
         ~CloseBeforeDrain() { camera.close(); }
     } close_before_drain{camera};
-    send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(scan.detectors) + "," +
+    send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(detectors) + "," +
                 std::to_string(scan.writers) + "]}");
     unsigned long index = 0;
     uint64_t previous = 0, position_frame = 0;
@@ -1124,10 +1249,10 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     const double roll_speed = scan.speed > 0 ? scan.speed : 250;
     // Virtual GigE may miss a polling interval while its host generates the next frame.
     const auto virtual_idle_limit = std::chrono::duration<double>(fps > 0 ? std::max(5.0, 3.0 / fps) : 5.0);
-    while (!stopped && pipeline.healthy()) {
+    while (!stopping() && pipeline.healthy()) {
         MV_FRAME_OUT frame{};
         const int status = MV_CC_GetImageBuffer(camera.handle, &frame, 1000);
-        if (stopped) {
+        if (stopping()) {
             if (status == MV_OK) MV_CC_FreeImageBuffer(camera.handle, &frame);
             break;
         }
@@ -1220,6 +1345,100 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                          std::chrono::duration_cast<std::chrono::milliseconds>(received_at.time_since_epoch()).count()});
     }
 }
+
+static void capture_command(int argc, char** argv, const std::atomic_bool* cancelled = nullptr) {
+    CameraScan scan;
+    if (argc >= 23)
+        scan = {argv[17], std::stoi(argv[18]), std::stoi(argv[19]), std::stoi(argv[20]),
+                {std::stod(argv[21]), std::stod(argv[22])}, {}};
+    if (argc >= 31)
+        scan.placement = {std::stod(argv[27]), std::stod(argv[28]), std::stoi(argv[29]),
+                          std::stoi(argv[30]) != 0};
+    if (argc >= 35) {
+        scan.speed = std::stod(argv[31]);
+        scan.epoch_ms = std::stoll(argv[32]);
+        scan.detectors = std::stoi(argv[33]);
+        scan.writers = std::stoi(argv[34]);
+    }
+    const double stain_area = (argc == 32 || argc == 36) ? std::stod(argv[argc - 1]) :
+                              (scan.speed > 0 && scan.fov.valid() ? 1 : 0);
+    capture(argv + 2, recipe_from(argv + 11, argc >= 31 ? argv + 23 : nullptr, stain_area), scan, cancelled);
+}
+
+static void capture_group() {
+    std::signal(SIGPIPE, SIG_IGN);
+    Mvs sdk;
+    struct Worker {
+        std::atomic_bool cancelled{false};
+        std::atomic_bool finished{false};
+        std::thread thread;
+    };
+    std::map<std::string, std::unique_ptr<Worker>> workers;
+    struct JoinWorkers {
+        decltype(workers)& active;
+        ~JoinWorkers() {
+            for (auto& entry : active) entry.second->cancelled = true;
+            for (auto& entry : active)
+                if (entry.second->thread.joinable()) entry.second->thread.join();
+        }
+    } join_workers{workers};
+    // Poll the control pipe so termination also works while stdin is idle.
+    std::string buffer;
+    while (!stopped) {
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        if (poll(&input, 1, 100) <= 0) continue;
+        char chunk[4096];
+        const auto count = read(STDIN_FILENO, chunk, sizeof(chunk));
+        if (count <= 0) break;
+        buffer.append(chunk, count);
+        size_t newline;
+        while ((newline = buffer.find('\n')) != std::string::npos) {
+            std::istringstream command(buffer.substr(0, newline));
+            buffer.erase(0, newline + 1);
+            std::string action, route;
+            command >> action >> route;
+            if (route.empty()) continue;
+            for (auto it = workers.begin(); it != workers.end();) {
+                if (it->second->finished.load()) {
+                    it->second->thread.join();
+                    it = workers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            const auto existing = workers.find(route);
+            if (action == "stop") {
+                if (existing != workers.end()) existing->second->cancelled = true;
+                continue;
+            }
+            if (action != "start" || existing != workers.end()) continue;
+            std::vector<std::string> args{"inspection_engine", "capture"};
+            std::string arg;
+            while (command >> std::quoted(arg)) args.push_back(arg);
+            auto& worker = workers[route];
+            worker = std::make_unique<Worker>();
+            worker->thread = std::thread([route, args = std::move(args), state = worker.get()]() mutable {
+                result_route = route;
+                std::string error;
+                try {
+                    if (args.size() != 36) throw std::runtime_error("Invalid grouped capture arguments");
+                    std::vector<char*> argv;
+                    for (auto& value : args) argv.push_back(value.data());
+                    capture_command(argv.size(), argv.data(), &state->cancelled);
+                } catch (const std::exception& failure) {
+                    error = failure.what();
+                }
+                try {
+                    send_result("{\"event\":\"ended\",\"error\":" + quote(error) + "}");
+                } catch (const std::exception&) {
+                    // The controller closed the result pipe while exiting.
+                }
+                state->finished = true;
+            });
+        }
+    }
+}
+
 #endif
 
 int main(int argc, char** argv) {
@@ -1233,7 +1452,19 @@ int main(int argc, char** argv) {
     cv::setNumThreads(1);
     try {
         const std::string command = argc > 1 ? argv[1] : "";
-        if (command == "validate-reference" && argc == 3) {
+        if (command == "opencv-info" && argc == 2) {
+#ifdef WITH_OPENCV_CUDA
+            const bool built_with_cuda = true;
+#else
+            const bool built_with_cuda = false;
+#endif
+            const int devices = cuda_device_count();
+            std::ostringstream info;
+            info << std::boolalpha << "{\"opencv_version\":\"" << CV_VERSION
+                 << "\",\"cuda_built\":" << built_with_cuda << ",\"cuda_devices\":" << devices
+                 << ",\"cuda_enabled\":" << (devices > 0 && cuda_requested()) << "}";
+            send_result(info.str());
+        } else if (command == "validate-reference" && argc == 3) {
             gray(cv::imread(argv[2], cv::IMREAD_UNCHANGED));
             send_result("{}");
         } else if (command == "crop-evidence" && argc == 7) {
@@ -1277,22 +1508,9 @@ int main(int argc, char** argv) {
                             empty.data(), zero.data(), zero.data(), zero.data()};
             capture(args, {});
         } else if (command == "capture" && (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 35 || argc == 36)) {
-            CameraScan scan;
-            if (argc >= 23)
-                scan = {argv[17], std::stoi(argv[18]), std::stoi(argv[19]), std::stoi(argv[20]),
-                        {std::stod(argv[21]), std::stod(argv[22])}, {}};
-            if (argc >= 31)
-                scan.placement = {std::stod(argv[27]), std::stod(argv[28]), std::stoi(argv[29]),
-                                  std::stoi(argv[30]) != 0};
-            if (argc >= 35) {
-                scan.speed = std::stod(argv[31]);
-                scan.epoch_ms = std::stoll(argv[32]);
-                scan.detectors = std::stoi(argv[33]);
-                scan.writers = std::stoi(argv[34]);
-            }
-            const double stain_area = (argc == 32 || argc == 36) ? std::stod(argv[argc - 1]) :
-                                      (scan.speed > 0 && scan.fov.valid() ? 1 : 0);
-            capture(argv + 2, recipe_from(argv + 11, argc >= 31 ? argv + 23 : nullptr, stain_area), scan);
+            capture_command(argc, argv);
+        } else if (command == "capture-group" && argc == 2) {
+            capture_group();
 #endif
         } else {
             throw std::runtime_error("Invalid command or engine built without MVS");

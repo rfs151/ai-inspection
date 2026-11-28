@@ -193,6 +193,7 @@ a { color: #9bcfff }
       <label id="mvs-speed-field">走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
       <label id="mvs-fps-mode-field">面阵帧率策略<select name="area_fps_mode"><option value="camera">相机配置</option><option value="custom">自定义</option></select></label>
       <label id="mvs-custom-fps-field" hidden>自定义帧率（FPS）<input name="custom_fps" type="number" min=".1" max="240" step="any" disabled></label>
+      <label id="mvs-backend-field" hidden>检测模式<select name="detection_backend"><option value="cpu">CPU</option><option value="gpu">GPU（CUDA）</option></select></label>
       <label>每路检测线程<input name="detect_threads" type="number" min="1" max="4" value="1" required></label>
       <label>每路写盘线程<input name="writer_threads" type="number" min="1" max="4" value="1" required></label>
     </div>
@@ -202,7 +203,9 @@ a { color: #9bcfff }
       <button id="mvs-stop-all" type="button" disabled>停止全部</button>
     </div>
   </form>
+  <small id="mvs-gpu-thread-note" hidden>GPU 模式下，每台相机固定使用 1 个检测线程。</small>
   <p id="mvs-settings-status"></p>
+  <div id="mvs-group-actions"></div>
   <p id="camera-run-empty">暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
   <div id="mvs-coverage"></div>
   <div class="scroll" id="camera-run-grid" hidden>
@@ -1367,6 +1370,8 @@ async function refreshMvsLayouts() {
 }
 
 let loadedMvsSettings = false;
+let mvsCpuDetectThreads = 1;
+let mvsBackendSupported = false;
 let savedMvsSettings = null;
 let savingMvsSettings = false;
 let mvsScanTypes = [];
@@ -1412,7 +1417,7 @@ async function runMvsAction(path, action, blockedCameras = []) {
     if (action === 'start' && blockedSerials.length) {
       await confirmMvsDisconnect(blockedSerials);
     } else {
-      const response = await api(path, {method:'POST', signal:AbortSignal.timeout(10000)});
+      const response = await api(path, {method:'POST', signal:AbortSignal.timeout(action === 'start' ? 20000 : 10000)});
       if (response?.recovery_required?.length) await confirmMvsDisconnect(response.recovery_required);
     }
   } catch (error) {
@@ -1445,6 +1450,32 @@ function renderMvsCameras(cameras, layout, unavailable) {
     const control = byId(id);
     control.dataset.mvsActionDisabled = String(control.disabled);
   }
+  const groupActions = byId('mvs-group-actions');
+  groupActions.replaceChildren();
+  const groupIds = Object.values(layout?.capture_groups ?? {});
+  for (const number of [...new Set(groupIds)].sort((a, b) => a - b)) {
+    const members = cameras.filter(camera => camera.capture_group === number);
+    const total = groupIds.filter(id => id === number).length;
+    const controls = document.createElement('div');
+    controls.className = 'row';
+    const title = document.createElement('strong');
+    const pid = members.find(camera => camera.capture_pid)?.capture_pid;
+    title.textContent = '采集组 ' + number + ' · ' + total + ' 台' + (pid ? ' · PID ' + pid : '') +
+      (members.length < total ? ' · 有成员未启用' : '');
+    controls.append(title);
+    for (const [action, label] of [['start', '启动组'], ['stop', '停止组']]) {
+      const path = '/api/camera-run/groups/' + number + '/' + action;
+      const control = button(controls, label, () => runMvsAction(path, action,
+        members.filter(camera => camera.access_blocked)));
+      control.dataset.mvsAction = path;
+      control.dataset.mvsActionLabel = label;
+      control.dataset.mvsActionDisabled = String(action === 'start'
+        ? members.length < total || members.some(camera => camera.state === 'stopping') ||
+          !members.some(camera => camera.state === 'stopped')
+        : !members.some(camera => camera.state !== 'stopped' && camera.state !== 'stopping'));
+    }
+    groupActions.append(controls);
+  }
   const table = byId('camera-run-rows');
   const coverage = byId('mvs-coverage');
   table.replaceChildren();
@@ -1476,7 +1507,8 @@ function renderMvsCameras(cameras, layout, unavailable) {
     const span = p.fov_width_mm == null ? '—' :
       mvsNumber(p.position_x_mm) + '–' + mvsNumber(p.position_x_mm + p.fov_width_mm) + ' mm';
     const size = c.frame_size ?? (c.scan_type === 'line' ? [c.line_width, c.line_height] : [c.area_width, c.area_height]);
-    cell(row, '#' + c.camera_number + ' · ' + c.name + (p.station_row ? ' · 第 ' + p.station_row + ' 排' : ''));
+    cell(row, '#' + c.camera_number + ' · ' + c.name + (p.station_row ? ' · 第 ' + p.station_row + ' 排' : '') +
+      (c.capture_group ? ' · 组 ' + c.capture_group : ''));
     const state = c.access_blocked ? '等待释放连接' :
       c.state === 'connecting' ? '启动中' : c.state === 'stopping' ? '停止中' : states[c.state];
     cell(row, [c.ip, c.interface, c.serial, state, c.error].filter(Boolean).join(' · '));
@@ -1486,7 +1518,8 @@ function renderMvsCameras(cameras, layout, unavailable) {
     cell(row, pixel.map(mvsNumber).join(' / ') + ' µm/px');
     cell(row, mvsNumber(c.effective_height_mm) + ' / ' + mvsNumber(p.position_y_mm) + ' mm');
     cell(row, [c.scan_type === 'area' ? c.fps || null : null, c.command_fps || null, c.actual_fps].map(mvsNumber).join(' / '));
-    cell(row, [c.actual_detect_fps, c.actual_output_fps].map(mvsNumber).join(' / '));
+    const backend = c.detection_backend ? ' · ' + c.detection_backend.toUpperCase() : '';
+    cell(row, [c.actual_detect_fps, c.actual_output_fps].map(mvsNumber).join(' / ') + backend);
     cell(row, c.threads?.join(' / ') ?? '—');
     cell(row, [m.frame_gaps, m.pool_drops, m.capture_drops, m.writer_drops].map(v => v ?? '—').join(' / '));
     cell(row, [m.detect_p95_ms, m.detect_p99_ms].map(mvsNumber).join(' · ') + ' / ' +
@@ -1589,6 +1622,14 @@ function updateMvsFpsFields() {
   fields.custom_fps.required = showCustom;
 }
 
+function updateMvsDetectionThreads(restore = false) {
+  const fields = mvsForm.elements;
+  const gpu = fields.detection_backend.value === 'gpu';
+  if (gpu || restore) fields.detect_threads.value = gpu ? 1 : mvsCpuDetectThreads;
+  fields.detect_threads.disabled = mvsActive || gpu;
+  byId('mvs-gpu-thread-note').hidden = !gpu;
+}
+
 async function refreshMvsCell() {
   if (byId('camera-run-page').hidden) return;
   const version = ++mvsRefreshVersion;
@@ -1596,11 +1637,14 @@ async function refreshMvsCell() {
   if (version <= mvsRenderedVersion || byId('camera-run-page').hidden) return;
   mvsRenderedVersion = version;
   mvsActive = status.active;
+  mvsBackendSupported = 'detection_backend' in status.settings;
+  byId('mvs-backend-field').hidden = !mvsBackendSupported;
   mvsScanTypes = status.scan_types;
   if (!mvsLayoutApplying) layoutSelection.value = selectedMvsLayoutId = status.layout?.id ?? '';
   updateLayoutSelectionControls();
   if (!loadedMvsSettings) {
     for (const [key, value] of Object.entries(status.settings)) mvsForm.elements[key].value = value ?? '';
+    mvsCpuDetectThreads = status.settings.detect_threads;
     savedMvsSettings = JSON.stringify(readMvsSettings());
     loadedMvsSettings = true;
   }
@@ -1608,6 +1652,8 @@ async function refreshMvsCell() {
     if (field.name || field.type === 'submit') field.disabled = status.active;
   }
   updateMvsFpsFields();
+  updateMvsDetectionThreads();
+  mvsForm.elements.detection_backend.disabled = status.active || !mvsBackendSupported;
   byId('mvs-save-settings').disabled = status.active || savingMvsSettings;
   byId('mvs-settings-status').textContent = status.active
     ? '停止全部采集后可修改工位参数。'
@@ -1617,13 +1663,21 @@ async function refreshMvsCell() {
 }
 
 function readMvsSettings() {
-  const values = Object.fromEntries([...mvsForm.elements].filter(field => field.name).map(({name, value}) =>
-    [name, name === 'area_fps_mode' ? value : value === '' ? null : Number(value)]));
+  const values = Object.fromEntries([...mvsForm.elements]
+    .filter(field => field.name && (field.name !== 'detection_backend' || mvsBackendSupported))
+    .map(({name, value, tagName}) =>
+    [name, tagName === 'SELECT' ? value : value === '' ? null : Number(value)]));
+  if (values.detection_backend === 'gpu') values.detect_threads = Number(mvsCpuDetectThreads);
   if (values.area_fps_mode === 'camera') values.custom_fps = null;
   return values;
 }
 
 mvsForm.elements.area_fps_mode.addEventListener('change', updateMvsFpsFields);
+mvsForm.elements.detection_backend.addEventListener('change', () => updateMvsDetectionThreads(true));
+mvsForm.elements.detect_threads.addEventListener('input', event => {
+  if (event.target.value && event.target.validity.valid)
+    mvsCpuDetectThreads = event.target.value;
+});
 on('mvs-workcell', 'submit', async () => {
   if (savingMvsSettings || mvsPendingAction) return;
   const values = readMvsSettings();
@@ -1692,6 +1746,7 @@ let layoutBusy = false;
 let layoutLoaded = false;
 let savedLayouts = [];
 let layoutCameras = [];
+let layoutCaptureGroups = {};
 let layoutRows = [];
 const layoutGeometryFields = ['web_width_mm','overlap_mm','overlap_percent'];
 
@@ -1772,7 +1827,12 @@ function renderLayoutRows() {
       const slot = document.createElement('div');
       const span = document.createElement('small');
       span.id = 'layout-span-' + rowIndex + '-' + ordinal;
-      slot.append(layoutRowLabel('相机位 ' + (ordinal + 1), select), span);
+      const captureGroup = document.createElement('input');
+      Object.assign(captureGroup, {type:'number', min:'1', max:'99', step:'1', disabled:!id,
+        value:layoutCaptureGroups[id] ?? '', placeholder:'独立进程'});
+      captureGroup.addEventListener('input', () => { layoutCaptureGroups[id] = captureGroup.value; });
+      slot.append(layoutRowLabel('相机位 ' + (ordinal + 1), select), span,
+        layoutRowLabel('采集组（同组号共用进程）', captureGroup));
       if (row.cameras.length > 1) {
         button(slot, '移除相机位', () => changeLayoutRows(() => row.cameras.splice(ordinal, 1))).type = 'button';
       }
@@ -1800,6 +1860,7 @@ function loadLayoutEditor(id) {
   const layout = savedLayouts.find(item => item.id === id);
   layoutForm.elements.name.value = layout?.name ?? '';
   layoutGeometryFields.forEach((key, i) => { layoutForm.elements[key].value = layout?.[key] ?? [300, 2, 10][i]; });
+  layoutCaptureGroups = {...layout?.capture_groups};
   layoutRows = layout ? layout.rows.map(row => ({...row, cameras:[...row.cameras]})) : [emptyLayoutRow()];
   renderLayoutRows();
 }
@@ -1905,19 +1966,30 @@ on('layout-form', 'submit', async () => {
   const id = layoutId;
   const body = {name:layoutForm.elements.name.value,
     rows:layoutRows.map(row => ({...row, offset_mm:Number(row.offset_mm)})),
+    capture_groups:Object.fromEntries(layoutRows.flatMap(row => row.cameras)
+      .filter(id => id && layoutCaptureGroups[id]).map(id => [id, Number(layoutCaptureGroups[id])])),
     ...Object.fromEntries(layoutGeometryFields.map(key => [key, Number(layoutForm.elements[key].value)]))};
   layoutBusy = true;
   updateLayoutEditorControls();
   layoutDialogNotice();
   try {
-    const saved = await api('/api/camera-layouts' + (id ? '/' + id : ''), json(id ? 'PUT' : 'POST', body));
+    if (Object.keys(body.capture_groups).length && id &&
+        !Object.hasOwn(savedLayouts.find(layout => layout.id === id) ?? {}, 'capture_groups')) {
+      throw new Error('当前服务版本不支持采集组，请更新服务后重试。');
+    }
+    const saved = await api('/api/camera-layouts' + (id ? '/' + id : ''), {
+      ...json(id ? 'PUT' : 'POST', body), signal:AbortSignal.timeout(10000)
+    });
+    if (Object.entries(body.capture_groups).some(([camera, group]) => saved.capture_groups?.[camera] !== group)) {
+      throw new Error('服务未保存采集组，请刷新核对当前布局后重试。');
+    }
     savedLayouts = [...savedLayouts.filter(layout => layout.id !== saved.id), saved];
     closeLayoutEditor();
     if (!byId('camera-run-page').hidden) await Promise.all([refreshMvsLayouts(), refreshMvsCell()]);
     notice('布局已保存');
   } catch (error) {
     if (!layoutDialog.open) throw error;
-    layoutDialogNotice(error.message);
+    layoutDialogNotice(error.name === 'TimeoutError' ? '保存超时，请刷新核对布局后重试。' : error.message);
   } finally {
     layoutBusy = false;
     updateLayoutEditorControls();

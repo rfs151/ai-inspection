@@ -1,0 +1,230 @@
+#include "cuda_detection.h"
+
+#include <cuda_runtime.h>
+#include <opencv2/cudaarithm.hpp>
+#include <opencv2/cudaimgproc.hpp>
+#include <opencv2/core/cuda_stream_accessor.hpp>
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <tuple>
+
+namespace inspection_cuda {
+void label_components(const cv::cuda::GpuMat&, cv::cuda::GpuMat&, unsigned char*, cudaStream_t);
+}
+
+namespace {
+void upload_pinned(const cv::Mat& src, cv::cuda::GpuMat& dst, cv::cuda::HostMem& memory,
+                   cv::cuda::Stream& stream) {
+    memory.create(src.size(), src.type());
+    src.copyTo(memory.createMatHeader());
+    dst.upload(memory, stream);
+}
+
+constexpr int slots_count = 8192;
+
+struct Summary {
+    int label, area, reverse_x, reverse_y, max_x, max_y;
+    unsigned maximum;
+};
+
+struct Count { int size, overflow; };
+
+void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess) CV_Error(cv::Error::GpuApiCallError, cudaGetErrorString(status));
+}
+
+__global__ void summarize(cv::cuda::PtrStepSz<int> labels, cv::cuda::PtrStepSz<float> delta,
+                          Summary* slots, Count* count) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= labels.cols || y >= labels.rows) return;
+    const int label = labels(y, x);
+    if (label == 0) return;
+    unsigned slot = (unsigned(label) * 2654435761u) >> 19;
+    for (int probe = 0; probe < 64; ++probe, slot = (slot + 1) & (slots_count - 1)) {
+        auto& summary = slots[slot];
+        const int current = atomicCAS(&summary.label, 0, label);
+        if (current != 0 && current != label) continue;
+        atomicAdd(&summary.area, 1);
+        atomicMax(&summary.reverse_x, labels.cols - 1 - x);
+        atomicMax(&summary.reverse_y, labels.rows - 1 - y);
+        atomicMax(&summary.max_x, x);
+        atomicMax(&summary.max_y, y);
+        if (delta.data) atomicMax(&summary.maximum, __float_as_uint(delta(y, x)));
+        return;
+    }
+    atomicExch(&count->overflow, 1);
+}
+
+__global__ void compact(const Summary* slots, Summary* results, Count* count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < slots_count && slots[i].label) results[atomicAdd(&count->size, 1)] = slots[i];
+}
+
+__global__ void color_difference(cv::cuda::PtrStepSz<float3> color, cv::cuda::PtrStepSz<float3> reference,
+                                 cv::cuda::PtrStepSz<float> delta, cv::cuda::PtrStepSz<unsigned char> mask,
+                                 double threshold, int* uncertain) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= color.cols || y >= color.rows) return;
+    const auto a = color(y, x), b = reference(y, x);
+    const float l = a.x - b.x, u = a.y - b.y, v = a.z - b.z;
+    const float chroma = sqrtf(u * u + v * v);
+    const float distance = sqrtf(l * l + u * u + v * v);
+    const float value = chroma > 0.25f ? distance : 0;
+    delta(y, x) = value;
+    mask(y, x) = value >= threshold ? 255 : 0;
+    // Each Lab value differed by at most 0.55 in the 8-bit palette check.
+    // A frame/reference difference can combine the errors of both conversions.
+    constexpr float lab_guard = 1.2f;
+    if ((chroma > 0.25f && fabs(distance - threshold) <= lab_guard) ||
+        (distance >= threshold - lab_guard && fabsf(chroma - 0.25f) <= lab_guard))
+        atomicExch(uncertain, 1);
+}
+
+dim3 grid_for(int width, int height) {
+    return {static_cast<unsigned>((width + 31) / 32), static_cast<unsigned>((height + 7) / 8)};
+}
+}
+
+CudaDetection::~CudaDetection() {
+    drain();
+}
+
+void CudaDetection::drain() noexcept {
+    // On failure, finish any submitted work before the fallback reuses pinned buffers.
+    cudaStreamSynchronize(cv::cuda::StreamAccessor::getStream(stream_));
+}
+
+const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame) {
+    upload_pinned(frame, input_, host_input_, stream_);
+    if (frame.channels() == 1) return input_;
+    cv::cuda::cvtColor(input_, luma_, frame.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY, 0, stream_);
+    return luma_;
+}
+
+const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
+                                           const cv::Mat& search_area, const cv::Mat& observed, int contrast) {
+    if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{};
+    if (!blackhat_) {
+        blackhat_ = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
+        close_ = cv::cuda::createMorphologyFilter(cv::MORPH_CLOSE, CV_8UC1,
+                                                cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
+        erode_ = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
+    }
+    blackhat_->apply(luma, residual_, stream_);
+    cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
+    if (!search_area.empty()) {
+        upload_pinned(search_area, roi_, host_roi_, stream_);
+        upload_pinned(observed, observed_, host_observed_, stream_);
+        cv::cuda::bitwise_and(roi_, observed_, roi_, cv::noArray(), stream_);
+        erode_->apply(roi_, residual_, stream_);
+        cv::cuda::bitwise_and(mask_, residual_, mask_, cv::noArray(), stream_);
+    }
+    close_->apply(mask_, residual_, stream_);
+    return residual_;
+}
+
+const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
+                                             const cv::Mat& observed, bool transmitted) {
+    if (transmitted) cv::cuda::threshold(luma, mask_, 244, 255, cv::THRESH_BINARY, stream_);
+    else {
+        upload_pinned(observed, observed_, host_observed_, stream_);
+        upload_pinned(reference, roi_, host_roi_, stream_);
+        cv::cuda::bitwise_not(observed_, residual_, cv::noArray(), stream_);
+        cv::cuda::bitwise_and(residual_, roi_, mask_, cv::noArray(), stream_);
+    }
+    return mask_;
+}
+
+const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
+                                            const cv::Mat& search_area, double threshold) {
+    if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{};
+    const auto convert = [&](const cv::Mat& source, cv::cuda::GpuMat& output, cv::cuda::HostMem& host) {
+        upload_pinned(source, input_, host, stream_);
+        input_.convertTo(residual_, CV_32F, 1.0 / 255, 0.0, stream_);
+        cv::cuda::cvtColor(residual_, output, cv::COLOR_BGR2Lab, 0, stream_);
+    };
+    if (reference_image_.data != reference.data) {
+        convert(reference, reference_, host_reference_);
+        reference_image_ = reference;
+    }
+    convert(frame, color_, host_input_);
+    mask_.create(frame.size(), CV_8UC1);
+    delta_.create(frame.size(), CV_32FC1);
+    uncertain_.create(1, sizeof(int), CV_8UC1);
+    const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
+    check_cuda(cudaMemsetAsync(uncertain_.data, 0, sizeof(int), raw));
+    color_difference<<<grid_for(frame.cols, frame.rows), dim3(32, 8), 0, raw>>>(
+        color_, reference_, delta_, mask_, threshold, reinterpret_cast<int*>(uncertain_.data));
+    check_cuda(cudaGetLastError());
+    if (!search_area.empty()) {
+        upload_pinned(search_area, roi_, host_roi_, stream_);
+        cv::cuda::bitwise_and(mask_, roi_, mask_, cv::noArray(), stream_);
+    }
+    return mask_;
+}
+
+std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, bool with_color) {
+    const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
+    labels_.create(mask.size(), CV_32SC1);
+    last_pixel_.create(1, 1, CV_8UC1);
+    inspection_cuda::label_components(mask, labels_, last_pixel_.data, raw);
+    slots_.create(1, slots_count * sizeof(Summary), CV_8UC1);
+    summaries_.create(1, slots_count * sizeof(Summary), CV_8UC1);
+    count_.create(1, sizeof(Count), CV_8UC1);
+    check_cuda(cudaMemsetAsync(slots_.data, 0, slots_count * sizeof(Summary), raw));
+    check_cuda(cudaMemsetAsync(count_.data, 0, sizeof(Count), raw));
+    auto* slots = reinterpret_cast<Summary*>(slots_.data);
+    auto* summaries = reinterpret_cast<Summary*>(summaries_.data);
+    auto* count = reinterpret_cast<Count*>(count_.data);
+    cv::cuda::PtrStepSz<float> color_delta;
+    if (with_color) color_delta = delta_;
+    summarize<<<grid_for(mask.cols, mask.rows), dim3(32, 8), 0, raw>>>(labels_, color_delta, slots, count);
+    check_cuda(cudaGetLastError());
+    compact<<<slots_count / 256, 256, 0, raw>>>(slots, summaries, count);
+    check_cuda(cudaGetLastError());
+    host_count_.create(1, sizeof(Count) + sizeof(int), CV_8UC1);
+    host_summaries_.create(1, slots_count * sizeof(Summary), CV_8UC1);
+    check_cuda(cudaMemcpyAsync(host_count_.data, count, sizeof(Count), cudaMemcpyDeviceToHost, raw));
+    if (with_color) check_cuda(cudaMemcpyAsync(host_count_.data + sizeof(Count), uncertain_.data, sizeof(int),
+                                             cudaMemcpyDeviceToHost, raw));
+    check_cuda(cudaMemcpyAsync(host_summaries_.data, summaries, slots_count * sizeof(Summary),
+                               cudaMemcpyDeviceToHost, raw));
+    stream_.waitForCompletion();
+    Count size{};
+    std::memcpy(&size, host_count_.data, sizeof(size));
+    int uncertain = 0;
+    if (with_color) std::memcpy(&uncertain, host_count_.data + sizeof(Count), sizeof(uncertain));
+    if (size.overflow || uncertain) throw CudaFrameFallback{};
+    const auto* packed = reinterpret_cast<const Summary*>(host_summaries_.data);
+    std::vector<MaskComponent> result;
+    result.reserve(size.size);
+    for (int index = 0; index < size.size; ++index) {
+        const auto& item = packed[index];
+        const int x = mask.cols - 1 - item.reverse_x, y = mask.rows - 1 - item.reverse_y;
+        float maximum;
+        std::memcpy(&maximum, &item.maximum, sizeof(maximum));
+        result.push_back({item.label, item.area, {x, y, item.max_x - x + 1, item.max_y - y + 1}, maximum});
+    }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.box.y, a.box.x, a.label) < std::tie(b.box.y, b.box.x, b.label);
+    });
+    return result;
+}
+
+cv::Mat CudaDetection::component_mask(const MaskComponent& component) const {
+    const auto region = labels_(component.box);
+    const size_t row_bytes = region.cols * sizeof(int);
+    const size_t needed = row_bytes * region.rows;
+    if (needed > static_cast<size_t>(std::numeric_limits<int>::max())) throw CudaFrameFallback{};
+    if (size_t(host_labels_.cols) < needed)
+        host_labels_.create(1, static_cast<int>(std::max<size_t>(needed, 256 * 1024)), CV_8UC1);
+    const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
+    check_cuda(cudaMemcpy2DAsync(host_labels_.data, row_bytes, region.data, region.step,
+                                 row_bytes, region.rows, cudaMemcpyDeviceToHost, raw));
+    stream_.waitForCompletion();
+    return cv::Mat(region.size(), CV_32SC1, host_labels_.data, row_bytes) == component.label;
+}

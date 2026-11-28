@@ -9,16 +9,30 @@
 ```bash
 ./ctl.sh build
 python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI、Uvicorn 的 Python
-./ctl.sh serve
+./ctl.sh start
 ```
 
-打开 http://127.0.0.1:8100。默认仅监听本机，服务进程应使用单个 Uvicorn worker。必要时用 `PYTHON=/path/to/python`、`PORT=8101`、`INSPECTION_DATA=/path/to/data` 或 `MVS_ROOT=/path/to/MVS` 覆盖默认值。
+默认监听 `0.0.0.0:8100`。本机打开 http://127.0.0.1:8100，局域网设备用宿主机的局域网 IP 访问。WSL 2 镜像网络可使用 Windows 的局域网 IP，NAT 模式需要在 Windows 转发端口。
 
-局域网访问时用 `HOST=0.0.0.0 ./ctl.sh serve` 启动，再用宿主机的局域网 IP 访问 8100 端口。WSL 2 镜像网络可直接使用 Windows 的局域网 IP，NAT 模式需要在 Windows 转发端口。
+`./ctl.sh start` 在前台运行，按 Ctrl+C 停止。`./ctl.sh restart` 在后台启动或重启 Web 服务，等待健康检查，日志写入数据目录下的 `uvicorn.log`。`./ctl.sh stop` 停止服务。自定义端口时给各命令传相同的 `PORT`。
 
 1. **检测项目与参数**：在「设备配置」为各台相机选择检测项目。黑白可选黑点、头发丝和破损，彩色仅检测异色脏污。在「缺陷检测配置」选择相机后，可保存其阈值和良品参考图。图片回放入口在「检测结果」，使用当前选择的检测项目和参数。破损回放需要同尺寸、同工装位置的良品参考图，工件应亮于背景。
 2. **连接相机**：在「设备配置」点击「新增」或相机行的「编辑」，再在弹窗中点击「发现设备」选择绑定，也可手动填写。GigE 通过相机 IP 或序列号匹配。采集卡通过 MVS 发现的 CXP／Camera Link 接口 ID 和相机序列号匹配。保存相机及配方后，在配置列表拖动滑块启用，再到「MVS 相机」启动采集。MVS 新配置和升级前已有配置默认未启用。停采后可编辑配置或关闭启用。线阵仿真也通过「设备配置」的滑块启用，启用后在同一页启停或手动触发。删除配置会解除布局绑定并保留历史检测记录。
 3. **查看结果**：按相机和判定筛选，查询 OK／NG／未完成统计。NG 为每个缺陷保存带框局部 JPEG，结果页通过文字链接打开。记录包含相机编号、会话、帧号和相对本帧左上角的坐标。已标定时以缺陷为中心裁剪 50 × 50 mm，靠近边缘会移动窗口，帧的视野不足 50 mm 时使用该方向的可用范围。结果支持按条件翻页。确认清除历史后，删除所有检测记录及关联证据，相机和参考图继续保留。各层有缺失时按统计周期合并为未完成记录，明细里显示实际缺失帧数。
+
+## OpenCV CUDA 检测
+
+`./ctl.sh build` 默认启用 CUDA，生成同一个支持 CPU/GPU 检测的引擎。构建需要 CUDA Toolkit、CMake 3.18+ 和 CUDA 版 OpenCV C++ 库。使用相同版本的 OpenCV 和 `opencv_contrib` 源码构建时，设置 `WITH_CUDA=ON`、`OPENCV_EXTRA_MODULES_PATH=/path/to/opencv_contrib/modules` 和本机 GPU 的 `CUDA_ARCH_BIN`，并在构建列表中包含 `core,imgproc,imgcodecs,cudev,cudaarithm,cudafilters,cudaimgproc`。
+
+```bash
+./ctl.sh build
+./build/inspection_engine opencv-info
+./ctl.sh restart
+```
+
+脚本会优先使用项目内的 `build/opencv-cuda-sdk/lib/cmake/opencv4`。外部安装可用 `OpenCV_DIR=/path/to/opencv/lib/cmake/opencv4 ./ctl.sh build` 指定，必要时用 `CMAKE_CUDA_ARCHITECTURES=86` 指定目标架构。停采后在「MVS 相机」工位参数选择 CPU 或 GPU，保存并启动。运行表会显示最近一帧实际使用的后端。
+
+GPU 路径处理黑帽形态学、破损掩膜、色斑 Lab 和色差、连通域标记以及面积和外接框汇总。黑点和头发丝的外接旋转矩形仍由 CPU 根据局部标签计算。色差接近判定阈值、连通域过多或 CUDA 执行失败时会回退到 CPU。当前 MVS SDK 仍将帧送到主机内存，由检测引擎上传 GPU。直接写显存需要适配采集卡的 GPUDirect SDK。对于命令行回放，可用 `INSPECTION_OPENCV_CUDA=0` 在同一 CUDA 构建中对比 CPU 耗时。
 
 ## 线阵仿真
 

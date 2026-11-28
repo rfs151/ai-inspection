@@ -1,6 +1,6 @@
 """Local inspection control and reporting API."""
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+from queue import Queue
 import sqlite3
 import stat
 import subprocess
@@ -30,6 +31,8 @@ ENGINE = Path(os.getenv("INSPECTION_ENGINE", ROOT / "build/inspection_engine")).
 MVS_VIRTUAL_CONFIG = Path("/var/tmp/VirtualCamera/VirtualCameraConfig.ini")
 MVS_START_TIMEOUT_SECONDS = 20
 MVS_SHUTDOWN_GRACE_SECONDS = 8
+MVS_RESULT_BATCH_SIZE = 8
+MVS_RESULT_BATCH_SECONDS = 0.25
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -77,6 +80,7 @@ class CameraLayoutRow(BaseModel):
 
 class CameraLayout(LayoutGeometry):
     name: str = Field(min_length=1, max_length=80)
+    capture_groups: dict[str, int] = Field(default_factory=dict)
     rows: list[CameraLayoutRow] = Field(default_factory=lambda: [CameraLayoutRow()], min_length=1, max_length=99)
 
     def __init__(self, **values):
@@ -108,8 +112,13 @@ class MvsWorkcellSettings(BaseModel):
     speed_m_min: float = Field(default=15, gt=0, le=300)
     area_fps_mode: Literal["camera", "custom"] = "camera"
     custom_fps: float | None = Field(default=None, ge=0.1, le=240)
+    detection_backend: Literal["cpu", "gpu"] = "cpu"
     detect_threads: int = Field(default=1, ge=1, le=4)
     writer_threads: int = Field(default=1, ge=1, le=4)
+
+    @property
+    def effective_detect_threads(self):
+        return 1 if self.detection_backend == "gpu" else self.detect_threads
 
     @property
     def speed_mm_s(self):
@@ -324,15 +333,162 @@ def engine_command(args, timeout):
         raise HTTPException(502, "检测引擎返回无效响应") from exc
 
 
+def validate_detection_backend(settings):
+    if settings.detection_backend != "gpu":
+        return
+    try:
+        info = engine_command(["opencv-info"], 15)
+    except HTTPException as exc:
+        if exc.status_code == 504:
+            raise HTTPException(504, "CUDA 设备检查超时，请稍后重试启动，或切换为 CPU 模式") from exc
+        raise
+    if not info.get("cuda_built") or not info.get("cuda_devices"):
+        raise HTTPException(422, "当前检测引擎没有可用的 OpenCV CUDA 设备，请使用 CUDA 版引擎或选择 CPU")
+
+
+capture_groups_lock = threading.Lock()
+capture_groups = {}
+
+
+class CaptureGroup:
+    def __init__(self, env, log):
+        self.log_path = Path(log.name)
+        self.lock = threading.Lock()
+        self.sessions = {}
+        self.process = subprocess.Popen([str(ENGINE), "capture-group"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=log, env=env, text=True)
+        threading.Thread(target=self.read_results, name=f"mvs-group-{self.process.pid}", daemon=True).start()
+
+    def read_results(self):
+        try:
+            with self.process.stdout as output:
+                for line in output:
+                    route, separator, payload = line.partition("\t")
+                    if not separator:
+                        continue
+                    with self.lock:
+                        session = self.sessions.get(route)
+                        if session:
+                            session.deliver(payload)
+        except (OSError, UnicodeError, ValueError):
+            LOG.exception("Cannot read MVS group results (PID %s)", self.process.pid)
+            self.process.kill()
+        finally:
+            with self.lock:
+                for session in self.sessions.values():
+                    session.finish()
+
+    def send(self, command):
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+
+
+class GroupCapture:
+    """One camera attempt in a shared engine process."""
+    stdin = None
+
+    def __init__(self, key, route, command, env, log):
+        self.key, self.route, self.command, self.env, self.log = key, route, command, env, log
+        self.messages = Queue()
+        self.done = threading.Event()
+        self.error = ""
+        self.stdout = iter(self.messages.get, None)
+
+    def __enter__(self):
+        args = self.command[1:]
+        if any(any(ch in arg for ch in "\x00\r\n") for arg in args):
+            raise ValueError("采集参数不能包含换行或空字符")
+        encoded = " ".join('"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in args)
+        with capture_groups_lock:
+            group = capture_groups.get(self.key)
+            if group is None or group.process.poll() is not None:
+                group = capture_groups[self.key] = CaptureGroup(self.env, self.log)
+            self.group = group
+            try:
+                with group.lock:
+                    group.sessions[self.route] = self
+                    group.send(f"start {self.route} {encoded}")
+            except OSError:
+                with group.lock:
+                    group.sessions.pop(self.route, None)
+                if not group.sessions:
+                    self.retire()
+                raise
+        return self
+
+    def retire(self):
+        group = self.group
+        if capture_groups.get(self.key) is not group:
+            return
+        try:
+            group.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            group.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            group.process.kill()
+            group.process.wait()
+        del capture_groups[self.key]
+
+    def __exit__(self, *_):
+        with capture_groups_lock:
+            with self.group.lock:
+                self.group.sessions.pop(self.route, None)
+            if not self.group.sessions:
+                self.retire()
+
+    def diagnostics(self):
+        if self.error or self.group.process.poll() is None:
+            return self.error
+        with self.group.log_path.open("rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 700))
+            return log.read().decode(errors="replace").strip()
+
+    def deliver(self, payload):
+        if payload.startswith('{"event":"ended",'):
+            self.error = json.loads(payload)["error"]
+            self.finish()
+        else:
+            self.messages.put(payload)
+
+    def finish(self):
+        if not self.done.is_set():
+            self.done.set()
+            self.messages.put(None)
+
+    def poll(self):
+        return 0 if self.done.is_set() else self.group.process.poll()
+
+    def terminate(self):
+        with self.group.lock:
+            if self.poll() is None:
+                try:
+                    self.group.send("stop " + self.route)
+                except OSError:
+                    pass
+
+    def wait(self, timeout):
+        if not self.done.wait(timeout):
+            raise subprocess.TimeoutExpired("capture-group", timeout)
+
+    def kill(self):
+        # A hung SDK call cannot be stopped independently. Other members reconnect.
+        with self.group.lock:
+            if self.poll() is None:
+                self.group.process.kill()
+
 class CameraRun:
-    def __init__(self, camera_id, config, revision, demo=None, mvs_batch=None, camera_number=None):
+    def __init__(self, camera_id, config, revision, demo=None, mvs_batch=None, camera_number=None, capture_group=None):
         self.camera_id, self.config, self.revision = camera_id, config, revision
         self.demo = demo
         self.mvs_batch = mvs_batch
+        self.capture_group = capture_group
         self.shutdown_grace_seconds = MVS_SHUTDOWN_GRACE_SECONDS if mvs_batch else 3
         self.camera_number = camera_number
         self.requested_threads = demo[1].counts() if demo else None
         self.actual_threads = None
+        self.detection_backend = None
         self.actual_fps = None
         self.actual_detect_fps = None
         self.actual_output_fps = None
@@ -425,6 +581,7 @@ class CameraRun:
             previous_counts = None
             self.actual_fps = self.actual_detect_fps = self.actual_output_fps = None
             self.actual_threads = None
+            self.detection_backend = None
             self.metrics = {}
             try:
                 path.mkdir()
@@ -437,7 +594,7 @@ class CameraRun:
                 if self.mvs_batch:
                     settings = self.mvs_batch.settings
                     command += list(map(str, (settings.speed_mm_s if scan == "area" else 0, self.mvs_batch.epoch_ms,
-                                              settings.detect_threads, settings.writer_threads)))
+                                              settings.effective_detect_threads, settings.writer_threads)))
                 if virtual:
                     command = ["virtual-line", str(cfg.line_width), str(cfg.line_height),
                                str(cfg.line_rate), cfg.trigger_mode, str(path),
@@ -447,10 +604,16 @@ class CameraRun:
                     initial_threads = self.requested_threads
                     command = ["virtual-area", *self.demo_args(path), *args, *thresholds, *map(str, initial_threads), str(self.demo[1].workcell)]
                 command.append(str(cfg.recipe.stain_area_mm2))
+                env = None
+                if self.mvs_batch:
+                    env = {**os.environ, "INSPECTION_OPENCV_CUDA":
+                           "1" if self.mvs_batch.settings.detection_backend == "gpu" else "0"}
                 with (path / "camera.log").open("w+") as log:
-                    with subprocess.Popen([str(ENGINE), *command], stdout=subprocess.PIPE, stderr=log,
-                                          stdin=subprocess.PIPE if virtual or self.demo else None,
-                                          text=True) as process:
+                    worker = (GroupCapture(self.capture_group, run_id, command, env, log) if self.capture_group else
+                              subprocess.Popen([str(ENGINE), *command], stdout=subprocess.PIPE, stderr=log,
+                                               stdin=subprocess.PIPE if virtual or self.demo else None,
+                                               env=env, text=True))
+                    with worker as process:
                         with self.control_lock:
                             self.process = process
                             if self.demo and self.requested_threads != initial_threads and not self.stop.is_set():
@@ -474,6 +637,7 @@ class CameraRun:
                             if self.stop.is_set():
                                 break
                             pending_results = []
+                            pending_since = 0.0
 
                             def show_saved(saved):
                                 self.db_saved += 1
@@ -483,11 +647,26 @@ class CameraRun:
                                     if image:
                                         self.latest_ng = {"id": saved["id"], "frame": saved["frame"], "image": image}
 
+                            def flush_results():
+                                if not pending_results:
+                                    return
+                                saved_results = save_results(self.camera_id, cfg.name, self.revision, cfg.recipe,
+                                                             run_id, pending_results)
+                                pending_results.clear()
+                                for saved in saved_results:
+                                    show_saved(saved)
+
                             def record(result):
-                                if self.mvs_batch:
-                                    self.mvs_batch.tag_result(result, cfg)
-                                if self.demo and self.stop.is_set():
+                                nonlocal pending_since
+                                if self.mvs_batch or (self.demo and self.stop.is_set()):
+                                    if self.mvs_batch:
+                                        self.mvs_batch.tag_result(result, cfg)
+                                    if not pending_results:
+                                        pending_since = time.monotonic()
                                     pending_results.append(result)
+                                    if self.mvs_batch and (len(pending_results) >= MVS_RESULT_BATCH_SIZE
+                                                           or time.monotonic() - pending_since >= MVS_RESULT_BATCH_SECONDS):
+                                        flush_results()
                                 else:
                                     show_saved(save_result(self.camera_id, cfg.name, self.revision, cfg.recipe,
                                                            run_id, result))
@@ -515,11 +694,11 @@ class CameraRun:
                                                 "losses": losses, "defects": [],
                                                 **self.run_metadata()})
                                     previous_metrics = metrics
+                                    if self.mvs_batch:
+                                        flush_results()
                                     continue
                                 if result.get("event") == "threads":
                                     self.actual_threads = result["counts"]
-                                    continue
-                                if result.get("event"):
                                     continue
                                 if result.get("event") == "ready":
                                     with self.control_lock:
@@ -529,20 +708,19 @@ class CameraRun:
                                         self.state = "waiting_trigger" if triggered else "capturing"
                                         self.error = ""
                                     continue
+                                if result.get("event"):
+                                    continue
                                 result.update(self.run_metadata())
                                 record(result)
                                 if self.frame is None or result["frame"] >= self.frame:
                                     self.frame = result["frame"]
+                                    self.detection_backend = result.get("detection_backend")
                                 self.frame_size = (result["width"], result["height"])
                                 with self.control_lock:
                                     if not self.stop.is_set():
                                         self.state = "waiting_trigger" if triggered else "capturing"
                                         self.error = ""
-                            if pending_results:
-                                saved_results = save_results(self.camera_id, cfg.name, self.revision, cfg.recipe,
-                                                             run_id, pending_results)
-                                for saved in saved_results:
-                                    show_saved(saved)
+                            flush_results()
                         finally:
                             if startup_timer:
                                 startup_timer.cancel()
@@ -552,13 +730,14 @@ class CameraRun:
                                     process.wait(timeout=self.shutdown_grace_seconds)
                                 except subprocess.TimeoutExpired:
                                     process.kill()
-                            self.process = None
+                            with self.control_lock:
+                                self.process = None
                     log.seek(0)
                     if not self.stop.is_set():
-                        detail = log.read()[-700:].strip()
+                        detail = (process.diagnostics() if self.capture_group else log.read()[-700:].strip())
                         if self.mvs_batch:
                             access = re.search(r"^Open camera \(MVS (0x80000203|0x80000204|0x80000047)\)$",
-                                               detail, flags=re.MULTILINE)
+                                               process.error if self.capture_group else detail, flags=re.MULTILINE)
                             if access:
                                 access_error = (f"MVS {access[1]}：相机无法以独占模式打开。"
                                                 "请检查 MVS 客户端或其他采集程序是否仍连接相机，并断开后重试。")
@@ -600,6 +779,7 @@ class CameraRun:
         elif (self.demo or self.mvs_batch) and self.stop.is_set():
             state = "stopping"
         return {"state": state, "error": self.error, "access_blocked": self.access_blocked, "frame": self.frame,
+                "detection_backend": self.detection_backend,
                 "frame_size": self.frame_size, "metrics": self.metrics, "actual_fps": self.actual_fps,
                 "command_fps": self.config.fps,
                 "threads": self.actual_threads, "actual_detect_fps": self.actual_detect_fps,
@@ -1029,6 +1209,7 @@ def delete_camera(camera_id: str, revision: int):
         with db:
             for layout in affected:
                 config = CameraLayout(**layout)
+                config.capture_groups.pop(camera_id, None)
                 for group in config.rows:
                     group.cameras = [None if member == camera_id else member for member in group.cameras]
                 db.execute("UPDATE camera_layouts SET profile='custom', cameras=?, parameters=?, selected=0 WHERE id=?",
@@ -1109,6 +1290,9 @@ def require_layout_scan_compatibility(db, camera_id, scan_type):
 
 
 def validate_layout(layout, rows, require_complete=False):
+    bound = {camera for camera in layout.cameras if camera is not None}
+    if any(camera not in bound or not 1 <= number <= 99 for camera, number in layout.capture_groups.items()):
+        raise HTTPException(422, "采集组只支持已绑定的相机，组号须为 1 到 99")
     for number, group in enumerate(layout.rows, 1):
         if len(group.cameras) > 1 and layout.overlap_mm >= layout.web_width_mm / len(group.cameras):
             raise HTTPException(422, f"第 {number} 排的横向搭接必须小于单机名义覆盖宽度")
@@ -1267,8 +1451,11 @@ def current_mvs_batch(settings):
     return mvs_batch
 
 
-def launch_camera(row, config, batch=None):
-    run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch, camera_number=row["camera_number"])
+def launch_camera(row, config, batch=None, layout=None):
+    group = layout["capture_groups"].get(row["id"]) if layout else None
+    key = (layout["id"], group) if group is not None else None
+    run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch, camera_number=row["camera_number"],
+                    capture_group=key)
     runs[row["id"]] = run
     run.thread.start()
 
@@ -1288,6 +1475,12 @@ def camera_run_status():
         if layout and len(assigned) < len(layout["cameras"]):
             unavailable.append("有布局成员未配置或已改为仿真")
         for camera, row in zip(cameras, rows):
+            camera["capture_group"] = layout["capture_groups"].get(row["id"]) if layout else None
+            run = runs.get(row["id"])
+            with run.control_lock if run else nullcontext():
+                worker = run.process if run else None
+                camera["capture_pid"] = (worker.group.process.pid if isinstance(worker, GroupCapture)
+                                         else worker.pid if worker else None)
             camera["layout_position"] = (layout_position(layout, row["id"])
                                          if camera["fov_height_mm"] is not None else None)
         results, mapped = [], {"defects": [], "gaps": []}
@@ -1443,9 +1636,14 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
 
 
 @app.post("/api/camera-run/{action}")
-def control_camera_run(action: Literal["start", "stop"]):
+@app.post("/api/camera-run/groups/{group}/{action}")
+def control_camera_run(action: Literal["start", "stop"], group: int | None = None):
     with jobs_lock, closing(connect_db()) as db:
         layout, assigned = selected_mvs_cameras(db)
+        if group is not None:
+            assigned = [row for row in assigned if layout and layout["capture_groups"].get(row["id"]) == group]
+            if not assigned:
+                raise HTTPException(404, "当前布局没有该采集组")
         if action == "start" and layout:
             validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
             unavailable = [json.loads(row["config"])["name"] for row in assigned if not row["enabled"]]
@@ -1469,13 +1667,15 @@ def control_camera_run(action: Literal["start", "stop"]):
                     raise HTTPException(409, "部分相机正在停止，请稍后启动")
                 continue
             pending.append((row, prepare_camera(row, settings, layout)))
+        if pending:
+            validate_detection_backend(settings)
         stale = check_mvs_virtual_access(pending, recover_access=False)
         if stale:
             return {"count": 0, "recovery_required": stale}
         if pending:
             batch = current_mvs_batch(settings)
             for row, config in pending:
-                launch_camera(row, config, batch)
+                launch_camera(row, config, batch, layout)
         return {"count": len(pending)}
 
 
@@ -1502,10 +1702,12 @@ def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"]):
                         if layout:
                             validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
                 config = prepare_camera(row, settings, layout)
+                if settings:
+                    validate_detection_backend(settings)
                 stale = check_mvs_virtual_access([(row, config)], recover_access=False)
                 if stale:
                     return {"recovery_required": stale}
-                launch_camera(row, config, current_mvs_batch(settings) if settings else None)
+                launch_camera(row, config, current_mvs_batch(settings) if settings else None, layout)
         elif run:
             run.request_stop()
         return public_camera(row)
