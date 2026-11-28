@@ -6,6 +6,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+PRODUCTION_COLOR_WIDTH = 8192
+
+
+def mvs_color_height(width: int, production_height: int) -> int:
+    """Target one fifth of the production color camera's pixels per frame."""
+    return round(PRODUCTION_COLOR_WIDTH * production_height / (5 * width))
+
+
 class DemoThreads(BaseModel):
     capture_threads: int = Field(default=1, ge=1, le=4)
     detect_threads: int = Field(default=1, ge=1, le=4)
@@ -58,7 +66,7 @@ def plan(cfg):
         for i in range(count):
             start = i * panel - (overlap if i or (production and count > 1) else 0)
             end = (i + 1) * panel + (overlap if i + 1 < count or (production and count > 1) else 0)
-            width = (8192 if color else 16384) if production else math.ceil((end - start) / pitch_y)
+            width = (PRODUCTION_COLOR_WIDTH if color else 16384) if production else math.ceil((end - start) / pitch_y)
             number = len(cameras) + 1
             frame_bytes = width * cfg.height * (3 if color else 1)
             cameras.append(dict(number=number, row=row, name=f"{'彩色' if color else '黑白'} {i + 1}",

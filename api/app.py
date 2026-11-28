@@ -23,7 +23,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from .demo import DemoConfig, DemoThreads, plan, roll_map
+from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv("INSPECTION_DATA", ROOT / "data")).resolve()
@@ -875,13 +875,17 @@ def sync_demo_mvs(settings: DemoConfig):
             recipe = previous.recipe if previous and previous.mvs_demo_slot else Recipe(
                 black_spot=mono, hair=mono, damage=mono, color_stain=not mono,
                 spot_mm=.2, hair_mm=5, damage_mm2=1, delta_e=5, stain_area_mm2=1, contrast=35)
+            width = virtual_dimension(device, "width", camera["width"])
+            target_height = camera["height"] if mono else mvs_color_height(width, settings.height)
+            height = virtual_dimension(device, "height", target_height)
+            height_scale = height / camera["height"] if not mono else 1
+            fps = min(240, camera["fps"] / height_scale) if not mono and not settings.fps_color else camera["fps"]
             config = CameraConfig(
                 name=f"MVS 虚拟面阵 · {camera['name']}", mode="gige", serial=serial, mvs_demo_slot=slot,
-                area_width=virtual_dimension(device, "width", camera["width"]),
-                area_height=virtual_dimension(device, "height", camera["height"]),
+                area_width=width, area_height=height,
                 pixel_format="Mono8" if mono else next(p for p in device["pixel_formats"] if p != "Mono8"),
-                sensor_mode="mono" if mono else "color", fps=camera["fps"],
-                fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"],
+                sensor_mode="mono" if mono else "color", fps=fps,
+                fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"] * height_scale,
                 station_row=camera["row"], position_x_mm=camera["x_mm"], position_y_mm=camera["offset_mm"],
                 recipe=recipe,
             )
