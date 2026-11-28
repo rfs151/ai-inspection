@@ -62,6 +62,8 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #camera-config-list .row, #camera-run-grid .row { margin: 0 }
 #camera-config-list .row button,
 #camera-run-grid .row button { white-space: nowrap }
+#mvs-toggle-view { margin-inline-start: auto }
+#camera-run-grid.compact .mvs-detail { display: none }
 .scroll { overflow-x: auto }
 p { margin: 8px 0 }
 #notice { color: #ffcf85; min-height: 1.3em }
@@ -96,8 +98,8 @@ a { color: #9bcfff }
 <aside class="sidebar">
   <h1>相机缺陷检测</h1>
   <nav id="main-nav" aria-label="主菜单">
-    <a href="#cameras-page" aria-current="page">设备配置</a>
-    <a href="#camera-run-page">MVS 相机</a>
+    <a href="#camera-run-page" aria-current="page">MVS 相机</a>
+    <a href="#cameras-page">设备配置</a>
     <a href="#camera-layout-page">相机布局</a>
     <a href="#collector-settings-page">采集配置</a>
     <a href="#recipe-page">缺陷检测配置</a>
@@ -199,8 +201,8 @@ a { color: #9bcfff }
   <h2 id="camera-run-title" tabindex="-1">MVS 相机</h2>
   <div class="row">
     <label>采集布局<select id="layout-selection" disabled></select></label>
+    <span id="mvs-layout-name"></span>
   </div>
-  <p id="mvs-layout-name"></p>
   <p id="mvs-layout-unavailable" hidden></p>
   <form id="mvs-workcell">
     <div class="grid">
@@ -213,15 +215,21 @@ a { color: #9bcfff }
   <p id="mvs-settings-status"></p>
   <div id="mvs-group-actions"></div>
   <div class="row">
-    <button id="mvs-start-all" type="button" disabled>启动全部</button>
-    <button id="mvs-stop-all" type="button" disabled>停止全部</button>
+    <button id="mvs-start-all" type="button" disabled>启动全部组</button>
+    <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
+    <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
   </div>
   <p id="camera-run-empty">暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
   <div id="mvs-coverage"></div>
-  <div class="scroll" id="camera-run-grid" hidden>
-    <table><thead><tr><th>相机 / 工位排</th><th>绑定 / 状态</th><th>分辨率 / 横向覆盖</th><th>物方像素 X / Y</th><th>纵向 FOV / 下游距离</th>
-      <th>配置 / 下发 / 实测采集 FPS</th><th>检测 / 输出 FPS</th><th>采集 / 检测 / 写盘线程</th>
-      <th>源 / 帧池 / 检测队列 / 写盘丢帧</th><th>检测 / 写盘 P95 · P99</th><th>操作</th></tr></thead><tbody id="camera-run-rows"></tbody></table>
+  <div id="camera-run-grid" hidden>
+    <div class="scroll">
+      <table id="mvs-camera-table"><thead><tr><th>相机 / 工位排</th><th>绑定 / 状态</th>
+        <th class="mvs-detail">分辨率 / 横向覆盖</th><th class="mvs-detail">物方像素 X / Y</th>
+        <th class="mvs-detail">纵向 FOV / 下游距离</th><th class="mvs-detail">目标采集 FPS</th>
+        <th title="采集 / 检测 / 输出">实测 FPS<span class="mvs-detail">（采集 / 检测 / 输出）</span></th>
+        <th class="mvs-detail">采集 / 检测 / 写盘线程</th><th>源 / 帧池 / 检测队列 / 写盘丢帧</th>
+        <th class="mvs-detail">检测 / 写盘 P95 · P99</th><th>操作</th></tr></thead><tbody id="camera-run-rows"></tbody></table>
+    </div>
   </div>
   <h3>本次检测结果</h3>
   <div class="row">
@@ -1584,6 +1592,11 @@ async function runMvsAction(path, action, blockedCameras = [], layoutId = undefi
   }
 }
 
+byId('mvs-toggle-view').addEventListener('click', event => {
+  const compact = byId('camera-run-grid').classList.toggle('compact');
+  event.currentTarget.textContent = compact ? '切换为详细模式' : '切换为简略模式';
+});
+
 function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
   mvsRenderedLayoutId = layout?.id ?? '';
   mvsBlockedCameras = cameras.filter(camera => camera.access_blocked);
@@ -1598,6 +1611,7 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
   warning.textContent = warning.hidden ? '' : '全部启动前请启用布局成员：' + unavailable.join('、');
   byId('camera-run-empty').hidden = cameras.length > 0;
   byId('camera-run-grid').hidden = cameras.length === 0;
+  byId('mvs-toggle-view').hidden = cameras.length === 0;
   byId('mvs-start-all').disabled = !cameras.some(c => c.state === 'stopped') || Boolean(layout && unavailable.length);
   byId('mvs-stop-all').disabled = !cameras.some(c => c.state !== 'stopped' && c.state !== 'stopping');
   for (const id of ['mvs-start-all', 'mvs-stop-all']) {
@@ -1678,18 +1692,25 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
     const state = c.access_blocked ? '等待释放连接' :
       c.state === 'connecting' ? '启动中' : c.state === 'stopping' ? '停止中' : states[c.state];
     cell(row, [c.ip, c.interface, c.serial, state, c.error].filter(Boolean).join(' · '));
-    cell(row, resolution(...size) + ' / ' + span);
+    cell(row, resolution(...size) + ' / ' + span).classList.add('mvs-detail');
     const pixel = [(size[0] && p.fov_width_mm) ? 1000 * p.fov_width_mm / size[0] : null,
                    (size[1] && c.effective_height_mm) ? 1000 * c.effective_height_mm / size[1] : null];
-    cell(row, pixel.map(mvsNumber).join(' / ') + ' µm/px');
-    cell(row, mvsNumber(c.effective_height_mm) + ' / ' + mvsNumber(p.position_y_mm) + ' mm');
-    cell(row, [c.scan_type === 'area' ? c.fps || null : null, c.command_fps || null, c.actual_fps].map(mvsNumber).join(' / '));
+    cell(row, pixel.map(mvsNumber).join(' / ') + ' µm/px').classList.add('mvs-detail');
+    cell(row, mvsNumber(c.effective_height_mm) + ' / ' + mvsNumber(p.position_y_mm) + ' mm').classList.add('mvs-detail');
+    const collector = collectorGroups?.find(group => group.group === (c.capture_group ?? c.collector_group));
+    const configuredFps = c.scan_type === 'area' ? c.fps || null : null;
+    const groupFps = c.scan_type === 'area' && collector?.area_fps_mode === 'custom' ? collector.custom_fps : null;
+    const targetFps = c.scan_type !== 'area' ? null : c.state !== 'stopped' && c.command_fps != null
+      ? c.command_fps || null : groupFps ?? configuredFps;
+    const override = configuredFps != null && targetFps != null && configuredFps !== targetFps
+      ? '（相机配置 ' + mvsNumber(configuredFps) + '）' : '';
+    cell(row, mvsNumber(targetFps) + override).classList.add('mvs-detail');
     const backend = c.detection_backend ? ' · ' + c.detection_backend.toUpperCase() : '';
-    cell(row, [c.actual_detect_fps, c.actual_output_fps].map(mvsNumber).join(' / ') + backend);
-    cell(row, c.threads?.join(' / ') ?? '—');
+    cell(row, [c.actual_fps, c.actual_detect_fps, c.actual_output_fps].map(mvsNumber).join(' / ') + backend);
+    cell(row, c.threads?.join(' / ') ?? '—').classList.add('mvs-detail');
     cell(row, [m.frame_gaps, m.pool_drops, m.capture_drops, m.writer_drops].map(v => v ?? '—').join(' / '));
     cell(row, [m.detect_p95_ms, m.detect_p99_ms].map(mvsNumber).join(' · ') + ' / ' +
-              [m.write_p95_ms, m.write_p99_ms].map(mvsNumber).join(' · ') + ' ms');
+              [m.write_p95_ms, m.write_p99_ms].map(mvsNumber).join(' · ') + ' ms').classList.add('mvs-detail');
     const actions = document.createElement('div');
     actions.className = 'row';
     cell(row, '').append(actions);
