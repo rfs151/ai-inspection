@@ -1456,6 +1456,7 @@ let mvsScanTypes = [];
 let mvsRefreshVersion = 0;
 let mvsRenderedVersion = 0;
 let mvsPendingAction = null;
+let mvsActionVersion = 0;
 let mvsBlockedCameras = [];
 let mvsResultAction = false;
 let mvsRoll = null;
@@ -1489,13 +1490,14 @@ async function runMvsAction(path, action, blockedCameras = []) {
     }
   }
   mvsPendingAction = {path, action};
+  ++mvsActionVersion;
   updateMvsActionLabels();
   const cooldown = new Promise(resolve => setTimeout(resolve, 400));
   try {
     if (action === 'start' && blockedSerials.length) {
       await confirmMvsDisconnect(blockedSerials);
     } else {
-      const response = await api(path, {method:'POST', signal:AbortSignal.timeout(action === 'start' ? 20000 : 10000)});
+      const response = await api(path, {method:'POST', signal:AbortSignal.timeout(action === 'start' ? 25000 : 10000)});
       if (response?.recovery_required?.length) await confirmMvsDisconnect(response.recovery_required);
     }
   } catch (error) {
@@ -1505,7 +1507,7 @@ async function runMvsAction(path, action, blockedCameras = []) {
     await cooldown;
     mvsPendingAction = null;
     updateMvsActionLabels();
-    await refreshMvsCell().catch(error => notice(error.message));
+    refreshMvsCell().catch(() => {});
   }
 }
 
@@ -1792,7 +1794,14 @@ for (const action of ['start', 'stop']) {
   control.dataset.mvsActionDisabled = String(control.disabled);
   on(id, 'click', () => runMvsAction(path, action, mvsBlockedCameras));
 }
-function pollMvsCell() { refreshMvsCell().catch(error => notice(error.message)); }
+function pollMvsCell() {
+  if (mvsPendingAction) return;
+  const version = mvsActionVersion;
+  refreshMvsCell().catch(error => {
+    if (version !== mvsActionVersion) return;
+    notice(error.name === 'TimeoutError' ? '相机状态查询超时，页面将自动重试' : error.message);
+  });
+}
 window.addEventListener('hashchange', pollMvsCell);
 pollMvsCell();
 setInterval(() => { if (!document.hidden) pollMvsCell(); }, 2000);

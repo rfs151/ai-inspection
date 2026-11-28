@@ -369,6 +369,7 @@ def validate_detection_backend(settings):
         info = engine_command(["opencv-info"], 15)
     except HTTPException as exc:
         if exc.status_code == 504:
+            LOG.warning("CUDA device probe exceeded 15 seconds (%s)", ENGINE)
             raise HTTPException(504, "CUDA 设备检查超时，请稍后重试启动，或切换为 CPU 模式") from exc
         raise
     if not info.get("cuda_built") or not info.get("cuda_devices"):
@@ -821,6 +822,7 @@ runs = {}
 mvs_batch = None
 demo_workers = []
 jobs_lock = threading.Lock()
+camera_action_lock = threading.Lock()
 replay_slots = threading.BoundedSemaphore(2)
 
 
@@ -1669,6 +1671,15 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
 @app.post("/api/camera-run/{action}")
 @app.post("/api/camera-run/groups/{group}/{action}")
 def control_camera_run(action: Literal["start", "stop"], group: int | None = None):
+    with camera_action_lock:
+        result = apply_camera_run_action(action, group)
+        if isinstance(result, MvsWorkcellSettings):
+            validate_detection_backend(result)
+            return apply_camera_run_action(action, group, gpu_checked=True)
+        return result
+
+
+def apply_camera_run_action(action, group, *, gpu_checked=False):
     with jobs_lock, closing(connect_db()) as db:
         layout, assigned = selected_mvs_cameras(db)
         if group is not None:
@@ -1699,8 +1710,8 @@ def control_camera_run(action: Literal["start", "stop"], group: int | None = Non
                     raise HTTPException(409, "部分相机正在停止，请稍后启动")
                 continue
             pending.append((row, prepare_camera(row, thresholds, settings, layout)))
-        if pending:
-            validate_detection_backend(settings)
+        if pending and settings.detection_backend == "gpu" and not gpu_checked:
+            return settings
         stale = check_mvs_virtual_access(pending, recover_access=False)
         if stale:
             return {"count": 0, "recovery_required": stale}
@@ -1713,6 +1724,15 @@ def control_camera_run(action: Literal["start", "stop"], group: int | None = Non
 
 @app.post("/api/cameras/{camera_id}/{action}")
 def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"]):
+    with camera_action_lock:
+        result = apply_camera_action(camera_id, action)
+        if isinstance(result, MvsWorkcellSettings):
+            validate_detection_backend(result)
+            return apply_camera_action(camera_id, action, gpu_checked=True)
+        return result
+
+
+def apply_camera_action(camera_id, action, *, gpu_checked=False):
     with jobs_lock:
         row = camera_row(camera_id)
         run = runs.get(camera_id)
@@ -1735,8 +1755,8 @@ def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"]):
                             validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
                 with closing(connect_db()) as db:
                     config = prepare_camera(row, detection_thresholds(db), settings, layout)
-                if settings:
-                    validate_detection_backend(settings)
+                if settings and settings.detection_backend == "gpu" and not gpu_checked:
+                    return settings
                 stale = check_mvs_virtual_access([(row, config)], recover_access=False)
                 if stale:
                     return {"recovery_required": stale}
