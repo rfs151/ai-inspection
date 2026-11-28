@@ -25,6 +25,9 @@ h2 { font-size: 18px }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0 }
 label { display: grid; gap: 4px }
 .row label { display: flex; align-items: center; gap: 6px }
+#recipe fieldset { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid #354555; border-radius: 6px }
+#recipe legend { padding: 0 6px; font-weight: 600 }
+#recipe .recipe-note { color: #bdc9d6; font-size: 13px; line-height: 1.5 }
 input, select, button { font: inherit; color: inherit; background: #233343; border: 1px solid #4a6177; border-radius: 5px; padding: 6px 8px; min-width: 0 }
 label[data-sdk-status="write"] { color: #a9f5e8 }
 label[data-sdk-status="write"] > input,
@@ -270,18 +273,44 @@ a { color: #9bcfff }
       <button type="submit" id="save-recipe" disabled>保存检测参数</button>
       <button type="button" id="recipe-doc">应用产线文档阈值</button>
     </div>
-    <p>毫米阈值需要横纵向视野标定。黑点、头发丝和破损的物理阈值设为 0 时使用对应像素值。</p>
+    <p>启用毫米阈值的相机需要标定横向和纵向视野（FOV）。</p>
+    <fieldset>
+      <legend>黑点与头发丝共用</legend>
+      <div class="grid">
+        <label>暗残差阈值（灰度）<input name="contrast" type="number" min="1" max="255" value="20" required></label>
+      </div>
+      <p class="recipe-note">暗残差调低可检出更浅的暗缺陷，也可能引入纸纹误报。</p>
+    </fieldset>
     <div class="grid">
-      <label>黑点最小等效直径（mm）<input name="spot_mm" type="number" min="0" max="100" step="any" value="0"></label>
-      <label>头发丝最小长度（mm）<input name="hair_mm" type="number" min="0" max="10000" step="any" value="0"></label>
-      <label>破损最小面积（mm²）<input name="damage_mm2" type="number" min="0" max="1000000" step="any" value="0"></label>
-      <label>异色最小 ΔE76<input name="delta_e" type="number" min="0.001" max="200" step="any" value="5" required></label>
-      <label>异色最小面积（mm²）<input name="stain_area_mm2" type="number" min="0" max="1000000" step="any" value="0" required></label>
-      <label>暗残差阈值<input name="contrast" type="number" min="1" max="255" value="20" required></label>
-      <label>黑点最小面积（px²）<input name="min_area" type="number" min="1" max="100000" value="8" required></label>
-      <label>头发丝最小长度（px）<input name="hair_length" type="number" min="2" max="10000" value="24" required></label>
-      <label>破损最小面积（px²）<input name="damage_area" type="number" min="1" max="1000000" value="80" required></label>
+      <fieldset>
+        <legend>黑点</legend>
+        <label>最小等效直径（mm）<input name="spot_mm" type="number" min="0" max="100" step="any" value="0"></label>
+        <label>最小像素面积（px²）<input name="min_area" type="number" min="1" max="100000" value="8" required></label>
+
+        <p class="recipe-note">等效直径设为 0 时，按最小像素面积筛选。</p>
+      </fieldset>
+      <fieldset>
+        <legend>头发丝</legend>
+        <label>最小长度（mm）<input name="hair_mm" type="number" min="0" max="10000" step="any" value="0"></label>
+        <label>最小像素长度（px）<input name="hair_length" type="number" min="2" max="10000" value="24" required></label>
+
+        <p class="recipe-note">毫米长度设为 0 时，按像素长度筛选。</p>
+      </fieldset>
+      <fieldset>
+        <legend>破损</legend>
+        <label>最小面积（mm²）<input name="damage_mm2" type="number" min="0" max="1000000" step="any" value="0"></label>
+        <label>最小像素面积（px²）<input name="damage_area" type="number" min="1" max="1000000" value="80" required></label>
+        <p class="recipe-note">毫米面积设为 0 时，按最小像素面积筛选。</p>
+      </fieldset>
     </div>
+    <fieldset>
+      <legend>异色脏污</legend>
+      <div class="grid">
+        <label>最小色差（ΔE76）<input name="delta_e" type="number" min="0.001" max="200" step="any" value="5" required></label>
+        <label>最小面积（mm²）<input name="stain_area_mm2" type="number" min="0" max="1000000" step="any" value="0" required></label>
+      </div>
+      <p class="recipe-note">色差和面积仅用于异色脏污。降低 ΔE76 可检出更轻微的颜色变化。面积设为 0 时，只按色差和色度筛选。</p>
+    </fieldset>
   </form>
 </section>
 <section class="panel" id="results-page" aria-labelledby="results-title" hidden>
