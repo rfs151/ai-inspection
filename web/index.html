@@ -102,6 +102,7 @@ a { color: #9bcfff }
     <a href="#collector-settings-page">采集配置</a>
     <a href="#recipe-page">缺陷检测配置</a>
     <a href="#results-page">检测结果</a>
+    <a href="#service-management-page">服务管理</a>
     <a href="#demo-page">300 mm 仿真工位</a>
     <a href="#production-demo-page">3000 mm 压测工位</a>
   </nav>
@@ -233,6 +234,29 @@ a { color: #9bcfff }
   <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
   <h3>估算纵向覆盖缺口</h3>
   <div class="scroll"><table><thead><tr><th>相机</th><th>卷长起点（mm）</th><th>卷长终点（mm）</th></tr></thead><tbody id="mvs-gaps"></tbody></table></div>
+</section>
+<section class="panel" id="service-management-page" aria-labelledby="service-management-title" hidden>
+  <h2 id="service-management-title" tabindex="-1">服务管理</h2>
+  <div class="row"><button id="services-refresh" type="button">刷新状态</button><span id="services-layout"></span></div>
+  <dialog id="service-deployment-dialog">
+    <form id="service-deployment-form">
+      <h3 id="service-deployment-title"></h3>
+      <label>GPU UUID（CPU 组留空）<input name="gpu" placeholder="GPU-…"></label>
+      <label>采集卡接口（逗号分隔）<input name="interfaces"></label>
+      <label><input name="resume" type="checkbox">异常退出后恢复采集</label>
+      <div class="row">
+        <button type="submit">保存部署</button>
+        <button id="service-deployment-cancel" type="button">取消</button>
+      </div>
+      <p id="service-deployment-status" role="status"></p>
+    </form>
+  </dialog>
+  <p id="services-status" role="status"></p>
+  <div class="scroll">
+    <table><thead><tr><th>服务</th><th>进程状态</th><th>PID</th><th>采集相机数</th><th>操作</th></tr></thead>
+      <tbody id="service-rows"></tbody>
+    </table>
+  </div>
 </section>
 <section class="panel" id="collector-settings-page" aria-labelledby="collector-settings-title" hidden>
   <h2 id="collector-settings-title" tabindex="-1">采集配置</h2>
@@ -1796,6 +1820,148 @@ on('mvs-workcell', 'submit', async () => {
     save.disabled = mvsActive;
   }
 });
+
+const servicePage = byId('service-management-page');
+const serviceStatus = byId('services-status');
+let serviceBusy = false;
+
+async function refreshServices() {
+  if (servicePage.hidden || serviceBusy) return;
+  const status = await api('/api/services', {cache:'no-store'});
+  if (servicePage.hidden || serviceBusy) return;
+  byId('services-layout').textContent = status.layout_name ? '当前布局 · ' + status.layout_name : '未选用布局';
+  const rows = byId('service-rows');
+  rows.replaceChildren();
+  const web = rows.insertRow();
+  cell(web, 'Web 服务');
+  cell(web, '运行中 · 端口 ' + status.web.port);
+  cell(web, status.web.pid);
+  cell(web, '—');
+  const webActions = cell(web, '');
+  const webButtons = document.createElement('div');
+  webButtons.className = 'row';
+  webActions.append(webButtons);
+  for (const [action, label] of [['restart', '重启'], ['stop', '停止']]) {
+    const control = button(webButtons, label, () => controlWebService(action, status.web));
+    control.disabled = !status.web.managed;
+  }
+  for (const group of status.collectors) {
+    const row = rows.insertRow();
+    cell(row, '采集组 ' + group.group);
+    cell(row, group.error || ({running:'运行中', stopped:'已停止', unresponsive:'未响应', undeployed:'未部署'})[group.state]);
+    cell(row, group.pid ?? '—');
+    cell(row, group.active_cameras ?? '—');
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    cell(row, '').append(actions);
+    if (status.layout_id) {
+      button(actions, group.deployment ? '修改部署' : '配置部署',
+        () => editServiceDeployment(status.layout_id, group)).disabled = !['stopped','undeployed'].includes(group.state);
+    }
+    button(actions, '启动', () => controlCollectorService(group, 'start', status.layout_id)).disabled = group.state !== 'stopped';
+    button(actions, '停止', () => controlCollectorService(group, 'stop', status.layout_id)).disabled =
+      ['stopped', 'undeployed'].includes(group.state);
+  }
+}
+
+async function controlCollectorService(group, action, layoutId) {
+  if (serviceBusy) return;
+  if (action === 'stop' && !await confirmAction('停止采集组 ' + group.group,
+      '停止进程会结束该组正在运行的采集和检测。', '停止', true)) return;
+  if (serviceBusy) return;
+  serviceBusy = true;
+  serviceStatus.textContent = '正在' + (action === 'start' ? '启动' : '停止') + '采集组 ' + group.group + '…';
+  try {
+    const response = await api('/api/services/collectors/' + group.group + '/' + action +
+      '?layout_id=' + encodeURIComponent(layoutId),
+      {method:'POST', headers:{'X-Inspection-Action':'service'}});
+    serviceStatus.textContent = response.message;
+  } catch (error) {
+    serviceStatus.textContent = error.message;
+  } finally {
+    serviceBusy = false;
+    await refreshServices();
+  }
+}
+
+const deploymentDialog = byId('service-deployment-dialog');
+const deploymentForm = byId('service-deployment-form');
+let deploymentTarget = null;
+
+function editServiceDeployment(layoutId, group) {
+  deploymentTarget = {layoutId, group: group.group};
+  byId('service-deployment-title').textContent = '采集组 ' + group.group + ' 部署';
+  deploymentForm.elements.gpu.value = group.deployment?.gpu ?? '';
+  deploymentForm.elements.interfaces.value = group.deployment?.interfaces.join(', ') ?? '';
+  deploymentForm.elements.resume.checked = group.deployment?.resume ?? false;
+  byId('service-deployment-status').textContent = '';
+  deploymentDialog.showModal();
+}
+on('service-deployment-cancel', 'click', () => deploymentDialog.close());
+on('service-deployment-form', 'submit', async () => {
+  if (!deploymentTarget || serviceBusy) return;
+  serviceBusy = true;
+  const {layoutId, group} = deploymentTarget;
+  const status = byId('service-deployment-status');
+  try {
+    const options = json('PUT', {
+      layout_id: layoutId, gpu: deploymentForm.elements.gpu.value.trim() || null,
+      interfaces: deploymentForm.elements.interfaces.value.split(/[,，]/).map(value => value.trim()).filter(Boolean),
+      resume: deploymentForm.elements.resume.checked
+    });
+    options.headers['X-Inspection-Action'] = 'service';
+    await api('/api/services/collectors/' + group + '/deployment', options);
+    deploymentDialog.close();
+    serviceStatus.textContent = '已保存采集组 ' + group + ' 的部署配置。';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    serviceBusy = false;
+    if (!deploymentDialog.open) await refreshServices();
+  }
+});
+
+async function controlWebService(action, web) {
+  if (serviceBusy) return;
+  if (action === 'stop' && !await confirmAction('停止 Web 服务',
+      '停止后此页面无法控制服务。可在终端执行 ./ctl.sh daemon 重新启动 Web。', '停止', true)) return;
+  if (serviceBusy) return;
+  serviceBusy = true;
+  try {
+    const response = await api('/api/services/web/' + action,
+      {method:'POST', headers:{'X-Inspection-Action':'service'}});
+    if (action === 'stop') {
+      serviceStatus.textContent = '已提交停止 Web 请求。可在终端执行 ./ctl.sh daemon 重新启动。';
+      return;
+    }
+    for (let left = response.wait_seconds; left > 0; left--) {
+      serviceStatus.textContent = 'Web 服务正在重启，' + left + ' 秒后重新加载…';
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    serviceStatus.textContent = '正在等待新版 Web 进程…';
+    for (let attempt = 0; attempt < 35; attempt++) {
+      const status = await api('/api/health', {cache:'no-store', signal:AbortSignal.timeout(1000)}).catch(() => null);
+      if (status?.status === 'ok' && status.pid !== web.pid) {
+        location.reload();
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    serviceStatus.textContent = 'Web 服务尚未完成重启，请查看 service-management.log 或手动刷新。';
+  } catch (error) {
+    serviceStatus.textContent = error.message;
+  } finally {
+    serviceBusy = false;
+  }
+}
+
+function loadServicePage() {
+  refreshServices().catch(error => { serviceStatus.textContent = error.message; });
+}
+
+on('services-refresh', 'click', refreshServices);
+window.addEventListener('hashchange', loadServicePage);
+loadServicePage();
 
 const collectorForm = byId('collector-settings');
 const collectorSave = byId('collector-save');

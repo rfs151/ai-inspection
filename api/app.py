@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, selected_layout
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
+from .service_management import service_router
 from .service_process import collector_artifacts, find_service
 from .worker_socket import WorkerConnection, worker_socket
 
@@ -634,6 +635,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="ai-inspection", lifespan=lifespan)
+app.include_router(service_router(ROOT, DATA, read_group_status))
 
 
 @app.middleware("http")
@@ -941,7 +943,7 @@ def public_camera(row, *, include_run_state=True):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "engine_available": ENGINE.is_file()}
+    return {"status": "ok", "engine_available": ENGINE.is_file(), "pid": os.getpid()}
 
 
 def device_matches(device, camera):
