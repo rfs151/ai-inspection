@@ -6,6 +6,7 @@
 #include <opencv2/core/cuda_stream_accessor.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -35,6 +36,11 @@ struct Count { int size, overflow; };
 
 void check_cuda(cudaError_t status) {
     if (status != cudaSuccess) CV_Error(cv::Error::GpuApiCallError, cudaGetErrorString(status));
+}
+
+void record_event(cudaEvent_t& event, cudaStream_t stream) {
+    if (!event) check_cuda(cudaEventCreate(&event));
+    check_cuda(cudaEventRecord(event, stream));
 }
 
 bool fast_blackhat_enabled() {
@@ -210,6 +216,10 @@ CudaDetection::~CudaDetection() {
         if (events.start) cudaEventDestroy(events.start);
         if (events.end) cudaEventDestroy(events.end);
     }
+    for (const auto& events : label_events_) {
+        if (events.labeled) cudaEventDestroy(events.labeled);
+        if (events.summarized) cudaEventDestroy(events.summarized);
+    }
 }
 
 void CudaDetection::drain() noexcept {
@@ -217,8 +227,9 @@ void CudaDetection::drain() noexcept {
     cudaStreamSynchronize(cv::cuda::StreamAccessor::getStream(stream_));
 }
 
-void CudaDetection::begin_profile(bool enabled) {
+void CudaDetection::begin_profile(bool enabled, bool detailed_labels) {
     profiling_ = enabled;
+    profiling_labels_ = enabled && detailed_labels;
     used_fast_blackhat_ = false;
     if (enabled)
         for (auto& events : events_) events.recorded = false;
@@ -239,11 +250,23 @@ void CudaDetection::end_phase(CudaPhase phase) {
     events.recorded = true;
 }
 
-void CudaDetection::read_profile(CudaTimings& timings) const {
+void CudaDetection::read_profile(CudaTimings& timings, CudaLabelTimings* label_timings) const {
     for (size_t i = 0; i < events_.size(); ++i) {
         const auto& events = events_[i];
         if (events.recorded)
             check_cuda(cudaEventElapsedTime(&timings[i], events.start, events.end));
+    }
+    if (label_timings) {
+        for (size_t i = 0; i < cuda_label_phases.size(); ++i) {
+            const auto& phase = events_[static_cast<size_t>(cuda_label_phases[i])];
+            if (!phase.recorded) continue;
+            const auto& labels = label_events_[i];
+            auto& time = (*label_timings)[i];
+            check_cuda(cudaEventElapsedTime(&time.label, phase.start, labels.labeled));
+            check_cuda(cudaEventElapsedTime(&time.summarize, labels.labeled, labels.summarized));
+            check_cuda(cudaEventElapsedTime(&time.readback, labels.summarized, phase.end));
+            time.wait = labels.wait;
+        }
     }
 }
 
@@ -377,13 +400,21 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
     return mask_;
 }
 
+size_t CudaDetection::label_index(CudaPhase phase) const {
+    const auto match = std::find(cuda_label_phases.begin(), cuda_label_phases.end(), phase);
+    CV_Assert(match != cuda_label_phases.end());
+    return match - cuda_label_phases.begin();
+}
+
 std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, CudaPhase phase) {
     const bool with_color = phase == CudaPhase::stain_ccl;
     start_phase(phase);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
+    auto* profile = profiling_labels_ ? &label_events_[label_index(phase)] : nullptr;
     labels_.create(mask.size(), CV_32SC1);
     last_pixel_.create(1, 1, CV_8UC1);
     inspection_cuda::label_components(mask, labels_, last_pixel_.data, raw);
+    if (profile) record_event(profile->labeled, raw);
     slots_.create(1, slots_count * sizeof(Summary), CV_8UC1);
     summaries_.create(1, slots_count * sizeof(Summary), CV_8UC1);
     count_.create(1, sizeof(Count), CV_8UC1);
@@ -398,6 +429,7 @@ std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, Cu
     check_cuda(cudaGetLastError());
     compact<<<slots_count / 256, 256, 0, raw>>>(slots, summaries, count);
     check_cuda(cudaGetLastError());
+    if (profile) record_event(profile->summarized, raw);
     host_count_.create(1, sizeof(Count) + sizeof(int), CV_8UC1);
     host_summaries_.create(1, slots_count * sizeof(Summary), CV_8UC1);
     check_cuda(cudaMemcpyAsync(host_count_.data, count, sizeof(Count), cudaMemcpyDeviceToHost, raw));
@@ -406,11 +438,18 @@ std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, Cu
     check_cuda(cudaMemcpyAsync(host_summaries_.data, summaries, slots_count * sizeof(Summary),
                                cudaMemcpyDeviceToHost, raw));
     end_phase(phase);
-    stream_.waitForCompletion();
+    if (profile) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        stream_.waitForCompletion();
+        profile->wait = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    } else {
+        stream_.waitForCompletion();
+    }
     Count size{};
     std::memcpy(&size, host_count_.data, sizeof(size));
     int uncertain = 0;
-    if (with_color) std::memcpy(&uncertain, host_count_.data + sizeof(Count), sizeof(uncertain));
+    if (phase == CudaPhase::stain_ccl) std::memcpy(&uncertain, host_count_.data + sizeof(Count), sizeof(uncertain));
     if (size.overflow) throw CudaFrameFallback{"component_table_overflow"};
     if (uncertain) throw CudaFrameFallback{"lab_threshold_uncertain"};
     const auto* packed = reinterpret_cast<const Summary*>(host_summaries_.data);

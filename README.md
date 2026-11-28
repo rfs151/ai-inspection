@@ -34,7 +34,9 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 `INSPECTION_PROFILE=1` 可在短时压测中开启逐帧检测分段计时。停采后用
 `./ctl.sh collector-stop` 和 `INSPECTION_PROFILE=1 ./ctl.sh collector-start` 启用，再启动采集组。
 检测记录的 `timing_ms` 包含 CUDA stream 事件耗时和主机侧耗时。`first_frame` 标记每个检测线程的首帧。
-黑白路径的黑帽与两次连通域分别计时，连通域时间包含汇总和摘要回传。
+黑白路径分别记录启用的黑点、头发丝和破损连通域。两种暗缺陷共用核时只做一次暗候选连通域。
+同时设置 `INSPECTION_PROFILE_CCL=1` 可把每次连通域细分为标记、汇总、摘要回传及主机等待。
+主机等待可能与上述 GPU 区间重叠，不能和连通域总时间相加。
 主机计时包含候选读回、几何计算与证据裁剪，几何时间包含其中调用的裁剪时间。
 主机和 GPU 时间存在重叠，不能直接加总。比较稳态时按相机分别跳过会话初期帧。
 

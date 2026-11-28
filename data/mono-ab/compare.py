@@ -40,9 +40,11 @@ def tail_profile(frames):
     return result
 
 
-def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, fast=None, defects="bhd"):
+def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, fast=None, defects="bhd",
+             profile_ccl=False):
     env = {**os.environ, "INSPECTION_OPENCV_CUDA": "1" if backend == "gpu" else "0",
-           "INSPECTION_PROFILE": "1" if profile else "0", "INSPECTION_FAST_BLACKHAT": "1" if fast else "0"}
+           "INSPECTION_PROFILE": "1" if profile else "0", "INSPECTION_FAST_BLACKHAT": "1" if fast else "0",
+           "INSPECTION_PROFILE_CCL": "1" if profile_ccl else "0"}
     if spot_kernel is not None:
         env["INSPECTION_SPOT_KERNEL"] = str(spot_kernel)
     with tempfile.TemporaryDirectory(prefix="mono-ab-") as temp:
@@ -89,6 +91,8 @@ def run_case(engine, profile, seconds, warmup, backend, fps, spot_kernel=None, f
         profiled = [row.get("timing_ms") for row in frames]
         if any(bool(timing) != profile for timing in profiled):
             raise RuntimeError(f"Expected profiling={profile} from {engine}")
+        if profile_ccl and any("gpu_dark_ccl_label" not in timing for timing in profiled):
+            raise RuntimeError(f"Engine does not expose detailed CCL timing: {engine}")
         metrics = [row["metrics"] for row in events if row.get("event") == "metrics"]
         summary = {
             "frames": len(frames), "elapsed_ms": summarize([row["elapsed_ms"] for row in frames]),
@@ -156,6 +160,8 @@ def main():
     mode.add_argument("--fast-blackhat", action="store_true", help="Verify the new GPU masks, then compare old and new kernels")
     parser.add_argument("--profile-tail", action="store_true",
                         help="With --fast-blackhat, separately profile the median band and slowest 5%% of frames")
+    parser.add_argument("--profile-ccl", action="store_true",
+                        help="With --fast-blackhat, profile CCL marking, summary, readback and host wait in each band")
     parser.add_argument("--defects", choices=("b", "h", "bh", "bhd"), default="bhd",
                         help="Enabled black spots (b), hairs (h) and damage (d)")
     args = parser.parse_args()
@@ -164,8 +170,8 @@ def main():
     gpu_compare = args.fast_blackhat
     if gpu_compare and args.backend != "gpu":
         parser.error("--fast-blackhat requires GPU")
-    if args.profile_tail and not gpu_compare:
-        parser.error("--profile-tail requires --fast-blackhat")
+    if (args.profile_tail or args.profile_ccl) and not gpu_compare:
+        parser.error("--profile-tail and --profile-ccl require --fast-blackhat")
     before, after = args.before.resolve(), args.after.resolve()
     if args.backend == "gpu" and not gpu_compare:
         for engine in ((after,) if args.spot_kernels else (before, after)):
@@ -176,7 +182,7 @@ def main():
         cases = [(f"spot-{size}", after, False, size, None) for size in (21, 9, 7)]
     elif gpu_compare:
         verify_fast_mask(after, args.startup_timeout)
-        profile = args.profile_tail
+        profile = args.profile_tail or args.profile_ccl
         cases = [("opencv", after, profile, None, False), ("fast", after, profile, None, True)]
     else:
         cases = [("before", before, False, None, None), ("after-off", after, False, None, None),
@@ -186,7 +192,7 @@ def main():
         order = cases if round_index % 2 == 0 else reversed(cases)
         for label, engine, profile, spot_kernel, fast in order:
             result = run_case(engine, profile, args.seconds, args.warmup, args.backend, args.fps,
-                              spot_kernel, fast, args.defects)
+                              spot_kernel, fast, args.defects, args.profile_ccl)
             report = {"round": round_index + 1, "case": label, **result}
             reports.append(report)
             print(json.dumps(report, ensure_ascii=False), flush=True)

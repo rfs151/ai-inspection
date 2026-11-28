@@ -201,6 +201,7 @@ struct Defect {
 
 struct DetectionTiming {
     CudaTimings cuda{};
+    std::optional<CudaLabelTimings> labels;
     double host_input = 0, host_silhouette = 0, host_component_readback = 0;
     double host_geometry = 0, host_evidence_crop = 0, host_cuda_attempt = 0;
     bool first_frame = false;
@@ -530,6 +531,10 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         first_frame = false;
     }
 #ifdef WITH_OPENCV_CUDA
+    static const bool profile_labels = [] {
+        const char* value = std::getenv("INSPECTION_PROFILE_CCL");
+        return value && std::string(value) == "1";
+    }();
     static const bool requested = cuda_requested();
     static const bool available = requested && cuda_device_count() > 0;
     thread_local bool enabled = available;
@@ -540,10 +545,14 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         const DetectionTimer timer(result.timing ? &result.timing->host_cuda_attempt : nullptr);
         try {
             thread_local CudaDetection gpu;
-            gpu.begin_profile(profile);
+            if (result.timing && profile_labels) result.timing->labels.emplace();
+            gpu.begin_profile(profile, profile_labels);
             try {
                 inspect_frame(result, image, recipe, tissue_roi, &gpu);
-                if (result.timing) gpu.read_profile(result.timing->cuda);
+                if (result.timing) {
+                    auto& timing = *result.timing;
+                    gpu.read_profile(timing.cuda, timing.labels ? &*timing.labels : nullptr);
+                }
                 result.used_fast_blackhat = gpu.used_fast_blackhat();
             } catch (...) {
                 gpu.drain();
@@ -637,7 +646,16 @@ static void publish_inspection(const Inspection& result) {
         if (result.used_cuda) {
             for (size_t i = 0; i < timing.cuda.size(); ++i)
                 json << ",\"" << cuda_phase_names[i] << "\":" << timing.cuda[i];
-
+            if (timing.labels) {
+                for (size_t i = 0; i < timing.labels->size(); ++i) {
+                    const char* name = cuda_label_names[i];
+                    const auto& label = (*timing.labels)[i];
+                    json << ",\"gpu_" << name << "_ccl_label\":" << label.label
+                         << ",\"gpu_" << name << "_ccl_summarize\":" << label.summarize
+                         << ",\"gpu_" << name << "_ccl_readback\":" << label.readback
+                         << ",\"host_" << name << "_ccl_wait\":" << label.wait;
+                }
+            }
         }
         json << '}';
     }

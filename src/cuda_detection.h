@@ -14,6 +14,18 @@ inline constexpr std::array cuda_phase_names{
     "gpu_hair_blackhat", "gpu_hair_mask", "gpu_hair_ccl"
 };
 using CudaTimings = std::array<float, static_cast<size_t>(CudaPhase::count)>;
+inline constexpr std::array cuda_label_phases{
+    CudaPhase::dark_ccl, CudaPhase::hair_ccl, CudaPhase::damage_ccl, CudaPhase::stain_ccl
+};
+inline constexpr std::array cuda_label_names{"dark", "hair", "damage", "stain"};
+
+struct CudaLabelTiming {
+    float label = 0, summarize = 0, readback = 0;
+    double wait = 0;
+};
+
+using CudaLabelTimings = std::array<CudaLabelTiming, cuda_label_phases.size()>;
+
 struct MaskComponent {
     int label = 0, area = 0;
     cv::Rect box;
@@ -33,8 +45,8 @@ class CudaDetection {
 public:
     ~CudaDetection();
     void drain() noexcept;
-    void begin_profile(bool enabled);
-    void read_profile(CudaTimings& timings) const;
+    void begin_profile(bool enabled, bool detailed_labels);
+    void read_profile(CudaTimings& timings, CudaLabelTimings* label_timings) const;
     bool used_fast_blackhat() const { return used_fast_blackhat_; }
     const cv::cuda::GpuMat& dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                  const cv::Mat& search_area, const cv::Mat& observed, int contrast, int close_radius,
@@ -51,13 +63,20 @@ private:
     const cv::cuda::GpuMat& static_mask(const cv::Mat& mask);
     void start_phase(CudaPhase phase);
     void end_phase(CudaPhase phase);
+    size_t label_index(CudaPhase phase) const;
 
     struct PhaseEvents {
         cudaEvent_t start = nullptr, end = nullptr;
         bool recorded = false;
     };
+    struct LabelEvents {
+        cudaEvent_t labeled = nullptr, summarized = nullptr;
+        double wait = 0;
+    };
     std::array<PhaseEvents, cuda_phase_names.size()> events_;
+    std::array<LabelEvents, cuda_label_phases.size()> label_events_;
     bool profiling_ = false;
+    bool profiling_labels_ = false;
     bool used_fast_blackhat_ = false;
 
     // Owned by the detector thread. Buffers remain valid until its stream drains.
