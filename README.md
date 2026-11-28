@@ -26,6 +26,8 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 
 ## OpenCV CUDA 检测
 
+`INSPECTION_SPOT_KERNEL=7`、`9` 或 `21` 可在仅启用黑点的回放和仿真中对照椭圆黑帽核。
+
 `INSPECTION_PROFILE=1` 可在短时压测中开启逐帧检测分段计时。停采后用
 `./ctl.sh collector-stop` 和 `INSPECTION_PROFILE=1 ./ctl.sh collector-start` 启用，再启动采集组。
 检测记录的 `timing_ms` 包含 CUDA stream 事件耗时和主机侧耗时。`first_frame` 标记每个检测线程的首帧。

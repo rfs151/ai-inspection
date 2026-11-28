@@ -157,12 +157,14 @@ const cv::cuda::GpuMat& CudaDetection::static_mask(const cv::Mat& mask) {
 const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                            const cv::Mat& search_area, const cv::Mat& observed, int contrast) {
     if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{"small_frame"};
-    if (!blackhat_) {
+    if (dark_kernel_size_ != kernel.size()) {
         blackhat_ = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
+        erode_ = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
+        dark_kernel_size_ = kernel.size();
+    }
+    if (!close_)
         close_ = cv::cuda::createMorphologyFilter(cv::MORPH_CLOSE, CV_8UC1,
                                                 cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3}));
-        erode_ = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
-    }
     start_phase(CudaPhase::blackhat);
     blackhat_->apply(luma, residual_, stream_);
     end_phase(CudaPhase::blackhat);

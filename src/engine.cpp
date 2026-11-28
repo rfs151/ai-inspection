@@ -205,6 +205,7 @@ struct Inspection {
     bool detect_error = false;
     bool used_cuda = false;
     const char* cuda_fallback = nullptr;
+    int spot_kernel_size = 0;
     bool evidence_error = false;
     size_t evidence_omitted = 0;
 };
@@ -224,6 +225,19 @@ static int cuda_device_count() {
 static bool cuda_requested() {
     const char* mode = std::getenv("INSPECTION_OPENCV_CUDA");
     return !mode || std::string(mode) != "0";
+}
+
+static int experimental_spot_kernel_size() {
+    static const int size = [] {
+        const char* value = std::getenv("INSPECTION_SPOT_KERNEL");
+        if (!value || !*value) return 0;
+        const std::string option(value);
+        if (option == "7") return 7;
+        if (option == "9") return 9;
+        if (option == "21") return 21;
+        throw std::runtime_error("INSPECTION_SPOT_KERNEL must be 7, 9 or 21");
+    }();
+    return size;
 }
 
 static cv::Mat dark_defect_mask(const cv::Mat& luma, const cv::Mat& kernel, int contrast) {
@@ -294,7 +308,12 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         result.defects.push_back(std::move(defect));
     };
     if (dark) {
-        static const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {21, 21});
+        static const auto legacy_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {21, 21});
+        const int spot_size = recipe.has('b') && !recipe.has('h') ? experimental_spot_kernel_size() : 0;
+        result.spot_kernel_size = spot_size;
+        static const auto spot7 = cv::getStructuringElement(cv::MORPH_ELLIPSE, {7, 7});
+        static const auto spot9 = cv::getStructuringElement(cv::MORPH_ELLIPSE, {9, 9});
+        const auto& kernel = spot_size == 7 ? spot7 : spot_size == 9 ? spot9 : legacy_kernel;
         cv::Mat labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
@@ -527,6 +546,7 @@ static void publish_inspection(const Inspection& result) {
         json << ",\"captured_at_ms\":" << *result.captured_at_ms;
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
+    if (result.spot_kernel_size) json << ",\"spot_kernel_size\":" << result.spot_kernel_size;
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
     if (result.timing) {
         const auto& timing = *result.timing;

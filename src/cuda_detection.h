@@ -64,6 +64,7 @@ private:
     cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, color_, reference_, delta_;
     cv::cuda::GpuMat labels_, slots_, summaries_, count_;
     cv::Mat reference_image_, roi_image_;
+    cv::Size dark_kernel_size_;
     cv::Ptr<cv::cuda::Filter> blackhat_, close_, erode_;
 };
 #else
