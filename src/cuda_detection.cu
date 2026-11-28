@@ -1,3 +1,4 @@
+#include "collector.h"
 #include "cuda_detection.h"
 
 #include <cuda_runtime.h>
@@ -48,7 +49,7 @@ bool fast_blackhat_enabled() {
         const char* value = std::getenv("INSPECTION_FAST_BLACKHAT");
         return value && std::string_view(value) == "1";
     }();
-    return enabled;
+    return engine_context ? engine_context->options.fast_blackhat.value_or(enabled) : enabled;
 }
 
 struct RowSpan {

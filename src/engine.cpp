@@ -3,6 +3,7 @@
 
 #include "cuda_detection.h"
 #include "cpu_blackhat.h"
+#include "collector.h"
 #include "pipeline.h"
 
 #include <algorithm>
@@ -36,8 +37,17 @@ using Clock = std::chrono::steady_clock;
 volatile std::sig_atomic_t stopped = 0;
 FILE* protocol = nullptr;
 thread_local std::string result_route;
+thread_local EngineContext* engine_context = nullptr;
+
+static bool engine_stopping() {
+    return stopped || (engine_context && engine_context->cancelled && engine_context->cancelled->load());
+}
 
 static void send_result(const std::string& line) {
+    if (engine_context) {
+        engine_context->emit(line);
+        return;
+    }
     static std::mutex mutex;
     std::lock_guard lock(mutex);
     if ((!result_route.empty() && std::fprintf(protocol, "%s\t", result_route.c_str()) < 0) ||
@@ -261,6 +271,7 @@ static int cuda_device_count() {
 }
 
 static bool cuda_requested() {
+    if (engine_context && engine_context->cuda >= 0) return engine_context->cuda == 1;
     const char* mode = std::getenv("INSPECTION_OPENCV_CUDA");
     return !mode || std::string(mode) != "0";
 }
@@ -302,7 +313,7 @@ static cv::Mat dark_defect_mask(const cv::Mat& luma, const cv::Mat& kernel, int 
         const char* value = std::getenv("INSPECTION_CPU_FAST_BLACKHAT");
         return !value || std::string(value) == "1";
     }();
-    if (fast && supports_fast_cpu_blackhat(luma, kernel.cols)) {
+    if ((engine_context ? engine_context->options.cpu_fast_blackhat.value_or(fast) : fast) && supports_fast_cpu_blackhat(luma, kernel.cols)) {
         used_fast = true;
         return fast_cpu_blackhat_mask(luma, kernel, contrast);
     }
@@ -386,7 +397,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     }();
     // Reference paths can submit additional pinned uploads between labels.
     // Keep their original synchronization until those buffers are batched too.
-    const bool batch = batch_enabled && gpu && dark_count + damage > 1 &&
+    const bool use_batch = engine_context ? engine_context->options.batch_ccl.value_or(batch_enabled) : batch_enabled;
+    const bool batch = use_batch && gpu && dark_count + damage > 1 &&
                        search_area.empty() && !recipe.has('s') && (!damage || recipe.transmitted);
     if (batch) {
         for (size_t i = 0; i < dark_count; ++i) {
@@ -557,22 +569,25 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     result.used_fast_cpu_blackhat = false;
     result.used_batched_ccl = false;
     result.cuda_fallback = nullptr;
-    static const bool profile = [] {
+    static const bool default_profile = [] {
         const char* value = std::getenv("INSPECTION_PROFILE");
         return value && std::string(value) == "1";
     }();
+    const bool profile = engine_context ? engine_context->options.profile.value_or(default_profile) : default_profile;
     if (profile) {
         thread_local bool first_frame = true;
         result.timing.emplace().first_frame = first_frame;
         first_frame = false;
     }
 #ifdef WITH_OPENCV_CUDA
-    static const bool profile_labels = [] {
+    static const bool default_profile_labels = [] {
         const char* value = std::getenv("INSPECTION_PROFILE_CCL");
         return value && std::string(value) == "1";
     }();
-    static const bool requested = cuda_requested();
-    static const bool available = requested && cuda_device_count() > 0;
+    const bool profile_labels = engine_context ? engine_context->options.profile_ccl.value_or(default_profile_labels)
+                                               : default_profile_labels;
+    thread_local const bool requested = cuda_requested();
+    thread_local const bool available = requested && cuda_device_count() > 0;
     thread_local bool enabled = available;
     if (requested && !available) result.cuda_fallback = "device_unavailable";
     else if (available && !enabled) result.cuda_fallback = "detector_disabled";
@@ -812,8 +827,14 @@ public:
     }
 
     void resize(int detectors, int writers) {
-        writers_.resize(writers, [this](size_t index, const auto& retiring) { write_jobs(index, retiring.get()); });
-        detectors_.resize(detectors, [this](size_t, const auto& retiring) { detect_frames(retiring.get()); });
+        writers_.resize(writers, [this](size_t index, const auto& retiring) {
+            EngineContextScope scope(context_);
+            write_jobs(index, retiring.get());
+        });
+        detectors_.resize(detectors, [this](size_t, const auto& retiring) {
+            EngineContextScope scope(context_);
+            detect_frames(retiring.get());
+        });
     }
 
     PipelineCounters counters;
@@ -835,6 +856,7 @@ public:
     bool healthy() const { return !writer_failed_.load(); }
 
 private:
+    EngineContext* context_ = engine_context;
     class Timings {
     public:
         void add(Clock::time_point start) {
@@ -1057,16 +1079,18 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
     const int batch = std::clamp(line_rate / 200, 1, 64);
     std::string command;
     unsigned long index = 0;
-    while (!stopped && pipeline.healthy()) {
+    while (!engine_stopping() && pipeline.healthy()) {
         if (frame_trigger) {
-            if (!std::getline(std::cin, command) || stopped) break;
+            if (engine_context) {
+                if (!engine_context->take_command(command, true)) break;
+            } else if (!std::getline(std::cin, command) || stopped) break;
             if (command != "trigger") continue;
         }
         const auto started = Clock::now();
         const size_t sample = fixed == kinds.end() ? index % samples.size() : size_t(fixed - kinds.begin());
         auto image = pipeline.acquire();
         if (image) image->create(height, width, samples[sample].type());
-        for (int y = 0; y < height && !stopped; ++y) {
+        for (int y = 0; y < height && !engine_stopping(); ++y) {
             if (image) samples[sample].row(y).copyTo(image->row(y));
             const int rows = y + 1;
             if (rows % batch == 0 || rows == height) {
@@ -1074,7 +1098,7 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
                 std::this_thread::sleep_until(started + std::chrono::duration_cast<Clock::duration>(target));
             }
         }
-        if (stopped) break;
+        if (engine_stopping()) break;
         ++index;
         ++pipeline.counters.received;
         if (image) pipeline.submit({std::move(image), index, index, kinds[sample], index - 1});
@@ -1185,7 +1209,25 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
     send_result("{\"event\":\"ready\"}");
     report();
     std::string input;
+    auto apply_control = [&](const std::string& line) {
+        std::istringstream command(line);
+        std::string action;
+        std::array<int, 3> requested{};
+        if (command >> action >> requested[0] >> requested[1] >> requested[2] && action == "threads"
+            && std::all_of(requested.begin(), requested.end(), [](int n) { return n >= 1 && n <= 4; })) {
+            gatherers.resize(requested[0], capture);
+            pipeline.resize(requested[1], requested[2]);
+            threads = requested;
+            report();
+        }
+    };
     auto poll_control = [&] {
+        if (engine_context) {
+            std::string line;
+            if (!engine_context->take_command(line, false)) return false;
+            if (!line.empty()) apply_control(line);
+            return true;
+        }
         pollfd descriptor{STDIN_FILENO, POLLIN, 0};
         if (poll(&descriptor, 1, 50) <= 0) return true;
         char buffer[256];
@@ -1194,17 +1236,8 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
         input.append(buffer, length);
         auto end = input.find('\n');
         while (end != std::string::npos) {
-            std::istringstream command(input.substr(0, end));
+            apply_control(input.substr(0, end));
             input.erase(0, end + 1);
-            std::string action;
-            std::array<int, 3> requested{};
-            if (command >> action >> requested[0] >> requested[1] >> requested[2] && action == "threads"
-                && std::all_of(requested.begin(), requested.end(), [](int n) { return n >= 1 && n <= 4; })) {
-                gatherers.resize(requested[0], capture);
-                pipeline.resize(requested[1], requested[2]);
-                threads = requested;
-                report();
-            }
             end = input.find('\n');
         }
         if (input.size() > 256) input.clear();
@@ -1212,7 +1245,9 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
     };
     std::atomic_bool control_failed{false};
     Workers controller;
+    auto* context = engine_context;
     controller.resize(1, [&](size_t, const auto& retiring) {
+        EngineContextScope scope(context);
         try {
             while (!retiring.get().load() && poll_control()) {}
         } catch (const std::exception& error) {
@@ -1220,11 +1255,11 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
             control_failed = true;
         }
     });
-    for (uint64_t k = 0; !stopped && !control_failed && pipeline.healthy(); ++k) {
+    for (uint64_t k = 0; !engine_stopping() && !control_failed && pipeline.healthy(); ++k) {
         const auto target = epoch + period * static_cast<int64_t>(k);
-        while (!stopped && !control_failed && Clock::now() < target)
+        while (!engine_stopping() && !control_failed && Clock::now() < target)
             std::this_thread::sleep_until(std::min(target, Clock::now() + std::chrono::milliseconds(50)));
-        if (stopped || control_failed) break;
+        if (engine_stopping() || control_failed) break;
         if (Clock::now() - target >= period) {
             const auto skipped = (Clock::now() - target) / period;
             pipeline.counters.frame_gaps += skipped;
@@ -1252,8 +1287,17 @@ static void check(int code, const char* action) {
 }
 
 struct Mvs {
-    Mvs() { check(MV_CC_Initialize(), "Initialize"); }
-    ~Mvs() { MV_CC_Finalize(); }
+    inline static std::mutex mutex;
+    inline static unsigned users = 0;
+    Mvs() {
+        std::lock_guard lock(mutex);
+        if (!users) check(MV_CC_Initialize(), "Initialize");
+        ++users;
+    }
+    ~Mvs() {
+        std::lock_guard lock(mutex);
+        if (!--users) MV_CC_Finalize();
+    }
 };
 
 struct Camera {
@@ -1411,7 +1455,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     const auto stopping = [&] { return stopped || (cancelled && cancelled->load()); };
     static std::mutex open_mutex;
     std::optional<Mvs> sdk;
-    if (!cancelled) sdk.emplace();
+    if (!cancelled || engine_context) sdk.emplace();
     std::unique_lock opening(open_mutex);
     if (stopping()) return;
     MV_CC_DEVICE_INFO_LIST list{};
@@ -1692,16 +1736,7 @@ static void capture_group() {
 
 #endif
 
-int main(int argc, char** argv) {
-    const int output = dup(STDOUT_FILENO);
-    if (output < 0) return 1;
-    protocol = fdopen(output, "w");
-    // Some MVS builds print diagnostics to stdout, even for successful discovery.
-    if (!protocol || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
-    std::signal(SIGTERM, [](int) { stopped = 1; });
-    std::signal(SIGINT, [](int) { stopped = 1; });
-    cv::setNumThreads(1);
-    try {
+static int engine_command(int argc, char** argv) {
         const std::string command = argc > 1 ? argv[1] : "";
         if (command == "opencv-info" && argc == 2) {
 #ifdef WITH_OPENCV_CUDA
@@ -1729,6 +1764,22 @@ int main(int argc, char** argv) {
             }
             return status;
 #endif
+        } else if (command == "verify-cpu-blackhat" && argc >= 5 && (argc - 2) % 3 == 0) {
+            int status = 0;
+            for (int index = 2; index < argc; index += 3) {
+                const auto image = gray(cv::imread(argv[index], cv::IMREAD_UNCHANGED));
+                const int size = std::stoi(argv[index + 1]), contrast = std::stoi(argv[index + 2]);
+                if (!supports_fast_cpu_blackhat(image, size) || contrast < 0 || contrast > 255)
+                    throw std::runtime_error("CPU blackhat verification needs Mono8, kernel 7 or 21, and contrast 0–255");
+                const auto& kernel = spot_blackhat_kernel(size);
+                const auto expected = opencv_cpu_blackhat_mask(image, kernel, contrast);
+                const auto actual = fast_cpu_blackhat_mask(image, kernel, contrast);
+                const int differences = cv::countNonZero(expected != actual);
+                send_result("{\"differences\":" + std::to_string(differences) +
+                            ",\"pixels\":" + std::to_string(image.total()) + "}");
+                if (differences != 0) status = 1;
+            }
+            return status;
         } else if (command == "validate-reference" && argc == 3) {
             gray(cv::imread(argv[2], cv::IMREAD_UNCHANGED));
             send_result("{}");
@@ -1737,8 +1788,11 @@ int main(int argc, char** argv) {
             const cv::Rect box(std::stoi(argv[3]), std::stoi(argv[4]),
                                std::stoi(argv[5]), std::stoi(argv[6]));
             std::vector<unsigned char> encoded;
-            if (!cv::imencode(".jpg", crop_defect(image, box).pixels, encoded) ||
-                std::fwrite(encoded.data(), 1, encoded.size(), protocol) != encoded.size() ||
+            if (!cv::imencode(".jpg", crop_defect(image, box).pixels, encoded))
+                throw std::runtime_error("Cannot encode defect crop");
+            if (engine_context)
+                engine_context->emit(std::string(encoded.begin(), encoded.end()));
+            else if (std::fwrite(encoded.data(), 1, encoded.size(), protocol) != encoded.size() ||
                 std::fflush(protocol) != 0)
                 throw std::runtime_error("Cannot encode defect crop");
         } else if (command == "virtual-area" && (argc == 27 || (argc >= 30 && argc <= 34))) {
@@ -1782,7 +1836,7 @@ int main(int argc, char** argv) {
         } else if (command == "capture" &&
                    (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 33 ||
                     argc == 35 || argc == 36 || argc == 37)) {
-            capture_command(argc, argv);
+            capture_command(argc, argv, engine_context ? engine_context->cancelled : nullptr);
         } else if (command == "capture-group" && argc == 2) {
             capture_group();
 #endif
@@ -1790,6 +1844,28 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Invalid command or engine built without MVS");
         }
         return 0;
+}
+
+int main(int argc, char** argv) {
+    const int output = dup(STDOUT_FILENO);
+    if (output < 0) return 1;
+    protocol = fdopen(output, "w");
+    // Some MVS builds print diagnostics to stdout, even for successful discovery.
+    if (!protocol || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+    std::signal(SIGTERM, [](int) { stopped = 1; });
+    std::signal(SIGINT, [](int) { stopped = 1; });
+    cv::setNumThreads(1);
+    try {
+        if (argc == 4 && std::string_view(argv[1]) == "collector") {
+            if ((std::string_view(argv[2]) == "-" || std::string_view(argv[2]) == "--stdio")) dup2(fileno(protocol), STDOUT_FILENO);
+            return run_collector(argv[2], argv[3], [](std::vector<std::string>& args, EngineContext& context) {
+                EngineContextScope scope(&context);
+                std::vector<char*> raw;
+                for (auto& argument : args) raw.push_back(argument.data());
+                if (engine_command(raw.size(), raw.data())) throw std::runtime_error("Engine command failed");
+            }, [] { return stopped != 0; });
+        }
+        return engine_command(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
         return 1;

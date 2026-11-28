@@ -1,0 +1,907 @@
+#include "collector.h"
+#include "collector_dependencies.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <cstdlib>
+#include <strings.h>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+Json own(cJSON* value) {
+    if (!value) throw std::runtime_error("Invalid JSON or JSON allocation failed");
+    return {value, cJSON_Delete};
+}
+Json object() { return own(cJSON_CreateObject()); }
+Json array() { return own(cJSON_CreateArray()); }
+Json parse(const std::string& value) { return own(cJSON_Parse(value.c_str())); }
+Json str(const std::string& value) { return own(cJSON_CreateString(value.c_str())); }
+Json num(double value) { return own(cJSON_CreateNumber(value)); }
+Json boolean(bool value) { return own(cJSON_CreateBool(value)); }
+Json copy(const cJSON* value) { return own(value ? cJSON_Duplicate(value, 1) : cJSON_CreateNull()); }
+const cJSON* get(const cJSON* value, const char* key) { return cJSON_GetObjectItemCaseSensitive(value, key); }
+cJSON* get(cJSON* value, const char* key) { return cJSON_GetObjectItemCaseSensitive(value, key); }
+std::string text(const cJSON* value) {
+    const char* result = cJSON_GetStringValue(value);
+    return result ? result : "";
+}
+double number(const cJSON* value, double fallback = 0) {
+    return cJSON_IsNumber(value) ? cJSON_GetNumberValue(value) : fallback;
+}
+std::string dump(const cJSON* value) {
+    std::unique_ptr<char, decltype(&cJSON_free)> data(cJSON_PrintUnformatted(value), cJSON_free);
+    if (!data) throw std::runtime_error("Cannot encode JSON");
+    return data.get();
+}
+void put(cJSON* target, const char* key, Json value) {
+    cJSON_DeleteItemFromObjectCaseSensitive(target, key);
+    if (!cJSON_AddItemToObject(target, key, value.get())) throw std::runtime_error("Cannot add JSON field");
+    value.release();
+}
+void push(cJSON* target, Json value) {
+    if (!cJSON_AddItemToArray(target, value.get())) throw std::runtime_error("Cannot add JSON item");
+    value.release();
+}
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+std::string identifier() {
+    static constexpr char hex[] = "0123456789abcdef";
+    thread_local std::mt19937_64 generator(std::random_device{}());
+    std::string result(32, '0');
+    for (size_t i = 0; i < 2; ++i) {
+        auto value = generator();
+        for (size_t n = 0; n < 16; ++n, value >>= 4) result[i * 16 + n] = hex[value & 15u];
+    }
+    return result;
+}
+std::string hex_encode(const std::string& bytes) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string output;
+    output.reserve(2 * bytes.size());
+    for (unsigned char c : bytes) {
+        output += hex[c >> 4];
+        output += hex[c & 15];
+    }
+    return output;
+}
+std::vector<std::string> arguments(const cJSON* args) {
+    if (!cJSON_IsArray(args) || cJSON_GetArraySize(args) > 50) throw std::runtime_error("Invalid engine arguments");
+    std::vector<std::string> result{"inspection_engine"};
+    for (int i = 0; i < cJSON_GetArraySize(args); ++i) {
+        const auto* value = cJSON_GetStringValue(cJSON_GetArrayItem(args, i));
+        if (!value) throw std::runtime_error("Engine arguments must be strings");
+        result.emplace_back(value);
+    }
+    if (result.size() < 2) throw std::runtime_error("Missing engine command");
+    return result;
+}
+struct RpcError : std::runtime_error {
+    RpcError(int http_status, const std::string& message) : std::runtime_error(message), status(http_status) {}
+    int status;
+};
+
+class Database {
+public:
+    explicit Database(const fs::path& path) {
+        sqlite3* raw = nullptr;
+        const int code = sqlite3_open(path.c_str(), &raw);
+        db_.reset(raw);
+        check(code, SQLITE_OK);
+        check(sqlite3_busy_timeout(db_.get(), 5000), SQLITE_OK);
+        execute("PRAGMA journal_mode=WAL");
+    }
+    void check(int code, int expected) const {
+        if (code != expected) throw std::runtime_error(db_ ? sqlite3_errmsg(db_.get()) : "Cannot open SQLite");
+    }
+    void execute(const char* query) { check(sqlite3_exec(db_.get(), query, nullptr, nullptr, nullptr), SQLITE_OK); }
+    auto prepare(const char* query) {
+        sqlite3_stmt* raw = nullptr;
+        check(sqlite3_prepare_v2(db_.get(), query, -1, &raw, nullptr), SQLITE_OK);
+        return std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>(raw, sqlite3_finalize);
+    }
+    void bind(sqlite3_stmt* statement, int index, const std::string& value) {
+        check(sqlite3_bind_text(statement, index, value.c_str(), -1, SQLITE_TRANSIENT), SQLITE_OK);
+    }
+private:
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db_{nullptr, sqlite3_close};
+};
+
+struct Record {
+    std::string camera, name, recipe, run, verdict, result;
+    long long revision = 0;
+    std::function<void(long long)> completed;
+    std::string batch;
+    long long captured = 0;
+    double speed = 0, offset = 0;
+};
+
+class Writer {
+public:
+    explicit Writer(const fs::path& path) : db_(path) {
+        db_.prepare("SELECT last_id FROM result_sequence WHERE id=1");
+        db_.prepare("SELECT recipe, result FROM inspections LIMIT 0");
+        thread_ = std::thread([this] { write(); });
+    }
+    ~Writer() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        thread_.join();
+    }
+    void enqueue(Record record) {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [this] { return stopping_ || pending_.size() < 1024; });
+        if (stopping_) throw std::runtime_error("SQLite writer is stopping");
+        pending_.push_back(std::move(record));
+        changed_.notify_all();
+    }
+private:
+    long long save(const std::vector<Record>& batch) {
+        db_.execute("BEGIN IMMEDIATE");
+        try {
+            auto reserve = db_.prepare("UPDATE result_sequence SET last_id=last_id+? WHERE id=1 RETURNING last_id");
+            db_.check(sqlite3_bind_int64(reserve.get(), 1, batch.size()), SQLITE_OK);
+            db_.check(sqlite3_step(reserve.get()), SQLITE_ROW);
+            const auto first = sqlite3_column_int64(reserve.get(), 0) - static_cast<long long>(batch.size()) + 1;
+            db_.check(sqlite3_step(reserve.get()), SQLITE_DONE);
+            auto insert = db_.prepare("INSERT INTO inspections(id,camera_id,camera_name,created_at,verdict,run_id,revision,recipe,result)"
+                                      " VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),?,?,?,?,?)");
+            auto roll = db_.prepare("SELECT epoch, roll FROM production_rolls WHERE batch=? AND epoch<=?"
+                                    " ORDER BY epoch DESC LIMIT 1");
+            auto* statement = insert.get();
+            long long id = first;
+            for (const auto& row : batch) {
+                db_.check(sqlite3_bind_int64(statement, 1, id++), SQLITE_OK);
+                if (row.camera.empty()) db_.check(sqlite3_bind_null(statement, 2), SQLITE_OK);
+                else db_.bind(statement, 2, row.camera);
+                db_.bind(statement, 3, row.name);
+                db_.bind(statement, 4, row.verdict);
+                db_.bind(statement, 5, row.run);
+                if (row.revision) db_.check(sqlite3_bind_int64(statement, 6, row.revision), SQLITE_OK);
+                else db_.check(sqlite3_bind_null(statement, 6), SQLITE_OK);
+                db_.bind(statement, 7, row.recipe);
+                if (row.batch.empty()) db_.bind(statement, 8, row.result);
+                else db_.bind(statement, 8, roll_result(roll.get(), row));
+                db_.check(sqlite3_step(statement), SQLITE_DONE);
+                db_.check(sqlite3_reset(statement), SQLITE_OK);
+            }
+            db_.execute("COMMIT");
+            return first;
+        } catch (...) {
+            db_.execute("ROLLBACK");
+            throw;
+        }
+    }
+    std::string roll_result(sqlite3_stmt* query, const Record& row) {
+        db_.bind(query, 1, row.batch);
+        db_.check(sqlite3_bind_int64(query, 2, row.captured), SQLITE_OK);
+        const auto status = sqlite3_step(query);
+        if (status == SQLITE_DONE) {
+            db_.check(sqlite3_reset(query), SQLITE_OK);
+            return row.result;
+        }
+        db_.check(status, SQLITE_ROW);
+        const auto epoch = sqlite3_column_int64(query, 0);
+        const auto* roll_id = sqlite3_column_text(query, 1);
+        auto result = parse(row.result);
+        put(result.get(), "mvs_batch", str(reinterpret_cast<const char*>(roll_id)));
+        db_.check(sqlite3_reset(query), SQLITE_OK);
+        const auto scope = text(get(result.get(), "position_scope"));
+        if (scope == "host_estimate" || scope == "continuous_session") {
+            const double y = (row.captured - epoch) * row.speed / 1000 - row.offset;
+            put(result.get(), "roll_y_mm", num(y));
+            put(result.get(), "position_scope", str("host_estimate"));
+            auto* defects = get(result.get(), "defects");
+            for (int i = 0; i < cJSON_GetArraySize(defects); ++i) {
+                auto* defect = cJSON_GetArrayItem(defects, i);
+                if (get(defect, "longitudinal_mm"))
+                    put(defect, "longitudinal_mm", num(y + number(cJSON_GetArrayItem(get(defect, "center_mm"), 1))));
+            }
+        }
+        return dump(result.get());
+    }
+    void write() {
+        while (true) {
+            std::vector<Record> batch;
+            {
+                std::unique_lock lock(mutex_);
+                changed_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+                if (pending_.empty()) break;
+                changed_.wait_for(lock, 20ms, [this] { return stopping_ || pending_.size() >= 32; });
+                while (!pending_.empty() && batch.size() < 64) {
+                    batch.push_back(std::move(pending_.front()));
+                    pending_.pop_front();
+                }
+                changed_.notify_all();
+            }
+            long long first = 0;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                try {
+                    first = save(batch);
+                    break;
+                } catch (const std::exception& error) {
+                    std::cerr << "Collector SQLite commit (" << batch.size() << " results): " << error.what() << '\n';
+                    if (attempt < 2) std::this_thread::sleep_for(250ms);
+                }
+            }
+            for (size_t i = 0; i < batch.size(); ++i) batch[i].completed(first ? first + static_cast<long long>(i) : 0);
+        }
+    }
+    Database db_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Record> pending_;
+    bool stopping_ = false;
+    std::thread thread_;
+};
+
+struct Job {
+    explicit Job(const cJSON* spec)
+        : specification(copy(spec)), id(text(get(spec, "id"))), name(text(get(spec, "name"))),
+          revision(number(get(spec, "revision"))), recipe(dump(get(spec, "recipe"))),
+          args(arguments(get(spec, "args"))), path_index(number(get(spec, "path_index"))),
+          cuda(number(get(spec, "cuda"), -1)), trigger(cJSON_IsTrue(get(spec, "trigger"))) {}
+    Json specification;
+    std::string id, name, state = "connecting", error, run;
+    long long revision;
+    std::string recipe;
+    std::vector<std::string> args;
+    size_t path_index;
+    int cuda;
+    bool trigger, blocked = false, resumed = false;
+    std::atomic_bool cancelled{false}, active{true};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::string> commands;
+    Json metrics = object(), threads = own(cJSON_CreateNull()), latest_ng = own(cJSON_CreateNull());
+    Json requested_threads = own(cJSON_CreateNull());
+    std::map<std::string, double> loss_counts;
+    long long frame = 0, saved = 0, db_errors = 0, pending = 0;
+    long long connecting_since = now_ms();
+    int width = 0, height = 0;
+    double actual_fps = -1, actual_detect = -1, actual_output = -1;
+    std::string backend;
+    std::thread thread;
+};
+
+class Collector {
+public:
+    Collector(const fs::path& data, const EngineDispatch& dispatch, fs::path desired = {})
+        : data_(data), dispatch_(dispatch), writer_(data / "inspection.sqlite3"), desired_(std::move(desired)) {
+        if (auto* value = std::getenv("INSPECTION_COLLECTOR_GROUP")) group_ = std::stoi(value);
+    }
+    void restore() {
+        if (desired_.empty() || !fs::exists(desired_)) return;
+        std::ifstream file(desired_);
+        std::ostringstream content;
+        content << file.rdbuf();
+        auto saved = parse(content.str());
+        if (!cJSON_IsArray(saved.get())) throw std::runtime_error("Invalid collector recovery file");
+        for (int i = 0; i < cJSON_GetArraySize(saved.get()); ++i) {
+            const auto* spec = cJSON_GetArrayItem(saved.get(), i);
+            auto id = text(get(spec, "id"));
+            desired_jobs_.emplace(std::move(id), copy(spec));
+        }
+        for (const auto& entry : desired_jobs_) start(entry.second.get(), true);
+    }
+    ~Collector() {
+        for (const auto& entry : jobs_) cancel(*entry.second);
+        for (const auto& entry : jobs_) if (entry.second->thread.joinable()) entry.second->thread.join();
+    }
+
+    Json request(const cJSON* command) {
+        const auto action = text(get(command, "action"));
+        if (action == "health") return parse("{\"status\":\"ok\"}");
+        if (action == "command") return execute(command);
+        std::lock_guard lock(mutex_);
+        if (action == "status") return status();
+        const auto id = text(get(command, "id"));
+        if (action == "start") return start(get(command, "job"));
+        auto found = jobs_.find(id);
+        if (action == "ack_access" && found != jobs_.end() && !found->second->active.load()) {
+            std::lock_guard guard(found->second->mutex);
+            found->second->blocked = false;
+            found->second->error.clear();
+            return object();
+        }
+        if (found == jobs_.end() || !found->second->active.load()) {
+            if (action == "stop") {
+                forget(id);
+                return object();
+            }
+            throw RpcError(409, "采集已停止");
+        }
+        auto& job = *found->second;
+        if (action == "stop") {
+            forget(id);
+            cancel(job);
+        } else if (action == "trigger" || action == "threads") {
+            std::lock_guard guard(job.mutex);
+            if (job.cancelled) throw RpcError(409, "采集正在停止");
+            if (action == "trigger") {
+                if (job.state != "waiting_trigger") throw RpcError(409, "请等待线阵仿真相机进入待触发状态");
+                job.commands.emplace_back("trigger");
+                job.state = "assembling";
+            } else {
+                if (job.args[1] != "virtual-area") throw RpcError(409, "当前采集不支持调整仿真线程");
+                const auto* counts = get(command, "counts");
+                if (cJSON_GetArraySize(counts) != 3) throw RpcError(422, "线程数无效");
+                std::string value = "threads";
+                for (int i = 0; i < 3; ++i) {
+                    const double count = number(cJSON_GetArrayItem(counts, i));
+                    if (!(count >= 1 && count <= 4) || count != int(count)) throw RpcError(422, "线程数必须为 1–4");
+                    value += " " + std::to_string(int(count));
+                }
+                if (job.commands.size() >= 32) throw RpcError(429, "仿真控制队列已满");
+                job.commands.push_back(value);
+                job.requested_threads = copy(counts);
+            }
+            job.changed.notify_all();
+        } else {
+            throw RpcError(404, "Unknown collector action");
+        }
+        return snapshot(job);
+    }
+
+private:
+    void save_desired() {
+        if (desired_.empty()) return;
+        auto jobs = array();
+        for (const auto& entry : desired_jobs_) push(jobs.get(), copy(entry.second.get()));
+        auto temporary = desired_;
+        temporary += ".tmp";
+        {
+            std::ofstream file(temporary, std::ios::trunc);
+            file << dump(jobs.get());
+            file.close();
+            if (!file) throw std::runtime_error("Cannot save collector recovery state");
+        }
+        fs::rename(temporary, desired_);
+    }
+    void forget(const std::string& id) {
+        auto old = desired_jobs_.extract(id);
+        if (old.empty()) return;
+        try { save_desired(); }
+        catch (...) { desired_jobs_.insert(std::move(old)); throw; }
+    }
+    Json snapshot(Job& job) {
+        std::lock_guard lock(job.mutex);
+        auto result = copy(job.specification.get());
+        cJSON_DeleteItemFromObjectCaseSensitive(result.get(), "args");
+        if (cJSON_IsArray(job.requested_threads.get())) put(result.get(), "requested_threads", copy(job.requested_threads.get()));
+        auto state = object();
+        const bool active = job.active.load();
+        const bool starting_too_long = active && job.state == "connecting" && now_ms() - job.connecting_since >= 20000;
+        put(state.get(), "state", str(!active ? "stopped" : job.cancelled ? "stopping" : job.state));
+        put(state.get(), "error", str(starting_too_long ? "启动超时：SDK 尚未完成打开设备或开始采集" : job.error));
+        put(state.get(), "access_blocked", boolean(job.blocked));
+        put(state.get(), "frame", job.frame ? num(job.frame) : copy(nullptr));
+        put(state.get(), "detection_backend", job.backend.empty() ? copy(nullptr) : str(job.backend));
+        auto dimensions = array();
+        push(dimensions.get(), num(job.width));
+        push(dimensions.get(), num(job.height));
+        put(state.get(), "frame_size", job.width ? std::move(dimensions) : copy(nullptr));
+        put(state.get(), "metrics", copy(job.metrics.get()));
+        put(state.get(), "threads", copy(job.threads.get()));
+        put(state.get(), "latest_ng", copy(job.latest_ng.get()));
+        put(state.get(), "db_saved", num(job.saved));
+        put(state.get(), "db_errors", num(job.db_errors));
+        put(state.get(), "db_pending", num(job.pending));
+        put(state.get(), "actual_fps", job.actual_fps < 0 ? copy(nullptr) : num(job.actual_fps));
+        put(state.get(), "actual_detect_fps", job.actual_detect < 0 ? copy(nullptr) : num(job.actual_detect));
+        put(state.get(), "actual_output_fps", job.actual_output < 0 ? copy(nullptr) : num(job.actual_output));
+        put(result.get(), "public", std::move(state));
+        put(result.get(), "active", boolean(active));
+        put(result.get(), "stopping", boolean(job.cancelled && active));
+        put(result.get(), "pid", num(getpid()));
+        put(result.get(), "session", str(job.run));
+        return result;
+    }
+    Json status() {
+        auto result = object();
+        put(result.get(), "pid", num(getpid()));
+        put(result.get(), "job_detection_options", boolean(true));
+        auto jobs = array();
+        for (auto& entry : jobs_) push(jobs.get(), snapshot(*entry.second));
+        put(result.get(), "jobs", std::move(jobs));
+        return result;
+    }
+    static void cancel(Job& job) {
+        job.cancelled = true;
+        job.changed.notify_all();
+    }
+    Json start(const cJSON* specification, bool resumed = false) {
+        if (!cJSON_IsObject(specification) || !cJSON_IsObject(get(specification, "recipe")))
+            throw RpcError(422, "缺少采集配置");
+        auto job = std::make_shared<Job>(specification);
+        if (job->id.empty() || job->name.empty() || job->path_index + 1 >= job->args.size() ||
+            (job->args[1] != "capture" && job->args[1] != "virtual-line" && job->args[1] != "virtual-area"))
+            throw RpcError(422, "采集配置无效");
+        auto existing = jobs_.find(job->id);
+        if (existing != jobs_.end()) {
+            if (existing->second->active) {
+                if (existing->second->cancelled) throw RpcError(409, "采集正在停止");
+                return snapshot(*existing->second);
+            }
+            if (existing->second->thread.joinable()) existing->second->thread.join();
+        }
+        if (job->args[1] == "virtual-area") {
+            const auto* demo = get(specification, "demo");
+            const auto roll = text(get(demo, "roll"));
+            for (const auto& entry : jobs_) {
+                if (entry.second->active && entry.second->args[1] == "virtual-area" &&
+                    text(get(get(entry.second->specification.get(), "demo"), "roll")) != roll)
+                    throw RpcError(409, "请先停止当前仿真");
+            }
+            for (auto it = jobs_.begin(); it != jobs_.end();) {
+                if (!it->second->active && it->second->args[1] == "virtual-area" &&
+                    text(get(get(it->second->specification.get(), "demo"), "roll")) != roll) {
+                    if (it->second->thread.joinable()) it->second->thread.join();
+                    it = jobs_.erase(it);
+                } else ++it;
+            }
+        }
+        job->resumed = resumed;
+        const bool persist = !resumed && !desired_.empty() && job->args[1] != "virtual-area";
+        jobs_[job->id] = job;
+        try {
+            if (persist) {
+                desired_jobs_.insert_or_assign(job->id, copy(specification));
+                save_desired();
+            }
+            job->thread = std::thread([this, job] { supervise(job); });
+        } catch (...) {
+            jobs_.erase(job->id);
+            if (persist) forget(job->id);
+            throw;
+        }
+        return snapshot(*job);
+    }
+    void tag(Job& job, cJSON* result) {
+        // The job keeps the starting camera and recipe configuration.
+        const auto* demo = get(job.specification.get(), "demo");
+        if (cJSON_IsObject(demo)) {
+            put(result, "roll_id", copy(get(demo, "roll")));
+            put(result, "workcell", copy(get(get(demo, "settings"), "workcell")));
+            put(result, "camera_number", copy(get(get(demo, "camera"), "number")));
+        }
+        if (group_) put(result, "collector_group", num(group_));
+        if (const auto* layout = get(job.specification.get(), "layout_id"))
+            put(result, "layout_id", copy(layout));
+        if (const auto* settings = get(job.specification.get(), "collection_settings"))
+            put(result, "collection_settings", copy(settings));
+    }
+    void record(const std::shared_ptr<Job>& job, const std::string& run, Json result) {
+        tag(*job, result.get());
+        const auto* batch = get(job->specification.get(), "batch");
+        const auto batch_id = text(get(batch, "id"));
+        const auto captured = static_cast<long long>(number(get(result.get(), "captured_at_ms"), now_ms()));
+        if (!batch_id.empty()) {
+            put(result.get(), "mvs_batch", str(batch_id));
+            put(result.get(), "camera_number", copy(get(job->specification.get(), "camera_number")));
+        }
+        const auto verdict = text(get(result.get(), "verdict"));
+        const auto frame = static_cast<long long>(number(get(result.get(), "frame")));
+        std::string evidence;
+        const auto* defects = get(result.get(), "defects");
+        int defect_index = 0;
+        if (verdict == "NG") {
+            for (; defect_index < cJSON_GetArraySize(defects); ++defect_index) {
+                if (!text(get(cJSON_GetArrayItem(defects, defect_index), "image")).empty()) {
+                    evidence = std::to_string(defect_index);
+                    break;
+                }
+            }
+        }
+        Record row{job->id, job->name, job->recipe, run, verdict, dump(result.get()), job->revision,
+                   [job, frame, evidence](long long id) {
+                       std::lock_guard lock(job->mutex);
+                       --job->pending;
+                       if (id) {
+                           ++job->saved;
+                           if (!evidence.empty() && frame >= number(get(job->latest_ng.get(), "frame"))) {
+                               auto ng = object();
+                               put(ng.get(), "id", num(id));
+                               put(ng.get(), "frame", num(frame));
+                               put(ng.get(), "image", str("/api/results/" + std::to_string(id) + "/image/" + evidence));
+                               job->latest_ng = std::move(ng);
+                           }
+                       } else {
+                           ++job->db_errors;
+                           job->error = "SQLite 保存失败，请查看 collector.log";
+                       }
+                       job->changed.notify_all();
+                   }, batch_id, captured, number(get(get(batch, "settings"), "speed_m_min")) * 1000 / 60,
+                   number(get(job->specification.get(), "offset_mm"))};
+        {
+            std::lock_guard lock(job->mutex);
+            ++job->pending;
+        }
+        try { writer_.enqueue(std::move(row)); }
+        catch (...) {
+            std::lock_guard lock(job->mutex);
+            --job->pending;
+            ++job->db_errors;
+            throw;
+        }
+    }
+    void supervise(const std::shared_ptr<Job>& job) {
+        while (!job->cancelled) {
+            const auto run = identifier();
+            {
+                std::lock_guard lock(job->mutex);
+                job->run = run;
+                job->state = "connecting";
+                job->connecting_since = now_ms();
+                job->frame = 0;
+                job->width = job->height = 0;
+                job->metrics = object();
+                job->actual_fps = job->actual_detect = job->actual_output = -1;
+                job->backend.clear();
+            }
+            try {
+                auto args = job->args;
+                const auto path = data_ / "runs" / run;
+                fs::create_directory(path);
+                if (job->resumed) {
+                    job->resumed = false;
+                    record(job, run, parse("{\"verdict\":\"INCOMPLETE\",\"reason\":\"collector_restarted\",\"defects\":[]}"));
+                }
+                args[job->path_index + 1] = path.string();
+                Json previous = object();
+                double previous_time = -1;
+                EngineContext context;
+                context.cuda = job->cuda;
+                const auto* options = get(job->specification.get(), "detection_options");
+                const auto flag = [options](const char* name) -> std::optional<bool> {
+                    const auto* value = get(options, name);
+                    if (cJSON_IsTrue(value)) return true;
+                    if (cJSON_IsFalse(value)) return false;
+                    return std::nullopt;
+                };
+                context.options = {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("batch_ccl"),
+                                   flag("profile"), flag("profile_ccl")};
+                context.cancelled = &job->cancelled;
+                context.take_command = [job](std::string& command, bool blocking) {
+                    std::unique_lock lock(job->mutex);
+                    auto ready = [&] { return job->cancelled || !job->commands.empty(); };
+                    if (blocking) job->changed.wait(lock, ready);
+                    else job->changed.wait_for(lock, 50ms, ready);
+                    if (job->cancelled) return false;
+                    if (!job->commands.empty()) {
+                        command = std::move(job->commands.front());
+                        job->commands.pop_front();
+                    }
+                    return true;
+                };
+                context.emit = [&](const std::string& line) {
+                    auto message = parse(line);
+                    const auto event = text(get(message.get(), "event"));
+                    if (event == "metrics") {
+                        const auto* metrics = get(message.get(), "metrics");
+                        const auto sample = number(get(metrics, "sample_time_ms"));
+                        auto losses = object();
+                        long long missing = 0;
+                        {
+                            std::lock_guard lock(job->mutex);
+                            job->metrics = copy(metrics);
+                            if (previous_time < 0 || sample - previous_time >= 500) {
+                                if (previous_time >= 0) {
+                                    auto rate = [&](const char* key) {
+                                        return (number(get(metrics, key)) - number(get(previous.get(), key))) * 1000 /
+                                               (sample - previous_time);
+                                    };
+                                    job->actual_fps = rate("received");
+                                    job->actual_detect = rate("detected");
+                                    job->actual_output = rate("output");
+                                }
+                                previous_time = sample;
+                                previous = copy(metrics);
+                            }
+                            for (const auto* key : {"frame_gaps", "incomplete", "convert_errors", "pool_drops",
+                                                    "capture_drops", "writer_drops"}) {
+                                const auto delta = number(get(metrics, key)) - job->loss_counts[key];
+                                job->loss_counts[key] = number(get(metrics, key));
+                                if (delta <= 0) continue;
+                                missing += delta;
+                                put(losses.get(), key, num(delta));
+                            }
+                        }
+                        if (missing) {
+                            auto result = parse("{\"verdict\":\"INCOMPLETE\",\"reason\":\"pipeline_loss\",\"defects\":[]}");
+                            put(result.get(), "losses", std::move(losses));
+                            put(result.get(), "missing_frames", num(missing));
+                            record(job, run, std::move(result));
+                        }
+                    } else if (event == "ready" || event == "threads") {
+                        std::lock_guard lock(job->mutex);
+                        if (event == "threads") job->threads = copy(get(message.get(), "counts"));
+                        else {
+                            job->state = job->trigger ? "waiting_trigger" : "capturing";
+                            job->error.clear();
+                        }
+                    } else if (event.empty()) {
+                        {
+                            std::lock_guard lock(job->mutex);
+                            const auto frame = number(get(message.get(), "frame"));
+                            if (frame >= job->frame) {
+                                job->frame = frame;
+                                job->backend = text(get(message.get(), "detection_backend"));
+                            }
+                            job->width = number(get(message.get(), "width"));
+                            job->height = number(get(message.get(), "height"));
+                            job->state = job->trigger ? "waiting_trigger" : "capturing";
+                        }
+                        record(job, run, std::move(message));
+                    }
+                };
+                dispatch_(args, context);
+                if (!job->cancelled) throw std::runtime_error("采集检测已退出，正在重试");
+            } catch (const std::exception& error) {
+                if (job->cancelled) break;
+                std::cerr << "Camera " << job->id << ": " << error.what() << '\n';
+                const std::string detail = error.what();
+                bool blocked = detail.find("Open camera (MVS 0x80000203") != std::string::npos ||
+                               detail.find("Open camera (MVS 0x80000204") != std::string::npos ||
+                               detail.find("Open camera (MVS 0x80000047") != std::string::npos;
+                {
+                    std::lock_guard lock(job->mutex);
+                    job->state = "reconnecting";
+                    job->blocked = blocked;
+                    job->error = blocked ? detail + "：相机无法以独占模式打开，请断开 MVS 客户端或其他采集程序后再试。" : detail;
+                    job->loss_counts.clear();
+                }
+                try {
+                    auto result = parse("{\"verdict\":\"INCOMPLETE\",\"defects\":[]}");
+                    put(result.get(), "reason", str(detail));
+                    record(job, run, std::move(result));
+                } catch (const std::exception& failure) {
+                    std::cerr << "Cannot queue camera failure: " << failure.what() << '\n';
+                }
+                if (blocked) break;
+                std::unique_lock lock(job->mutex);
+                job->changed.wait_for(lock, 3s, [&] { return job->cancelled.load(); });
+            }
+        }
+        {
+            std::unique_lock lock(job->mutex);
+            job->changed.wait(lock, [&] { return job->pending == 0; });
+            job->active = false;
+        }
+    }
+    Json execute(const cJSON* command) {
+        auto args = arguments(get(command, "args"));
+        const auto& name = args[1];
+        if (name != "opencv-info" && name != "discover" && name != "validate-reference" &&
+            name != "replay" && name != "crop-evidence") throw RpcError(422, "不支持该引擎命令");
+        std::string payload;
+        EngineContext context;
+        context.emit = [&](const std::string& line) { payload = line; };
+        try { dispatch_(args, context); }
+        catch (const std::exception& error) { throw RpcError(422, error.what()); }
+        if (name == "crop-evidence") {
+            auto result = object();
+            put(result.get(), "binary_hex", str(hex_encode(payload)));
+            return result;
+        }
+        auto result = parse(payload);
+        if (name == "replay") {
+            const auto* meta = get(command, "record");
+            const auto run = text(get(meta, "run"));
+            if (run.empty() || !cJSON_IsObject(get(meta, "recipe")))
+                throw RpcError(422, "缺少回放配方或会话");
+            auto completion = std::make_shared<std::promise<long long>>();
+            auto id = completion->get_future();
+            writer_.enqueue({"", "图片回放", dump(get(meta, "recipe")), run,
+                             text(get(result.get(), "verdict")), dump(result.get()), 0,
+                             [completion](long long value) { completion->set_value(value); }, {}, 0, 0, 0});
+            const auto saved = id.get();
+            if (!saved) throw RpcError(503, "回放结果未能写入 SQLite");
+            auto response = object();
+            put(response.get(), "id", num(saved));
+            return response;
+        }
+        return result;
+    }
+
+    fs::path data_;
+    EngineDispatch dispatch_;
+    Writer writer_;
+    std::mutex mutex_;
+    std::map<std::string, std::shared_ptr<Job>> jobs_;
+    fs::path desired_;
+    int group_ = 0;
+    std::map<std::string, Json> desired_jobs_;
+};
+
+std::pair<int, std::string> dispatch_rpc(Collector& service, const std::string& body) {
+    try {
+        auto request = parse(body);
+        return {200, dump(service.request(request.get()).get())};
+    } catch (const std::exception& error) {
+        auto result = object();
+        put(result.get(), "detail", str(error.what()));
+        const auto* rpc = dynamic_cast<const RpcError*>(&error);
+        return {rpc ? rpc->status : 500, dump(result.get())};
+    }
+}
+
+void send_all(int socket, std::string_view data) {
+    while (!data.empty()) {
+        const auto written = send(socket, data.data(), data.size(), MSG_NOSIGNAL);
+        if (written <= 0) return;
+        data.remove_prefix(written);
+    }
+}
+void serve_one(int socket, Collector& service) {
+    const timeval timeout{2, 0};
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    std::string input;
+    char buffer[4096];
+    size_t end;
+    while ((end = input.find("\r\n\r\n")) == std::string::npos) {
+        const auto length = recv(socket, buffer, sizeof(buffer), 0);
+        if (length <= 0) return;
+        input.append(buffer, length);
+        if (input.size() > 16384) return;
+    }
+    std::istringstream headers(input.substr(0, end));
+    std::string line;
+    std::getline(headers, line);
+    if (line != "POST /rpc HTTP/1.1\r") return;
+    long long content_length = -1;
+    while (std::getline(headers, line)) {
+        constexpr std::string_view prefix = "Content-Length:";
+        if (strncasecmp(line.c_str(), prefix.data(), prefix.size()) == 0) {
+            std::istringstream value(line.substr(prefix.size()));
+            value >> content_length;
+        }
+    }
+    if (content_length < 0 || content_length > 1024 * 1024) return;
+    const size_t required = end + 4 + content_length;
+    while (input.size() < required) {
+        const auto length = recv(socket, buffer, sizeof(buffer), 0);
+        if (length <= 0) return;
+        input.append(buffer, length);
+    }
+    const auto [status, body] = dispatch_rpc(service, input.substr(end + 4, content_length));
+    send_all(socket, "HTTP/1.1 " + std::to_string(status) + " Response\r\nConnection: close\r\n"
+             "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n");
+    send_all(socket, body);
+}
+}
+
+int run_collector(const fs::path& socket, const fs::path& data, const EngineDispatch& dispatch,
+                  const std::function<bool()>& stopping) {
+    if (socket == "-" || socket == "--stdio") {
+        fs::path desired;
+        if (socket == "--stdio") {
+            if (auto* value = std::getenv("INSPECTION_TEST_RECOVERY_FILE")) desired = value;
+        }
+        Collector service(data, dispatch, desired);
+        service.restore();
+        std::string line;
+        while (!stopping() && std::getline(std::cin, line)) {
+            const auto [status, body] = dispatch_rpc(service, line);
+            std::cout << status << '\t' << body << std::endl;
+        }
+        return 0;
+    }
+    auto lock_path = socket;
+    lock_path.replace_extension(".lock");
+    struct FileLock {
+        int fd;
+        ~FileLock() { if (fd >= 0) close(fd); }
+    } lock{open(lock_path.c_str(), O_CREAT | O_CLOEXEC | O_RDWR, 0600)};
+    if (lock.fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
+        throw std::runtime_error("Collector group is already locked or its directory is unavailable");
+    if (fs::is_socket(fs::symlink_status(socket))) fs::remove(socket);
+    fs::path desired;
+    if (const auto* resume = std::getenv("INSPECTION_RESUME_GROUP"); resume && std::string_view(resume) == "1") {
+        desired = socket;
+        desired.replace_extension(".jobs.json");
+    }
+    Collector service(data, dispatch, desired);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (socket.string().size() >= sizeof(address.sun_path)) throw std::runtime_error("Collector socket path is too long");
+    std::strcpy(address.sun_path, socket.c_str());
+    const int listen_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) throw std::runtime_error(std::strerror(errno));
+    struct Listener {
+        int fd;
+        fs::path path;
+        ~Listener() {
+            close(fd);
+            if (!path.empty()) {
+                std::error_code ignored;
+                fs::remove(path, ignored);
+            }
+        }
+    } listener{listen_fd, {}};
+    if (bind(listen_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+        throw std::runtime_error(std::strerror(errno));
+    listener.path = socket;
+    if (chmod(socket.c_str(), 0600) != 0 || listen(listen_fd, 32) != 0)
+        throw std::runtime_error(std::strerror(errno));
+    service.restore();
+    std::deque<int> clients;
+    std::mutex mutex;
+    std::condition_variable queued;
+    bool finished = false;
+    std::vector<std::thread> threads;
+    auto finish = [&] {
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        queued.notify_all();
+        for (auto& thread : threads) thread.join();
+    };
+    try {
+        for (int i = 0; i < 8; ++i) threads.emplace_back([&] {
+            while (true) {
+                int client;
+                {
+                    std::unique_lock lock(mutex);
+                    queued.wait(lock, [&] { return finished || !clients.empty(); });
+                    if (clients.empty()) return;
+                    client = clients.front();
+                    clients.pop_front();
+                }
+                try { serve_one(client, service); }
+                catch (const std::exception& error) { std::cerr << "Collector RPC: " << error.what() << '\n'; }
+                close(client);
+            }
+        });
+        while (!stopping()) {
+            pollfd fd{listen_fd, POLLIN, 0};
+            if (poll(&fd, 1, 200) <= 0) continue;
+            const int client = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (client < 0) continue;
+            std::lock_guard lock(mutex);
+            if (clients.size() >= 32) close(client);
+            else {
+                clients.push_back(client);
+                queued.notify_one();
+            }
+        }
+    } catch (...) {
+        finish();
+        throw;
+    }
+    finish();
+    return 0;
+}
