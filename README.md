@@ -14,7 +14,11 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 
 默认监听 `0.0.0.0:8100`。本机打开 http://127.0.0.1:8100，局域网设备用宿主机的局域网 IP 访问。WSL 2 镜像网络可使用 Windows 的局域网 IP，NAT 模式需要在 Windows 转发端口。
 
-`./ctl.sh start` 在前台运行，按 Ctrl+C 停止。`./ctl.sh daemon` 在后台启动 Web 服务。 `./ctl.sh restart` 在后台启动或重启 Web 服务，等待健康检查，日志写入数据目录下的 `uvicorn.log`。`./ctl.sh status` 查看进程状态，`./ctl.sh stop` 停止服务。自定义端口时给各命令传相同的 `PORT`。
+`./ctl.sh start` 在前台运行 Web 服务，按 Ctrl+C 停止 Web。`./ctl.sh daemon` 在后台启动 Web，`./ctl.sh restart` 重启 Web，`./ctl.sh status` 查看 Web 状态，`./ctl.sh stop` 停止 Web。后台启动会等待健康检查，Web 日志写入数据目录下的 `uvicorn.log`。自定义端口时给 Web 命令传相同的 `PORT`。
+
+首次启动 Web 时会自动启动独立的采集服务。它管理 C++ 采集进程并写入 SQLite，日志在数据目录下的 `collector.log`。Web 停止或重启期间，正在运行的采集会继续，重新打开页面可查看同一采集会话和期间写入的结果。可用 `./ctl.sh collector-status` 查看采集服务，`./ctl.sh collector-start` 单独启动它。要关闭采集服务及其管理的采集进程，用 `./ctl.sh collector-stop`。自定义数据目录时，为这些命令和 Web 启动命令传相同的 `INSPECTION_DATA`。采集服务默认加载 `build/inspection_engine`。
+
+从旧版升级时，旧 Web 进程仍拥有其已启动的采集进程。首次切换请安排在停采窗口，并在新版启动后重新启动采集。
 
 1. **检测项目与参数**：在「设备配置」为各台相机选择检测项目。黑白可选黑点、头发丝和破损，彩色仅检测异色脏污。在「缺陷检测配置」选择相机后，可保存其阈值和良品参考图。图片回放入口在「检测结果」，使用当前选择的检测项目和参数。破损回放需要同尺寸、同工装位置的良品参考图，工件应亮于背景。
 2. **连接相机**：在「设备配置」点击「新增」或相机行的「编辑」，再在弹窗中点击「发现设备」选择绑定，也可手动填写。GigE 通过相机 IP 或序列号匹配。采集卡通过 MVS 发现的 CXP／Camera Link 接口 ID 和相机序列号匹配。保存相机及配方后，在配置列表拖动滑块启用，再到「MVS 相机」启动采集。MVS 新配置和升级前已有配置默认未启用。停采后可编辑配置或关闭启用。线阵仿真也通过「设备配置」的滑块启用，启用后在同一页启停或手动触发。删除配置会解除布局绑定并保留历史检测记录。
