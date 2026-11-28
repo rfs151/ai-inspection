@@ -353,14 +353,15 @@ a { color: #9bcfff }
   <p id="demo-production-note" hidden>七路按产线使用 4 × 16K Mono8 和 3 × 8K 彩色。三路以相同相机像素覆盖整幅，横向分辨率较低，可用于验证较低负载。默认按线频连续组帧。设定纵向搭接会增加重复处理的图像量。</p>
   <form id="demo-form">
     <div class="grid">
-      <label>相机预设<select name="profile"><option value="three">三路 · 2 黑白 + 1 彩色</option><option value="seven">七路 · 4 黑白 + 3 彩色</option></select></label>
+      <label id="demo-layout-field">相机布局<select name="layout_id" required><option value="">请选择相机布局</option></select></label>
+      <label data-demo-production>相机预设<select name="profile"><option value="three">三路 · 2 黑白 + 1 彩色</option><option value="seven">七路 · 4 黑白 + 3 彩色</option></select></label>
       <label>走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
-      <label>帧高（px）<input name="height" type="number" min="256" max="4096" value="2048" required></label>
-      <label>横向搭接（mm）<input name="overlap_mm" type="number" min="0" max="20" step=".1" value="2" required></label>
-      <label>纵向搭接（%）<input name="overlap_percent" type="number" min="0" max="75" step=".1" value="10" required></label>
-      <label>彩色排下游距离（mm）<input name="color_offset_mm" type="number" min="0" max="5000" step=".1" value="300" required></label>
-      <label>黑白帧率（FPS，0 自动）<input name="fps_mono" type="number" min="0" max="240" step=".1" value="0" required aria-describedby="demo-fps-mono"><output id="demo-fps-mono"></output></label>
-      <label>彩色帧率（FPS，0 自动）<input name="fps_color" type="number" min="0" max="240" step=".1" value="0" required aria-describedby="demo-fps-color"><output id="demo-fps-color"></output></label>
+      <label data-demo-production>帧高（px）<input name="height" type="number" min="256" max="4096" value="2048" required></label>
+      <label data-demo-production>横向搭接（mm）<input name="overlap_mm" type="number" min="0" max="20" step=".1" value="2" required></label>
+      <label data-demo-production>纵向搭接（%）<input name="overlap_percent" type="number" min="0" max="75" step=".1" value="10" required></label>
+      <label data-demo-production>彩色排下游距离（mm）<input name="color_offset_mm" type="number" min="0" max="5000" step=".1" value="300" required></label>
+      <label data-demo-production>黑白帧率（FPS，0 自动）<input name="fps_mono" type="number" min="0" max="240" step=".1" value="0" required aria-describedby="demo-fps-mono"><output id="demo-fps-mono"></output></label>
+      <label data-demo-production>彩色帧率（FPS，0 自动）<input name="fps_color" type="number" min="0" max="240" step=".1" value="0" required aria-describedby="demo-fps-color"><output id="demo-fps-color"></output></label>
       <label>每路采集线程<input name="capture_threads" type="number" min="1" max="4" step="1" value="1" required></label>
       <label>每路检测线程<input name="detect_threads" type="number" min="1" max="4" step="1" value="1" required></label>
       <label>每路写盘线程<input name="writer_threads" type="number" min="1" max="4" step="1" value="1" required></label>
@@ -371,11 +372,7 @@ a { color: #9bcfff }
     <p>计算值随表单参数更新。运行中可立即应用线程数，其他参数在下次启动时生效。</p>
     <div class="row"><button type="submit">计算覆盖</button><button type="button" id="demo-start">启动仿真</button><button type="button" id="demo-apply-threads" disabled>应用线程数</button><button type="button" id="demo-stop" disabled>停止仿真</button></div>
   </form>
-  <div id="demo-mvs-sync" class="row" hidden>
-    <button type="button" id="sync-mvs-cameras">同步三路参数到 MVS 相机</button>
-    <a href="#camera-run-page">打开 MVS 相机</a>
-    <output id="demo-mvs-sync-status" aria-live="polite"></output>
-  </div>
+  <p id="demo-layout-status" role="status" hidden></p>
   <p id="demo-summary"></p>
   <div id="demo-coverage"></div>
   <div class="scroll"><table><thead><tr><th>相机 / 状态</th><th>分辨率 / 横向采样</th><th>等效行频</th><th>横向覆盖 X</th><th>纵向 FOV / 半像素曝光上限</th><th>最低 / 目标 / 采集 FPS</th><th>检测 / 输出 FPS</th><th>线程（采集 / 检测 / 写盘）</th><th>缺帧（源 / 帧池 / 检测队列 / 写盘队列）</th><th>检测 P95 / P99</th><th>写盘 P95 / P99</th><th>最近 NG 局部图</th></tr></thead><tbody id="demo-rows"></tbody></table></div>
@@ -1170,47 +1167,52 @@ let demoCalculation = 0;
 let demoTimer;
 
 function readDemo() {
-  const values = Object.fromEntries([...new FormData(demoForm)].map(([key, value]) => [key, key === 'profile' ? value : Number(value)]));
+  const values = Object.fromEntries([...new FormData(demoForm)].map(([key, value]) =>
+    [key, key === 'profile' || key === 'layout_id' ? value : Number(value)]));
   return {...values, workcell: demoWorkcell};
 }
 
-function showDemoMvsSync() {
-  byId('demo-mvs-sync').hidden = demoWorkcell !== 300 || demoForm.elements.profile.value !== 'three';
+async function loadDemoLayouts() {
+  const {layouts} = await api('/api/camera-layouts');
+  if (demoWorkcell !== 300 || byId('demo-page').hidden) return;
+  const field = demoForm.elements.layout_id;
+  const selected = field.value;
+  field.replaceChildren(new Option('请选择相机布局', ''), ...layouts.map(layout => new Option(layout.name, layout.id)));
+  field.value = layouts.some(layout => layout.id === selected) ? selected :
+    (layouts.find(layout => layout.selected) ?? layouts[0])?.id ?? '';
+  byId('demo-layout-status').textContent = layouts.length ? '' : '请先到「相机布局」创建并绑定面阵相机。';
 }
 
-on('sync-mvs-cameras', 'click', async () => {
-  if (!demoForm.reportValidity()) return;
-  const button = byId('sync-mvs-cameras');
-  const output = byId('demo-mvs-sync-status');
-  button.disabled = true;
-  output.textContent = '正在发现并同步 MVS 虚拟相机…';
-  try {
-    const {cameras, layout} = await api('/api/demo/mvs-cameras', json('PUT', readDemo()));
-    output.textContent = '已启用 ' + cameras.map(c => c.name + ' ' +
-      resolution(c.area_width, c.area_height) + ' @ ' + c.fps + ' FPS').join('、') +
-      (layout && cameras.some(c => !layout.cameras.includes(c.id))
-        ? '。当前采集布局仅显示已绑定的相机，请在「相机布局」中调整绑定。' : '。');
-    loadedMvsSettings = false;
-    await refresh();
-  } catch (error) {
-    output.textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
-});
-
-async function calculateDemo(showGeometry = false) {
+async function calculateDemo(showGeometry = demoWorkcell === 300) {
   clearTimeout(demoTimer);
   const version = ++demoCalculation;
   const outputs = [byId('demo-fps-mono'), byId('demo-fps-color')];
   if (!demoForm.matches(':valid')) {
     outputs.forEach(output => { output.textContent = '—'; });
+    const layout = demoForm.elements.layout_id;
+    if (demoWorkcell === 300 && !layout.value) {
+      byId('demo-layout-status').textContent = layout.options.length > 1 ? '请选择相机布局。' :
+        '请先到「相机布局」创建并绑定面阵相机。';
+      demoPlan = null;
+      if (!activeDemoRoll) renderDemoGeometry([]);
+    }
     return;
   }
   const values = readDemo();
-  const plan = await api('/api/demo/plan', json('POST', values));
-  if (version !== demoCalculation) return;
-  for (const [index, output] of outputs.entries()) {
+  let plan;
+  try {
+    plan = await api('/api/demo/plan', json('POST', values));
+  } catch (error) {
+    if (version !== demoCalculation || values.workcell !== demoWorkcell) return;
+    if (demoWorkcell !== 300) throw error;
+    byId('demo-layout-status').textContent = error.message;
+    demoPlan = null;
+    if (!activeDemoRoll) renderDemoGeometry([]);
+    return;
+  }
+  if (version !== demoCalculation || values.workcell !== demoWorkcell) return;
+  if (demoWorkcell === 300) byId('demo-layout-status').textContent = '布局：' + plan.layout_name;
+  else for (const [index, output] of outputs.entries()) {
     const camera = plan.cameras.find(c => c.row === index + 1);
     const manual = values[index === 0 ? 'fps_mono' : 'fps_color'] > 0;
     const warning = camera.meets_target ? '' : ' · 低于覆盖要求';
@@ -1219,7 +1221,7 @@ async function calculateDemo(showGeometry = false) {
   }
   if (showGeometry && !activeDemoRoll) {
     demoPlan = plan;
-    renderDemoGeometry(plan.cameras);
+    renderDemoGeometry(plan.cameras, plan.web_width_mm);
   }
 }
 
@@ -1234,23 +1236,24 @@ function appendImageLink(cell, url, label) {
   cell.append(link);
 }
 
-function renderDemoGeometry(cameras) {
+function renderDemoGeometry(cameras, webWidth = cameras[0]?.web_width_mm ?? demoWorkcell) {
   const num = value => (value == null ? '—' : value.toFixed(2));
   const rows = byId('demo-rows');
   const coverage = byId('demo-coverage');
   rows.replaceChildren();
   coverage.replaceChildren();
-  for (const rowNumber of [1, 2]) {
+  for (const rowNumber of new Set(cameras.map(camera => camera.row))) {
     const band = document.createElement('div');
     band.className = 'coverage-band';
-    band.setAttribute('aria-label', rowNumber === 1 ? '第一排黑白相机' : '第二排彩色相机');
+    band.setAttribute('aria-label', '第 ' + rowNumber + ' 排相机');
     cameras.filter(camera => camera.row === rowNumber).forEach((c, index) => {
       const span = document.createElement('span');
       const left = Math.max(0, c.x_mm);
-      const right = Math.min(demoWorkcell, c.right_mm);
-      span.style.left = (100 * left / demoWorkcell) + '%';
-      span.style.width = (100 * (right - left) / demoWorkcell) + '%';
-      span.style.background = ['#254f70', '#3f416f', '#285953', '#664e35'][index];
+      const right = Math.min(webWidth, c.right_mm);
+      span.style.left = (100 * left / webWidth) + '%';
+      span.style.width = (100 * (right - left) / webWidth) + '%';
+      const colors = ['#254f70', '#3f416f', '#285953', '#664e35'];
+      span.style.background = colors[index % colors.length];
       span.textContent = c.name;
       band.append(span);
     });
@@ -1281,7 +1284,7 @@ function renderDemoGeometry(cameras) {
   const rates = demoWorkcell === 3000
     ? ' · 线扫原始输入 ' + num(physical / 1000) + ' GB/s · 目标送检 ' + num(bandwidth / 1000) + ' GB/s'
     : ' · 目标原始数据率 ' + num(bandwidth) + ' MB/s';
-  byId('demo-summary').textContent = '总检测宽度 ' + demoWorkcell + ' mm' + rates;
+  byId('demo-summary').textContent = cameras.length ? '总检测宽度 ' + webWidth + ' mm' + rates : '';
 }
 
 function drawDemoMap(defects, canvasId = 'demo-map', webWidth = demoWorkcell) {
@@ -1329,9 +1332,9 @@ async function refreshDemo() {
   byId('demo-stop').disabled = !status.active || status.stopping || demoStopPending;
   byId('demo-stop').textContent = status.stopping || demoStopPending ? '正在停止…' : '停止仿真';
   if (status.active || (!demoPlan && status.cameras.length)) renderDemoGeometry(status.cameras);
-  else if (demoPlan) renderDemoGeometry(demoPlan.cameras);
+  else if (demoPlan) renderDemoGeometry(demoPlan.cameras, demoPlan.web_width_mm);
   byId('demo-roll').textContent = status.roll_id ? '卷号 ' + status.roll_id : '尚未启动';
-  drawDemoMap(status.defects);
+  drawDemoMap(status.defects, 'demo-map', status.cameras[0]?.web_width_mm ?? demoWorkcell);
   const defects = byId('demo-defects');
   defects.replaceChildren();
   for (const d of [...status.defects].reverse()) {
@@ -1355,7 +1358,6 @@ async function refreshDemo() {
 
 on('demo-form', 'submit', () => calculateDemo(true));
 demoForm.addEventListener('input', () => {
-  showDemoMvsSync();
   ++demoCalculation;
   clearTimeout(demoTimer);
   demoTimer = setTimeout(() => calculateDemo().catch(error => notice(error.message)), 160);
@@ -1404,8 +1406,14 @@ function openDemo() {
     for (const [name, value] of Object.entries(demoDrafts.get(workcell) ?? defaults)) {
       if (demoForm.elements[name]) demoForm.elements[name].value = value;
     }
+    for (const label of demoForm.querySelectorAll('[data-demo-production]')) {
+      label.hidden = !production;
+      label.querySelector('input, select').disabled = !production;
+    }
+    demoForm.elements.layout_id.disabled = production;
+    byId('demo-layout-field').hidden = production;
+    byId('demo-layout-status').hidden = production;
     for (const name of ['fps_mono','fps_color']) demoForm.elements[name].max = production ? 500 : 240;
-    showDemoMvsSync();
     byId('demo-title').textContent = production ? '3000 mm 压测工位' : '300 mm 仿真工位';
     byId('demo-production-note').hidden = !production;
     for (const id of ['demo-rows','demo-coverage','demo-defects','demo-gaps']) byId(id).replaceChildren();
@@ -1414,8 +1422,11 @@ function openDemo() {
     drawDemoMap([]);
   }
   (async () => {
+    if (workcell === 300) await loadDemoLayouts();
     await refreshDemo();
-    if (workcell === demoWorkcell && !byId('demo-page').hidden) await calculateDemo(!byId('demo-rows').rows.length);
+    if (workcell === demoWorkcell && !byId('demo-page').hidden) {
+      await calculateDemo(workcell === 300 || !byId('demo-rows').rows.length);
+    }
   })().catch(error => notice(error.message));
 }
 window.addEventListener('hashchange', openDemo);

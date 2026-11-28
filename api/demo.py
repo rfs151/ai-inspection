@@ -25,6 +25,7 @@ class DemoThreads(BaseModel):
 
 class DemoConfig(DemoThreads):
     workcell: Literal[300, 3000] = 300
+    layout_id: str | None = None
     profile: Literal["three", "seven"] = "three"
     speed_m_min: float = Field(default=15, gt=0, le=300)
     height: int = Field(default=2048, ge=256, le=4096)

@@ -1025,14 +1025,18 @@ struct TissueRoll {
     double origin_x;
     cv::Mat clean;
 
-    TissueRoll(const char* path, int cols, int rows, int station_row, int cell_width, Fov view, double x)
-        : width(cols), height(rows), row(station_row), workcell(cell_width), fov(view), origin_x(x) {
+    bool color;
+
+    TissueRoll(const char* path, int cols, int rows, int station_row, int cell_width, Fov view, double x,
+               std::optional<bool> color_mode = std::nullopt)
+        : width(cols), height(rows), row(station_row), workcell(cell_width), fov(view), origin_x(x),
+          color(color_mode.value_or(station_row == 2)) {
         clean = cv::imread(path, cv::IMREAD_GRAYSCALE);
         if (clean.empty()) throw std::runtime_error("Cannot read white tissue sample");
         clean = clean(cv::Rect(clean.cols / 4, clean.rows / 4, clean.cols / 2, clean.rows / 2)).clone();
         cv::resize(clean, clean, {width, height}, 0, 0, cv::INTER_LINEAR);
         clean.convertTo(clean, CV_8U, 0.12, 193);
-        if (row == 2) cv::cvtColor(clean, clean, cv::COLOR_GRAY2BGR);
+        if (color) cv::cvtColor(clean, clean, cv::COLOR_GRAY2BGR);
     }
 
     void draw_frame(cv::Mat& image, double y0) const {
@@ -1049,7 +1053,7 @@ struct TissueRoll {
             }
         };
         if (workcell == 3000) {
-            if (row == 2) {
+            if (color) {
                 for (int x = 500; x < workcell; x += 500)
                     draw(x, 320 + x / 3, 2, 1.5, cv::Scalar(155, 199, 235));
             } else {
@@ -1059,7 +1063,7 @@ struct TissueRoll {
                     draw(x + 150, 240 + x / 3, 0.9, 0.85, cv::Scalar(255));
                 }
             }
-        } else if (row == 2) {
+        } else if (color) {
             draw(100, 320, 2, 1.5, cv::Scalar(155, 199, 235));
         } else {
             draw(150, 80, 0.20, 0.20, cv::Scalar(30));
@@ -1069,7 +1073,8 @@ struct TissueRoll {
     }
 };
 
-static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads, int workcell) {
+static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads, int workcell,
+                          std::optional<bool> color_mode) {
     const fs::path output = args[0];
     const auto epoch = Clock::time_point(std::chrono::milliseconds(std::stoll(args[6])));
     const int drop_every = std::stoi(args[14]);
@@ -1079,11 +1084,11 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
     if (!fov.valid() || width < 128 || height < 128 || width > (workcell == 3000 ? 16384 : 8192) || height > 4096 ||
         !std::isfinite(fps) || fps <= 0 || fps > (workcell == 3000 ? 500 : 240) || !std::isfinite(speed) || speed <= 0)
         throw std::runtime_error("Invalid virtual area geometry");
-    const TissueRoll sample(args[1], width, height, row, workcell, fov, std::stod(args[9]));
+    const TissueRoll sample(args[1], width, height, row, workcell, fov, std::stod(args[9]), color_mode);
     const double pitch = speed / fps;
-    if (sample.row == 2) {
-        set_color_reference(recipe, sample.clean);
-    } else {
+    if (sample.color) {
+        if (recipe.has('s') && recipe.color_reference.empty()) set_color_reference(recipe, sample.clean);
+    } else if (recipe.reference_mask.empty()) {
         recipe.transmitted = true;
     }
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1 / fps));
@@ -1660,12 +1665,18 @@ int main(int argc, char** argv) {
                 std::fwrite(encoded.data(), 1, encoded.size(), protocol) != encoded.size() ||
                 std::fflush(protocol) != 0)
                 throw std::runtime_error("Cannot encode defect crop");
-        } else if (command == "virtual-area" && (argc == 27 || (argc >= 30 && argc <= 33))) {
+        } else if (command == "virtual-area" && (argc == 27 || (argc >= 30 && argc <= 34))) {
             const auto threads = argc >= 30 ? std::array{std::stoi(argv[27]), std::stoi(argv[28]), std::stoi(argv[29])}
                                             : std::array{1, 1, 1};
+            std::optional<bool> color_mode;
+            if (argc == 34) {
+                const std::string role = argv[33];
+                if (role != "mono" && role != "color") throw std::runtime_error("Invalid virtual area sensor mode");
+                color_mode = role == "color";
+            }
             simulate_area(argv + 2, recipe_from(argv + 17, argv + 23, argc >= 32 ? std::stod(argv[31]) : 1,
-                                                argc == 33 ? argv[32] : nullptr),
-                          threads, argc >= 31 ? std::stoi(argv[30]) : 300);
+                                                argc >= 33 ? argv[32] : nullptr),
+                          threads, argc >= 31 ? std::stoi(argv[30]) : 300, color_mode);
         } else if (command == "virtual-line" && (argc == 15 || argc == 17 || argc == 25 || argc == 26 || argc == 27)) {
             std::string trigger = argv[5];
             if (trigger != "On" && trigger != "Off") throw std::runtime_error("Invalid trigger mode");

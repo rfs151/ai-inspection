@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -634,6 +635,8 @@ class CameraRun:
                     initial_threads = self.requested_threads
                     command = ["virtual-area", *self.demo_args(path), *args, *thresholds, *map(str, initial_threads), str(self.demo[1].workcell)]
                 command.extend((str(cfg.recipe.stain_area_mm2), detection_options(cfg.recipe)))
+                if self.demo and "sensor_mode" in self.demo[0]:
+                    command.append(self.demo[0]["sensor_mode"])
                 env = None
                 if self.mvs_batch:
                     env = {**os.environ, "INSPECTION_OPENCV_CUDA":
@@ -865,7 +868,55 @@ def save_detection_thresholds(thresholds: DetectionThresholds):
 
 @app.post("/api/demo/plan")
 def demo_plan(settings: DemoConfig):
+    if settings.workcell == 300:
+        with closing(connect_db()) as db:
+            geometry, _ = layout_demo_plan(db, settings)
+            return geometry
     return plan(settings)
+
+
+def layout_demo_plan(db, settings):
+    if not settings.layout_id:
+        raise HTTPException(422, "请选择 300 mm 仿真使用的相机布局")
+    layout = load_layout(db, settings.layout_id)
+    if layout is None:
+        raise HTTPException(404, "相机布局不存在")
+    rows = hardware_rows(db)
+    validate_layout(CameraLayout(**layout), rows, require_complete=True)
+    by_id = {row["id"]: row for row in rows}
+    speed = settings.speed_m_min * 1000 / 60
+    cameras, members = [], []
+    for group in layout["rows"]:
+        role = group["sensor_mode"]
+        for camera_id in group["cameras"]:
+            row = by_id[camera_id]
+            config = CameraConfig.parse_raw(row["config"])
+            width, height = config.area_width, config.area_height
+            if config.scan_type != "area":
+                raise HTTPException(422, f"{config.name} 为线阵，300 mm 面阵仿真需要面阵布局")
+            if not (128 <= width <= 8192 and 128 <= height <= 4096):
+                raise HTTPException(422, f"请为 {config.name} 设置仿真支持的帧宽 128–8192、帧高 128–4096")
+            if not config.fov_height_mm:
+                raise HTTPException(422, f"请在设备配置中填写 {config.name} 的纵向视野")
+            position = layout_position(layout, camera_id)
+            x = position["position_x_mm"]
+            fov_width = position["fov_width_mm"]
+            fov_height = config.fov_height_mm
+            minimum = speed / (fov_height * (1 - layout["overlap_percent"] / 100))
+            fps = config.fps or min(240, math.ceil(minimum * 10) / 10)
+            spacing = speed / fps
+            cameras.append(dict(number=row["camera_number"], name=config.name, row=position["station_row"],
+                                sensor_mode=role, x_mm=x, right_mm=x + fov_width, fov_width_mm=fov_width,
+                                fov_height_mm=fov_height, offset_mm=position["position_y_mm"],
+                                width=width, height=height, pitch_um=fov_width * 1000 / width,
+                                fps=fps, min_fps=minimum, stride_mm=spacing,
+                                gap_mm=max(0, spacing - fov_height), meets_target=fps >= minimum,
+                                line_hz=None, exposure_limit_us=0.5 * fov_height / height / speed * 1e6,
+                                mb_s=width * height * fps * (3 if role == "color" else 1) / 1e6,
+                                input_mb_s=0))
+            members.append((row, config.copy(update=position)))
+    return dict(workcell=settings.workcell, web_width_mm=layout["web_width_mm"], layout_name=layout["name"],
+                speed_mm_s=speed, cameras=cameras, mb_s=sum(c["mb_s"] for c in cameras), input_mb_s=0), members
 
 
 def virtual_dimension(device, axis, target):
@@ -957,25 +1008,35 @@ def sync_demo_mvs(settings: DemoConfig):
 
 @app.post("/api/demo/start")
 def demo_start(settings: DemoConfig):
-    geometry = plan(settings)
     with jobs_lock, closing(connect_db()) as db:
         if any(worker.thread.is_alive() for worker in demo_workers):
             raise HTTPException(409, "请先停止当前仿真")
         thresholds = detection_thresholds(db).dict()
+        if settings.workcell == 300:
+            geometry, members = layout_demo_plan(db, settings)
+        else:
+            geometry, members = plan(settings), []
         workers = []
         epoch = time.monotonic_ns() // 1_000_000 + 2000
         roll_id = uuid4().hex
-        for camera in geometry["cameras"]:
-            mono = camera["row"] == 1
-            recipe = Recipe(black_spot=mono, hair=mono, damage=mono, color_stain=not mono,
-                            **thresholds)
-            config = CameraConfig(name=f"{settings.workcell} mm · {camera['name']}", mode="gige",
-                                  fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"],
-                                  recipe=recipe)
-            camera_id = f"demo-{settings.profile}-{camera['number']}"
-            if settings.workcell == 3000:
+        for index, camera in enumerate(geometry["cameras"]):
+            if members:
+                row, config = members[index]
+                config.recipe = config.recipe.copy(update=thresholds)
+                recipe_args(config.recipe, virtual=True)
+                validate_metric(config.recipe, *effective_fov(config))
+                config.name = f"300 mm · {config.name}"
+                camera["web_width_mm"] = geometry["web_width_mm"]
+                camera_id, revision = f"demo-layout-{row['id']}", row["revision"]
+            else:
+                mono = camera["row"] == 1
+                recipe = Recipe(black_spot=mono, hair=mono, damage=mono, color_stain=not mono, **thresholds)
+                config = CameraConfig(name=f"{settings.workcell} mm · {camera['name']}", mode="gige",
+                                      fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"],
+                                      recipe=recipe)
                 camera_id = f"demo-3000-{settings.profile}-{camera['number']}"
-            workers.append(CameraRun(camera_id, config, 1,
+                revision = 1
+            workers.append(CameraRun(camera_id, config, revision,
                                      (camera, settings, epoch, roll_id)))
         demo_workers[:] = workers
         try:
