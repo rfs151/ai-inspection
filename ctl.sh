@@ -39,7 +39,7 @@ case "$command" in
   start)
     exec "$python" -m uvicorn api.app:app --host "$HOST" --port "${PORT:-8100}" --no-access-log --timeout-graceful-shutdown 8
     ;;
-  stop|restart)
+  status|stop|restart)
     exec "$python" - "$command" <<'PY'
 import fcntl
 import json
@@ -133,6 +133,15 @@ port_value = os.getenv("PORT") or "8100"
 if not port_value.isdecimal() or not 1 <= int(port_value) <= 65535:
     sys.exit("PORT 必须是 1–65535")
 port = int(port_value)
+if command == "status":
+    proc, args = find_service(root, port)
+    if proc is None:
+        print(f"端口 {port} 的项目服务未运行")
+        sys.exit(1)
+    host = option(args, "--host", "127.0.0.1")
+    print(f"服务正在运行（PID {proc.name}，主机 {host}，端口 {port}）")
+    sys.exit(0)
+
 runtime = root / "data"
 runtime.mkdir(exist_ok=True)
 with (runtime / f".ctl-{port}.lock").open("a") as lock:
@@ -156,5 +165,5 @@ with (runtime / f".ctl-{port}.lock").open("a") as lock:
         start_background(root, port, host, interpreter, env)
 PY
     ;;
-  *) echo "用法：$0 build | start | stop | restart" >&2; exit 1 ;;
+  *) echo "用法：$0 build | start | status | stop | restart" >&2; exit 1 ;;
 esac
