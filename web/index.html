@@ -372,6 +372,7 @@ let resultPage = 1, snapshot = null, pageInfo = null, renderedResults = "";
 const lossLabels = {frame_gaps:'SDK 帧号缺口', incomplete:'残帧', convert_errors:'转换失败',
   pool_drops:'帧池已满', capture_drops:'检测队列已满', writer_drops:'写盘队列已满'};
 let refreshVersion = 0;
+let renderedCameraVersion = 0;
 const menu = [...byId('main-nav').querySelectorAll('a')];
 
 function menuPanel(link) {
@@ -788,21 +789,27 @@ async function refresh() {
   const filter = new URLSearchParams({camera_id:camera, verdict:byId('verdict').value,
     page:resultPage, limit:byId('page-size').value});
   if (snapshot !== null) filter.set('through', snapshot);
-  const [cameras, page, stats] = await Promise.all([
-    api('/api/cameras'), api('/api/results/page?' + filter), api('/api/stats?' + new URLSearchParams({camera_id:camera}))
+  const refreshCameras = api('/api/cameras').then(cameras => {
+    if (version < renderedCameraVersion) return;
+    renderedCameraVersion = version;
+    listedCameras = cameras;
+    const recipeCamera = byId('recipe-camera');
+    recipeCamera.replaceChildren(new Option('新建相机 / 回放参数', ''), ...cameras.map(c => new Option(c.name, c.id)));
+    recipeCamera.value = edit?.id ?? '';
+    renderPipeline(cameras);
+    const cameraFilter = byId('camera-filter');
+    const selectedCamera = cameraFilter.value;
+    cameraFilter.replaceChildren(new Option('所有来源', ''), ...cameras.map(c => new Option(c.name, c.id)));
+    cameraFilter.value = selectedCamera;
+    if (!draggingCameraSwitch) renderCameraConfigs(cameras);
+  });
+  const [, page, stats] = await Promise.all([
+    refreshCameras, api('/api/results/page?' + filter), api('/api/stats?' + new URLSearchParams({camera_id:camera}))
   ]);
   if (version !== refreshVersion) return;
   pageInfo = page;
   resultPage = page.page;
   if (resultPage === 1) snapshot = null;
-  listedCameras = cameras;
-  const recipeCamera = byId('recipe-camera');
-  recipeCamera.replaceChildren(new Option('新建相机 / 回放参数', ''), ...cameras.map(c => new Option(c.name, c.id)));
-  recipeCamera.value = edit?.id ?? '';
-  renderPipeline(cameras);
-  byId('camera-filter').replaceChildren(new Option('所有来源', ''), ...cameras.map(c => new Option(c.name, c.id)));
-  byId('camera-filter').value = camera;
-  if (!draggingCameraSwitch) renderCameraConfigs(cameras);
   byId('stats').textContent = `OK ${stats.counts.OK} · NG ${stats.counts.NG} · 未完成 ${stats.counts.INCOMPLETE} · NG率 ${(stats.ng_rate * 100).toFixed(1)}% · ` +
     Object.entries(types).map(([kind,name]) => `${name} ${stats.defects[kind] || 0}`).join(' · ');
   const displayKey = page.items.map(row => row.id).join(',');
