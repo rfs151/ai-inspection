@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
 
@@ -42,7 +42,7 @@ PIXEL_FORMATS = Literal["Auto", "Mono8", "BayerRG8", "BayerBG8", "BayerGR8", "Ba
                         "RGB8", "BGR8", "RGB8Packed", "BGR8Packed"]
 
 
-class RecipeParameters(BaseModel):
+class DetectionThresholds(BaseModel):
     spot_mm: float = Field(default=0, ge=0, le=100)
     hair_mm: float = Field(default=0, ge=0, le=10000)
     damage_mm2: float = Field(default=0, ge=0, le=1000000)
@@ -52,10 +52,10 @@ class RecipeParameters(BaseModel):
     min_area: int = Field(default=8, ge=1, le=100000)
     hair_length: int = Field(default=24, ge=2, le=10000)
     damage_area: int = Field(default=80, ge=1, le=1000000)
+
+
+class Recipe(DetectionThresholds):
     reference: str = ""
-
-
-class Recipe(RecipeParameters):
     black_spot: bool = True
     hair: bool = True
     damage: bool = False
@@ -222,6 +222,9 @@ def initialize():
             CREATE TABLE IF NOT EXISTS mvs_workcell (
                 id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS detection_thresholds (
+                id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS evidence_cleanup (
                 run_id TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(run_id, name)
             );
@@ -241,12 +244,23 @@ def initialize():
             if "enabled" not in columns:
                 db.execute("ALTER TABLE cameras ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS camera_numbers ON cameras(camera_number)")
+            if db.execute("SELECT 1 FROM detection_thresholds WHERE id=1").fetchone() is None:
+                camera = db.execute("""SELECT config FROM cameras WHERE archived=0
+                                       ORDER BY enabled DESC, camera_number LIMIT 1""").fetchone()
+                recipe = json.loads(camera["config"]).get("recipe", {}) if camera else {}
+                thresholds = DetectionThresholds(**recipe)
+                db.execute("INSERT OR IGNORE INTO detection_thresholds VALUES(1, ?)", (thresholds.json(),))
         db.execute("""CREATE INDEX IF NOT EXISTS inspection_roll
             ON inspections(json_extract(result, '$.roll_id'), id)
             WHERE camera_id LIKE 'demo-%'""")
         db.execute("""CREATE INDEX IF NOT EXISTS inspection_mvs_batch
             ON inspections(json_extract(result, '$.mvs_batch'), id)
             WHERE json_extract(result, '$.mvs_batch') IS NOT NULL""")
+
+
+def detection_thresholds(db):
+    row = db.execute("SELECT config FROM detection_thresholds WHERE id=1").fetchone()
+    return DetectionThresholds.parse_raw(row["config"])
 
 
 def recipe_args(recipe, virtual=False):
@@ -818,6 +832,20 @@ async def stop_runs():
 app = FastAPI(title="ai-inspection", lifespan=lifespan)
 
 
+@app.get("/api/detection-thresholds")
+def get_detection_thresholds():
+    with closing(connect_db()) as db:
+        return detection_thresholds(db)
+
+
+@app.put("/api/detection-thresholds")
+def save_detection_thresholds(thresholds: DetectionThresholds):
+    with jobs_lock, closing(connect_db()) as db, db:
+        db.execute("""INSERT INTO detection_thresholds VALUES(1, ?)
+                      ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (thresholds.json(),))
+    return thresholds
+
+
 @app.post("/api/demo/plan")
 def demo_plan(settings: DemoConfig):
     return plan(settings)
@@ -866,15 +894,15 @@ def sync_demo_mvs(settings: DemoConfig):
             selections[1], selections[2] = sorted((selections[1], selections[2]))
         synced = []
         changed_scan_types = []
+        thresholds = detection_thresholds(db).dict()
         for camera in geometry["cameras"]:
             slot = camera["number"]
             serial = selections[slot]
             device = devices[serial]
             mono = camera["row"] == 1
             camera_id, previous = bound.get(serial, (uuid4().hex, None))
-            recipe = previous.recipe if previous and previous.mvs_demo_slot else Recipe(
-                black_spot=mono, hair=mono, damage=mono, color_stain=not mono,
-                spot_mm=.2, hair_mm=5, damage_mm2=1, delta_e=5, stain_area_mm2=1, contrast=35)
+            recipe = previous.recipe.copy(update=thresholds) if previous and previous.mvs_demo_slot else Recipe(
+                black_spot=mono, hair=mono, damage=mono, color_stain=not mono, **thresholds)
             width = virtual_dimension(device, "width", camera["width"])
             target_height = camera["height"] if mono else mvs_color_height(width, settings.height)
             height = virtual_dimension(device, "height", target_height)
@@ -913,16 +941,17 @@ def sync_demo_mvs(settings: DemoConfig):
 @app.post("/api/demo/start")
 def demo_start(settings: DemoConfig):
     geometry = plan(settings)
-    with jobs_lock:
+    with jobs_lock, closing(connect_db()) as db:
         if any(worker.thread.is_alive() for worker in demo_workers):
             raise HTTPException(409, "请先停止当前仿真")
+        thresholds = detection_thresholds(db).dict()
         workers = []
         epoch = time.monotonic_ns() // 1_000_000 + 2000
         roll_id = uuid4().hex
         for camera in geometry["cameras"]:
             mono = camera["row"] == 1
             recipe = Recipe(black_spot=mono, hair=mono, damage=mono, color_stain=not mono,
-                            spot_mm=.2, hair_mm=5, damage_mm2=1, delta_e=5, stain_area_mm2=1, contrast=35)
+                            **thresholds)
             config = CameraConfig(name=f"{settings.workcell} mm · {camera['name']}", mode="gige",
                                   fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"],
                                   recipe=recipe)
@@ -1136,6 +1165,7 @@ def validate_camera(config):
 def save_camera(config, camera_id=None, revision=None):
     config.mvs_demo_slot = None
     with jobs_lock, closing(connect_db()) as db, db:
+        config.recipe = config.recipe.copy(update=detection_thresholds(db).dict())
         run = runs.get(camera_id)
         if run and run.thread.is_alive():
             raise HTTPException(409, "请先停止采集，再修改相机配置")
@@ -1223,25 +1253,6 @@ def delete_camera(camera_id: str, revision: int):
         if selected:
             mvs_batch = None
     return Response(status_code=204)
-
-
-@app.patch("/api/cameras/{camera_id}/recipe-parameters")
-def update_recipe_parameters(camera_id: str, parameters: RecipeParameters, revision: int):
-    with jobs_lock, closing(connect_db()) as db, db:
-        row = db.execute("SELECT * FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
-        if row is None:
-            raise HTTPException(404, "相机不存在")
-        if row["revision"] != revision:
-            raise HTTPException(409, "配置版本已更新，请刷新页面")
-        run = runs.get(camera_id)
-        if run and run.thread.is_alive():
-            raise HTTPException(409, "请先停止采集，再修改检测参数")
-        config = CameraConfig.parse_raw(row["config"])
-        config.recipe = config.recipe.copy(update=parameters.dict(exclude_unset=True))
-        recipe_args(config.recipe, config.mode == "virtual_line" or config.mvs_demo_slot is not None)
-        validate_metric(config.recipe, *effective_fov(config))
-        db.execute("UPDATE cameras SET config=?, revision=revision+1 WHERE id=?", (config.json(), camera_id))
-        return public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
 
 
 @app.patch("/api/cameras/{camera_id}/enabled")
@@ -1431,8 +1442,9 @@ def mvs_settings(db):
     return MvsWorkcellSettings.parse_raw(row["config"]) if row else MvsWorkcellSettings()
 
 
-def prepare_camera(row, settings=None, layout=None):
+def prepare_camera(row, thresholds, settings=None, layout=None):
     cfg = CameraConfig.parse_raw(row["config"])
+    cfg.recipe = cfg.recipe.copy(update=thresholds.dict())
     position = layout_position(layout, row["id"])
     if position and cfg.fov_height_mm is not None:
         cfg = cfg.copy(update=position)
@@ -1663,6 +1675,7 @@ def control_camera_run(action: Literal["start", "stop"], group: int | None = Non
         if not rows:
             raise HTTPException(409, "请先启用至少一台 MVS 相机")
         settings = mvs_settings(db)
+        thresholds = detection_thresholds(db)
         pending = []
         for row in rows:
             run = runs.get(row["id"])
@@ -1670,7 +1683,7 @@ def control_camera_run(action: Literal["start", "stop"], group: int | None = Non
                 if run.stop.is_set():
                     raise HTTPException(409, "部分相机正在停止，请稍后启动")
                 continue
-            pending.append((row, prepare_camera(row, settings, layout)))
+            pending.append((row, prepare_camera(row, thresholds, settings, layout)))
         if pending:
             validate_detection_backend(settings)
         stale = check_mvs_virtual_access(pending, recover_access=False)
@@ -1705,7 +1718,8 @@ def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"]):
                             raise HTTPException(409, "此相机不在当前选用的布局内")
                         if layout:
                             validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
-                config = prepare_camera(row, settings, layout)
+                with closing(connect_db()) as db:
+                    config = prepare_camera(row, detection_thresholds(db), settings, layout)
                 if settings:
                     validate_detection_backend(settings)
                 stale = check_mvs_virtual_access([(row, config)], recover_access=False)
@@ -1748,19 +1762,12 @@ async def add_reference(request: Request):
 
 @app.post("/api/replay")
 async def replay(request: Request, black_spot: bool = True, hair: bool = True, damage: bool = False,
-                 contrast: int = 20, min_area: int = 8, hair_length: int = 24,
-                 damage_area: int = 80, reference: str = "", color_stain: bool = False,
-                 spot_mm: float = 0, hair_mm: float = 0, damage_mm2: float = 0, delta_e: float = 5,
-                 stain_area_mm2: float = 0,
+                 reference: str = "", color_stain: bool = False,
                  fov_width_mm: float | None = Query(None, gt=0, le=100000),
                  fov_height_mm: float | None = Query(None, gt=0, le=100000)):
-    try:
-        recipe = Recipe(black_spot=black_spot, hair=hair, damage=damage, contrast=contrast,
-                        min_area=min_area, hair_length=hair_length, damage_area=damage_area, reference=reference,
-                        color_stain=color_stain, spot_mm=spot_mm, hair_mm=hair_mm, damage_mm2=damage_mm2,
-                        delta_e=delta_e, stain_area_mm2=stain_area_mm2)
-    except ValidationError as exc:
-        raise HTTPException(422, exc.errors()) from exc
+    with closing(connect_db()) as db:
+        recipe = Recipe(black_spot=black_spot, hair=hair, damage=damage, reference=reference,
+                        color_stain=color_stain, **detection_thresholds(db).dict())
     args = recipe_args(recipe)
     validate_metric(recipe, fov_width_mm, fov_height_mm)
     fov = [str(fov_width_mm or 0), str(fov_height_mm or 0)]
