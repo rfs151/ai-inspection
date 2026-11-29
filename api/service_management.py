@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from .collector_groups import current_deployment, parse_groups
+from .service_metrics import collector_series
 from .service_process import find_service, option
 from .worker_socket import worker_socket
 
@@ -27,7 +28,7 @@ class DeploymentSettings(BaseModel):
     resume: bool = False
 
 
-def service_router(root: Path, data: Path, read_group_status) -> APIRouter:
+def service_router(root: Path, data: Path, read_group_status, metrics) -> APIRouter:
     router = APIRouter(prefix="/api/services")
     web_lock = threading.Lock()
     web_action = None
@@ -54,11 +55,12 @@ def service_router(root: Path, data: Path, read_group_status) -> APIRouter:
             config = groups.get(group)
             if config is None:
                 return {"group": group, "state": "undeployed", "pid": None,
-                        "active_cameras": None, "deployment": None, "error": ""}
+                        "active_cameras": None, "deployment": None, "error": "", **metrics.usage(None)}
             proc, _ = process(socket=socket)
             snapshot, error = read_group_status(group, deployment)
             managed = socket.with_suffix(".systemd").exists()
-            return {"group": group, "pid": snapshot.get("pid") if snapshot else int(proc.name) if proc else None,
+            pid = snapshot.get("pid") if snapshot else int(proc.name) if proc else None
+            return {"group": group, "pid": pid, **metrics.usage(pid),
                     "state": "running" if snapshot else "unresponsive" if proc or managed else "stopped",
                     "deployment": asdict(config),
                     "active_cameras": sum(bool(job.get("active")) for job in snapshot["jobs"]) if snapshot else None,
@@ -67,9 +69,19 @@ def service_router(root: Path, data: Path, read_group_status) -> APIRouter:
             collectors = list(executor.map(describe, listed_groups))
         port = request.scope.get("server", ("", 8100))[1]
         proc, args = process(port=port)
-        return {"web": {"pid": os.getpid(), "port": port, "state": "running",
+        return {"web": {"pid": os.getpid(), "port": port, "state": "running", **metrics.usage(os.getpid()),
                         "managed": bool(proc and int(proc.name) == os.getpid())}, "collectors": collectors,
                 "layout_id": layout_id, "layout_name": layout_name}
+
+    @router.get("/history")
+    def history(period: Literal["1h", "8h", "24h", "7d"] = "1h", group: int | None = None,
+                layout_id: str = ""):
+        if group is None:
+            return metrics.history("web", period)
+        current, _, groups, _ = current_deployment(data)
+        if current != layout_id or group not in groups:
+            raise HTTPException(409, "当前布局已变化，请刷新服务管理页面")
+        return metrics.history(collector_series(layout_id, group), period)
 
     @router.put("/collectors/{group}/deployment")
     def save_deployment(group: int, settings: DeploymentSettings, request: Request):
@@ -99,7 +111,7 @@ def service_router(root: Path, data: Path, read_group_status) -> APIRouter:
             return {"deployment": asdict(config)}
 
     @router.post("/collectors/{group}/{action}")
-    def control_collector(group: int, action: Literal["start", "stop"], request: Request, layout_id: str = ""):
+    def control_collector(group: int, action: Literal["start", "stop", "restart"], request: Request, layout_id: str = ""):
         require_control_header(request)
         current, _, _, groups = current_deployment(data)
         if current != layout_id:

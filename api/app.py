@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, conint
 from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, selected_layout
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
 from .service_management import service_router
+from .service_metrics import SAMPLE_INTERVAL, ServiceMetrics
 from .service_process import collector_artifacts, find_service
 from .worker_socket import WorkerConnection, worker_socket
 
@@ -646,18 +647,34 @@ def reset_mvs_batch(db):
     mvs_batch = None
 
 
+service_metrics = ServiceMetrics(ROOT, DATA)
+
+
+async def sample_service_metrics():
+    while True:
+        try:
+            await asyncio.to_thread(service_metrics.sample)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            LOG.exception("Cannot sample service resources")
+        await asyncio.sleep(SAMPLE_INTERVAL)
+
+
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    service_metrics.initialize()
+    sampling = asyncio.create_task(sample_service_metrics())
     cleanup = asyncio.create_task(asyncio.to_thread(cleanup_evidence))
     try:
         yield
     finally:
+        sampling.cancel()
+        await asyncio.gather(sampling, return_exceptions=True)
         await cleanup
 
 
 app = FastAPI(title="ai-inspection", lifespan=lifespan)
-app.include_router(service_router(ROOT, DATA, read_group_status))
+app.include_router(service_router(ROOT, DATA, read_group_status, service_metrics))
 
 
 @app.middleware("http")
