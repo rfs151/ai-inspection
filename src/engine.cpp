@@ -2144,15 +2144,35 @@ static int engine_command(int argc, char** argv) {
                           argc >= 25 ? argv[21] : "full",
                           argc >= 25 ? Placement{std::stod(argv[22]), std::stod(argv[23]), std::stoi(argv[24])}
                                      : Placement{});
-        } else if (command == "replay" && (argc == 10 || argc == 16 || argc == 17 || argc == 18)) {
+        } else if ((command == "replay" && (argc == 10 || argc == 16 || argc == 17 || argc == 18)) ||
+                   (command == "trial-replay" && argc == 21)) {
+            const bool trial = command == "trial-replay";
             const auto image = cv::imread(argv[2], cv::IMREAD_UNCHANGED);
+            if (trial) {
+                if (image.empty() || image.depth() != CV_8U || (image.channels() != 1 && image.channels() != 3))
+                    throw std::runtime_error("请上传 8 位灰度或三通道彩色待检图");
+                const int width = std::stoi(argv[18]), height = std::stoi(argv[19]), channels = std::stoi(argv[20]);
+                if ((width && image.cols != width) || (height && image.rows != height))
+                    throw std::runtime_error("待检图尺寸与相机配置不同，请使用相机原分辨率的图像");
+                if (channels && image.channels() != channels)
+                    throw std::runtime_error("待检图的黑白或彩色通道与相机配置不同");
+            }
             Inspection result;
             result.index = result.frame = 1;
             result.size = image.size();
             if (argc >= 16) result.fov = {std::stod(argv[10]), std::stod(argv[11])};
             inspect(result, image, recipe_from(argv + 4, argc >= 16 ? argv + 12 : nullptr,
-                                               argc >= 17 ? std::stod(argv[16]) : 0, argc == 18 ? argv[17] : nullptr));
+                                               argc >= 17 ? std::stod(argv[16]) : 0, argc >= 18 ? argv[17] : nullptr));
             write_inspection(result, argv[3]);
+            if (trial) {
+                cv::Mat preview;
+                const auto scale = 1600.0 / std::max(image.cols, image.rows);
+                if (scale < 1) cv::resize(image, preview, {std::max(1, cvRound(image.cols * scale)),
+                                                         std::max(1, cvRound(image.rows * scale))}, 0, 0, cv::INTER_AREA);
+                else preview = image;
+                if (!cv::imwrite((fs::path(argv[3]) / "preview.jpg").string(), preview))
+                    throw std::runtime_error("无法保存试检预览");
+            }
             publish_inspection(result);
 #ifdef WITH_MVS
         } else if (command == "discover" && argc == 2) {

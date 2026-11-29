@@ -637,15 +637,7 @@ private:
                 EngineContext context;
                 context.cuda = job->cuda;
                 context.limits = job->limits;
-                const auto* options = get(job->specification.get(), "detection_options");
-                const auto flag = [options](const char* name) -> std::optional<bool> {
-                    const auto* value = get(options, name);
-                    if (cJSON_IsTrue(value)) return true;
-                    if (cJSON_IsFalse(value)) return false;
-                    return std::nullopt;
-                };
-                context.options = {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("batch_ccl"),
-                                   flag("profile"), flag("profile_ccl"), flag("warmup")};
+                context.options = detection_options(job->specification.get());
                 context.cancelled = &job->cancelled;
                 context.take_command = [job](std::string& command, bool blocking) {
                     std::unique_lock lock(job->mutex);
@@ -759,16 +751,40 @@ private:
             job->active = false;
         }
     }
+    static DetectionOptions detection_options(const cJSON* specification) {
+        const auto* options = get(specification, "detection_options");
+        const auto flag = [options](const char* name) -> std::optional<bool> {
+            const auto* value = get(options, name);
+            if (cJSON_IsTrue(value)) return true;
+            if (cJSON_IsFalse(value)) return false;
+            return std::nullopt;
+        };
+        return {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("batch_ccl"),
+                flag("profile"), flag("profile_ccl"), flag("warmup")};
+    }
+
     Json execute(const cJSON* command) {
         auto args = arguments(get(command, "args"));
         const auto& name = args[1];
         if (name != "opencv-info" && name != "discover" && name != "validate-reference" &&
             name != "replay" && name != "crop-evidence" && name != "capture-reference" &&
-            name != "adapt-reference") throw RpcError(422, "不支持该引擎命令");
+            name != "adapt-reference" && name != "trial-replay") throw RpcError(422, "不支持该引擎命令");
         std::string payload;
         EngineContext context;
+        if (name == "trial-replay") {
+            context.cuda = cJSON_IsTrue(get(command, "gpu")) ? 1 : 0;
+            context.options = detection_options(command);
+        }
         context.emit = [&](const std::string& line) { payload = line; };
-        try { dispatch_(args, context); }
+        try {
+            if (name == "trial-replay") {
+                // The detector caches its backend in thread-local storage.
+                // A trial must use the backend selected for this request.
+                std::async(std::launch::async, [&] { dispatch_(args, context); }).get();
+            } else {
+                dispatch_(args, context);
+            }
+        }
         catch (const std::exception& error) { throw RpcError(422, error.what()); }
         if (name == "crop-evidence") {
             auto result = object();

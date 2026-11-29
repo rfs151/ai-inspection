@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -250,7 +251,7 @@ def connect_db():
 
 
 def initialize():
-    for directory in (DATA, DATA / "references", DATA / "runs"):
+    for directory in (DATA, DATA / "references", DATA / "runs", DATA / "trials"):
         directory.mkdir(parents=True, exist_ok=True)
     with closing(connect_db()) as db:
         db.executescript("""
@@ -262,6 +263,9 @@ def initialize():
                 id INTEGER PRIMARY KEY, camera_id TEXT, camera_name TEXT NOT NULL,
                 created_at TEXT NOT NULL, verdict TEXT NOT NULL, run_id TEXT NOT NULL,
                 revision INTEGER, recipe TEXT NOT NULL, result TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS detection_trials (
+                id TEXT PRIMARY KEY, created_at TEXT NOT NULL, result TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS result_sequence (
                 id INTEGER PRIMARY KEY CHECK(id=1), last_id INTEGER NOT NULL
@@ -2236,6 +2240,118 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
                 path.rmdir()
     finally:
         replay_slots.release()
+
+
+@app.post("/api/detection-trials")
+async def detection_trial(request: Request, camera_id: str, compare: bool = False):
+    try:
+        thresholds = DetectionThresholds.parse_raw(request.headers.get("X-Detection-Thresholds", ""))
+    except ValueError as exc:
+        raise HTTPException(422, "试检参数无效，请检查缺陷检测配置") from exc
+    with closing(connect_db()) as db:
+        row = camera_row(camera_id, db)
+        config = CameraConfig.parse_raw(row["config"])
+        layout = load_layout(db)
+        group = camera_group(camera_id, layout if config.mode != "virtual_line" else None, config)
+        position = layout_position(layout, camera_id)
+        if position and config.fov_height_mm is not None:
+            config = config.copy(update=position)
+        profile = mvs_settings(db, group)
+        variants = {"current": thresholds}
+        if compare:
+            variants = {"saved": detection_thresholds(db), **variants}
+    fov = effective_fov(config)
+    width, height = ((config.line_width, config.line_height) if config.scan_type == "line" else
+                     (config.area_width, config.area_height))
+    color = config.sensor_mode
+    if color == "auto":
+        color = {"Mono8": "mono", "Auto": "auto"}.get(config.pixel_format, "color")
+    channels = {"mono": 1, "color": 3}.get(color, 0)
+    options = {key: getattr(profile, key) for key in
+               ("cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "profile", "profile_ccl")}
+    commands = {}
+    for variant, values in variants.items():
+        recipe = config.recipe.copy(update=values.dict())
+        validate_metric(recipe, *fov)
+        commands[variant] = (recipe, recipe_args(recipe))
+    if not replay_slots.acquire(blocking=False):
+        raise HTTPException(429, "图片试检任务繁忙，请稍后重试")
+    trial_id = uuid4().hex
+    directory = DATA / "trials" / trial_id
+    source = directory / "input"
+    try:
+        directory.mkdir()
+        await write_upload(request, source)
+        observations = {}
+        for variant, (recipe, args) in commands.items():
+            target = directory / variant
+            target.mkdir()
+            try:
+                result = await asyncio.to_thread(engine_command, [
+                    "trial-replay", str(source), str(target), *args, *[str(value or 0) for value in fov],
+                    *physical_args(recipe), str(recipe.stain_area_mm2), detection_options(recipe),
+                    str(width), str(height), str(channels),
+                ], 60, group, gpu=profile.detection_backend == "gpu", detection_options=options)
+            except HTTPException as exc:
+                if exc.status_code == 422 and exc.detail == "不支持该引擎命令":
+                    raise HTTPException(409, f"请更新并重启采集组 {group} 的 C++ 进程以使用单图试检") from exc
+                raise
+            base = f"/api/detection-trials/{trial_id}/{variant}"
+            for index, defect in enumerate(result["defects"]):
+                defect["image"] = f"{base}/image/{index}" if defect.get("image") else None
+                defect.pop("original_image", None)
+            observations[variant] = {**result, "recipe": recipe.dict(), "preview": f"{base}/preview"}
+        source.unlink()
+        trial = {"id": trial_id, "camera_id": camera_id, "camera_name": config.name,
+                 "camera_revision": row["revision"], "layout_id": layout["id"] if layout else None,
+                 "group": group, "requested_backend": profile.detection_backend, "detection_options": options,
+                 "fov_mm": list(fov), "results": observations}
+        with closing(connect_db()) as db, db:
+            created = db.execute("""INSERT INTO detection_trials VALUES (
+                ?, strftime('%Y-%m-%dT%H:%M:%f+00:00','now'), ?) RETURNING created_at""",
+                                 (trial_id, json.dumps(trial))).fetchone()[0]
+        return {**trial, "created_at": created}
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    finally:
+        replay_slots.release()
+
+
+@app.get("/api/detection-trials")
+def detection_trial_history():
+    with closing(connect_db()) as db:
+        rows = db.execute("""SELECT id, created_at, json_extract(result, '$.camera_name') AS camera_name
+                             FROM detection_trials ORDER BY created_at DESC, id DESC LIMIT 50""")
+        return [dict(row) for row in rows]
+
+
+@app.get("/api/detection-trials/{trial_id}")
+def saved_detection_trial(trial_id: str):
+    with closing(connect_db()) as db:
+        row = db.execute("SELECT * FROM detection_trials WHERE id=?", (trial_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "试检记录不存在")
+    return {**json.loads(row["result"]), "created_at": row["created_at"]}
+
+
+@app.get("/api/detection-trials/{trial_id}/{variant}/preview")
+@app.get("/api/detection-trials/{trial_id}/{variant}/image/{defect_index}")
+def detection_trial_image(trial_id: str, variant: Literal["saved", "current"], defect_index: int | None = None):
+    trial = saved_detection_trial(trial_id)
+    if variant not in trial["results"]:
+        raise HTTPException(404, "试检图像不存在")
+    if defect_index is None:
+        name = "preview.jpg"
+    else:
+        defects = trial["results"][variant]["defects"]
+        if not 0 <= defect_index < len(defects) or not defects[defect_index].get("image"):
+            raise HTTPException(404, "试检图像不存在")
+        name = f"1-{defect_index}.jpg"
+    path = DATA / "trials" / trial_id / variant / name
+    if not path.is_file():
+        raise HTTPException(404, "试检图像不存在")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 def result_filter(camera_id, verdict):

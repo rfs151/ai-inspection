@@ -464,6 +464,19 @@ a { color: #9bcfff }
       <p class="recipe-note">色度差用于排除只有亮度变化的候选。降低 ΔE76 可检出更轻微的颜色变化。面积设为 0 时，只按色差和色度筛选。</p>
     </fieldset>
   </form>
+  <fieldset>
+    <legend>单图试检</legend>
+    <form id="detection-trial" class="row">
+      <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
+      <label>待检图<input type="file" id="trial-file" accept="image/*" required></label>
+      <label><input id="trial-compare" type="checkbox" checked>与已保存参数对照</label>
+      <button id="trial-submit" type="submit" disabled>试检当前参数</button>
+    </form>
+    <p class="recipe-note">使用当前表单参数、所选相机的标定和参考图，以及所属采集组的 CPU/GPU 模式。新保存的参数在相机下次启动检测时生效。</p>
+    <label>最近 50 次试检<select id="trial-history"><option value="">选择记录</option></select></label>
+    <p id="trial-status" role="status"></p>
+    <div id="trial-results" class="grid"></div>
+  </fieldset>
 </section>
 <section class="panel" id="results-page" aria-labelledby="results-title" hidden>
   <h2 id="results-title" tabindex="-1">检测结果</h2>
@@ -574,6 +587,7 @@ function showPage(focus = false) {
     else link.removeAttribute('aria-current');
   }
   if (panel.id !== 'cameras-page' && cameraDialog.open && !cameraSaving) cameraDialog.close();
+  if (focus && panel.id === 'recipe-page') refreshTrialChoices().catch(error => notice(error.message));
   if (focus) {
     panel.querySelector('h2').focus();
     window.scrollTo(0, 0);
@@ -1323,6 +1337,7 @@ async function loadDetectionThresholds() {
     status.textContent = '';
     byId('save-recipe').disabled = false;
     byId('recipe-doc').disabled = false;
+    byId('trial-submit').disabled = false;
   } catch (error) {
     status.textContent = error.status === 404 || error.status === 405
       ? '采集服务尚未加载全局参数接口。请在停采后重启采集服务，再重新读取。'
@@ -1331,6 +1346,93 @@ async function loadDetectionThresholds() {
   }
 }
 on('recipe-retry', 'click', loadDetectionThresholds);
+async function refreshTrialChoices() {
+  const [cameras, history] = await Promise.all([api('/api/cameras'), api('/api/detection-trials')]);
+  const camera = byId('trial-camera');
+  const historySelect = byId('trial-history');
+  const selected = camera.value, record = historySelect.value;
+  camera.replaceChildren(new Option('请选择相机', ''), ...cameras.map(c => new Option(c.name, c.id)));
+  camera.value = cameras.some(c => c.id === selected) ? selected : '';
+  historySelect.replaceChildren(new Option('选择记录', ''), ...history.map(item =>
+    new Option(new Date(item.created_at).toLocaleString() + ' · ' + item.camera_name, item.id)));
+  historySelect.value = history.some(item => item.id === record) ? record : '';
+}
+function renderDetectionTrial(trial) {
+  const results = byId('trial-results');
+  results.replaceChildren();
+  byId('trial-status').textContent = trial.camera_name + ' · 采集组 ' + trial.group +
+    ' · 配置 ' + trial.requested_backend.toUpperCase();
+  for (const [variant, result] of Object.entries(trial.results)) {
+    const panel = document.createElement('div');
+    panel.style.minWidth = '0';
+    const heading = document.createElement('h3');
+    heading.textContent = (variant === 'saved' ? '已保存参数' : '试检时的当前参数') +
+      ' · ' + result.verdict + ' · ' + result.elapsed_ms.toFixed(2) + ' ms';
+    const backend = document.createElement('p');
+    backend.textContent = '实际后端 ' + result.detection_backend.toUpperCase() +
+      (result.cuda_fallback ? ' · CPU 回退原因 ' + result.cuda_fallback : '');
+    const preview = document.createElement('div');
+    preview.style.position = 'relative';
+    const image = document.createElement('img');
+    image.src = result.preview;
+    image.alt = '待检图预览';
+    image.style.cssText = 'display:block;width:100%;height:auto';
+    image.style.aspectRatio = result.width + '/' + result.height;
+    preview.append(image);
+    const detections = document.createElement('ol');
+    result.defects.forEach((defect, index) => {
+      const box = document.createElement('span');
+      box.style.cssText = 'position:absolute;box-sizing:border-box;border:2px solid #ff3d37;pointer-events:none';
+      for (const [edge, value] of Object.entries({left:defect.x / result.width, top:defect.y / result.height,
+        width:defect.width / result.width, height:defect.height / result.height})) box.style[edge] = (100 * value) + '%';
+      preview.append(box);
+      const item = document.createElement('li');
+      const measure = Object.entries({diameter_mm:'直径 mm', length_mm:'长度 mm', area_mm2:'面积 mm²', delta_e:'ΔE'})
+        .filter(([key]) => defect[key] !== undefined)
+        .map(([key, label]) => label + ' ' + Number(defect[key].toPrecision(4)));
+      item.textContent = (types[defect.type] ?? defect.type) + ' · (' + defect.x + ', ' + defect.y + ') · ' +
+        defect.width + '×' + defect.height + ' px' + (measure.length ? ' · ' + measure.join(' · ') : '') + ' ';
+      appendImageLink(item, defect.image, '局部图 ' + (index + 1));
+      detections.append(item);
+    });
+    const snapshot = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '参数快照';
+    const values = document.createElement('pre');
+    values.style.whiteSpace = 'pre-wrap';
+    values.textContent = JSON.stringify(result.recipe, null, 2);
+    snapshot.append(summary, values);
+    panel.append(heading, backend, preview, detections, snapshot);
+    results.append(panel);
+  }
+}
+on('detection-trial', 'submit', async () => {
+  const button = byId('trial-submit');
+  if (button.disabled || !recipeForm.reportValidity()) return;
+  button.disabled = true;
+  byId('trial-history').disabled = true;
+  byId('trial-status').textContent = '试检中…';
+  try {
+    const query = new URLSearchParams({camera_id:byId('trial-camera').value, compare:byId('trial-compare').checked});
+    const result = await api('/api/detection-trials?' + query, {method:'POST',
+      headers:{'X-Detection-Thresholds':JSON.stringify(readRecipeParameters())}, body:byId('trial-file').files[0]});
+    renderDetectionTrial(result);
+    await refreshTrialChoices();
+    byId('trial-history').value = result.id;
+  } catch (error) {
+    byId('trial-status').textContent = error.message;
+  } finally {
+    button.disabled = false;
+    byId('trial-history').disabled = false;
+  }
+});
+on('trial-history', 'change', async event => {
+  const id = event.target.value;
+  if (!id) return;
+  const result = await api('/api/detection-trials/' + encodeURIComponent(id));
+  if (event.target.value === id && !event.target.disabled) renderDetectionTrial(result);
+});
+if (!byId('recipe-page').hidden) refreshTrialChoices().catch(error => notice(error.message));
 on('recipe', 'submit', async () => {
   const button = byId('save-recipe');
   if (button.disabled) return;
