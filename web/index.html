@@ -246,8 +246,16 @@ a { color: #9bcfff }
   <div class="row">
     <button id="mvs-start-all" type="button" disabled>启动全部组</button>
     <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
+    <label>缺陷注入<select id="mvs-injection-mode">
+      <option value="off">不注入</option>
+      <option value="automatic">自动注入</option>
+      <option value="manual">手动注入</option>
+    </select></label>
     <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
   </div>
+  <div class="row" id="mvs-injection-rates" hidden></div>
+  <div class="row" id="mvs-injection-kinds" hidden></div>
+  <p id="mvs-injection-status" role="status" hidden></p>
   <p id="camera-run-empty">暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
   <div id="mvs-coverage"></div>
   <div id="camera-run-grid" hidden>
@@ -1979,7 +1987,111 @@ byId('mvs-toggle-view').addEventListener('click', event => {
   event.currentTarget.textContent = compact ? '切换为详细模式' : '切换为简略模式';
 });
 
+const injectionMode = byId('mvs-injection-mode');
+const injectionRatesPanel = byId('mvs-injection-rates');
+const injectionKindsPanel = byId('mvs-injection-kinds');
+const injectionStatus = byId('mvs-injection-status');
+const injectionRateInputs = [];
+const injectionKindInputs = [];
+let injectionCameras = [];
+let injectionLayoutId = '';
+let injectionRates = [1, 1, 1, 1];
+let injectionBusy = false;
+const appliedInjectionSettings = new Map();
+
+function injectionField(panel, title, properties) {
+  const label = document.createElement('label');
+  const input = Object.assign(document.createElement('input'), properties);
+  label.append(input.type === 'checkbox' ? input : title, input.type === 'checkbox' ? title : input);
+  panel.append(label);
+  return input;
+}
+
+for (const [kind, title] of Object.entries(types)) {
+  injectionRateInputs.push(injectionField(injectionRatesPanel, title + '（%）',
+    {type:'number', min:'0', max:'100', step:'any', value:'1', required:true}));
+  injectionKindInputs.push(injectionField(injectionKindsPanel, title, {type:'checkbox', value:kind}));
+}
+
+function showInjectionStatus(message) {
+  injectionStatus.hidden = !message;
+  injectionStatus.textContent = message;
+}
+
+function selectedInjectionKinds(camera) {
+  return injectionKindInputs.filter(input => input.checked && camera.recipe[input.value]).map(input => input.value);
+}
+
+function updateInjectionButtons() {
+  for (const control of document.querySelectorAll('[data-injection-camera]')) {
+    const camera = injectionCameras.find(item => item.id === control.dataset.injectionCamera);
+    control.disabled = injectionBusy || injectionMode.value !== 'manual' || camera?.state !== 'capturing' ||
+      !camera.defect_injection || !selectedInjectionKinds(camera).length;
+  }
+}
+
+async function sendInjection(camera, mode, kinds = []) {
+  const path = '/api/cameras/' + encodeURIComponent(camera.id) +
+    '/defect-injection?layout_id=' + encodeURIComponent(injectionLayoutId);
+  const settings = {mode, session:camera.session, kinds};
+  if (mode === 'automatic') settings.rates = injectionRates;
+  camera.defect_injection = await api(path, {...json('POST', settings), signal:AbortSignal.timeout(6000)});
+}
+
+async function syncInjectionSettings() {
+  if (injectionBusy) return;
+  const mode = injectionMode.value;
+  const signature = JSON.stringify([mode, mode === 'automatic' ? injectionRates : null]);
+  const pending = injectionCameras.filter(camera => {
+    const current = camera.defect_injection;
+    if (camera.state !== 'capturing' || !current) return false;
+    const applied = appliedInjectionSettings.get(camera.id);
+    if (applied?.session === camera.session && applied.signature === signature) return false;
+    const matches = current.mode === mode && (mode !== 'automatic' ||
+      String(current.rates) === String(injectionRates));
+    if (matches) appliedInjectionSettings.set(camera.id, {session:camera.session, signature});
+    return !matches;
+  });
+  if (!pending.length) return;
+  injectionBusy = true;
+  updateInjectionButtons();
+  try {
+    const results = await Promise.allSettled(pending.map(async camera => {
+      await sendInjection(camera, mode);
+      appliedInjectionSettings.set(camera.id, {session:camera.session, signature});
+    }));
+    const errors = results.flatMap((result, index) => result.status === 'rejected'
+      ? [pending[index].name + '：' + result.reason.message] : []);
+    showInjectionStatus(errors.join('；'));
+  } finally {
+    injectionBusy = false;
+    updateInjectionButtons();
+    if (injectionMode.value !== mode) void syncInjectionSettings();
+  }
+}
+
+injectionMode.addEventListener('change', () => {
+  injectionRatesPanel.hidden = injectionMode.value !== 'automatic';
+  injectionKindsPanel.hidden = injectionMode.value !== 'manual';
+  appliedInjectionSettings.clear();
+  showInjectionStatus('');
+  updateInjectionButtons();
+  void syncInjectionSettings();
+});
+injectionRatesPanel.addEventListener('change', () => {
+  const invalid = injectionRateInputs.find(input => !input.validity.valid);
+  if (invalid) {
+    invalid.reportValidity();
+    return;
+  }
+  injectionRates = injectionRateInputs.map(input => input.valueAsNumber);
+  void syncInjectionSettings();
+});
+injectionKindsPanel.addEventListener('change', updateInjectionButtons);
+
 function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
+  injectionCameras = cameras;
+  injectionLayoutId = layout?.id ?? '';
   mvsRenderedLayoutId = layout?.id ?? '';
   mvsBlockedCameras = cameras.filter(camera => camera.access_blocked);
   byId('mvs-layout-name').textContent = layout
@@ -2106,12 +2218,33 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
     control.dataset.mvsAction = path;
     control.dataset.mvsActionLabel = control.textContent;
     control.dataset.mvsActionDisabled = String(control.disabled);
+    if (c.defect_injection || c.mvs_demo_slot) {
+      const inject = button(actions, '缺陷注入', async () => {
+        const kinds = selectedInjectionKinds(c);
+        if (injectionBusy || injectionMode.value !== 'manual' || !kinds.length) return;
+        injectionBusy = true;
+        updateInjectionButtons();
+        try {
+          await sendInjection(c, 'manual', kinds);
+          showInjectionStatus(c.name + '已排队注入：' + kinds.map(kind => types[kind]).join('、'));
+        } catch (error) {
+          showInjectionStatus(error.message);
+        } finally {
+          injectionBusy = false;
+          updateInjectionButtons();
+          void syncInjectionSettings();
+        }
+      });
+      inject.dataset.injectionCamera = c.id;
+    }
     if (c.recipe.damage || c.recipe.color_stain) {
       const capture = button(actions, '采集参考图', () => captureCameraReference(c, layout?.id ?? ''));
       capture.disabled = c.state !== 'stopped' || c.collector_available === false;
       capture.title = c.recipe.reference ? '已设置参考图，可以重新采集' : '尚未设置参考图';
     }
   }
+  updateInjectionButtons();
+  void syncInjectionSettings();
   updateMvsActionLabels();
 }
 
