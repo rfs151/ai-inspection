@@ -24,6 +24,8 @@ long long sqlite3_column_int64(sqlite3_stmt*, int);
 const unsigned char* sqlite3_column_text(sqlite3_stmt*, int);
 }
 #define SQLITE_OK 0
+#define SQLITE_BUSY 5
+#define SQLITE_LOCKED 6
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101
 #define SQLITE_TRANSIENT reinterpret_cast<void (*)(void*)>(-1)

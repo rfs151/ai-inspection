@@ -109,6 +109,12 @@ struct RpcError : std::runtime_error {
     int status;
 };
 
+struct DatabaseError : std::runtime_error {
+    DatabaseError(int result, const char* message) : std::runtime_error(message), code(result & 0xff) {}
+    int code;
+    bool locked() const { return code == SQLITE_BUSY || code == SQLITE_LOCKED; }
+};
+
 class Database {
 public:
     explicit Database(const fs::path& path) {
@@ -120,7 +126,7 @@ public:
         execute("PRAGMA journal_mode=WAL");
     }
     void check(int code, int expected) const {
-        if (code != expected) throw std::runtime_error(db_ ? sqlite3_errmsg(db_.get()) : "Cannot open SQLite");
+        if (code != expected) throw DatabaseError(code, db_ ? sqlite3_errmsg(db_.get()) : "Cannot open SQLite");
     }
     void execute(const char* query) { check(sqlite3_exec(db_.get(), query, nullptr, nullptr, nullptr), SQLITE_OK); }
     auto prepare(const char* query) {
@@ -166,6 +172,7 @@ public:
         pending_.push_back(std::move(record));
         changed_.notify_all();
     }
+    bool waiting_for_lock() const { return waiting_for_lock_.load(); }
 private:
     long long save(const std::vector<Record>& batch) {
         db_.execute("BEGIN IMMEDIATE");
@@ -199,7 +206,8 @@ private:
             db_.execute("COMMIT");
             return first;
         } catch (...) {
-            db_.execute("ROLLBACK");
+            try { db_.execute("ROLLBACK"); }
+            catch (const std::exception& error) { std::cerr << "Collector SQLite rollback: " << error.what() << '\n'; }
             throw;
         }
     }
@@ -246,14 +254,29 @@ private:
                 changed_.notify_all();
             }
             long long first = 0;
-            for (int attempt = 0; attempt < 3; ++attempt) {
+            int failures = 0;
+            while (true) {
                 try {
                     first = save(batch);
+                    if (waiting_for_lock_.exchange(false))
+                        std::cerr << "Collector SQLite lock released; queued results are being saved\n";
                     break;
+                } catch (const DatabaseError& error) {
+                    if (error.locked()) {
+                        if (!waiting_for_lock_.exchange(true))
+                            std::cerr << "Collector SQLite database is locked; retaining " << batch.size()
+                                      << " results and retrying\n";
+                    } else {
+                        waiting_for_lock_ = false;
+                        std::cerr << "Collector SQLite commit (" << batch.size() << " results): " << error.what() << '\n';
+                        if (++failures >= 3) break;
+                    }
                 } catch (const std::exception& error) {
+                    waiting_for_lock_ = false;
                     std::cerr << "Collector SQLite commit (" << batch.size() << " results): " << error.what() << '\n';
-                    if (attempt < 2) std::this_thread::sleep_for(250ms);
+                    if (++failures >= 3) break;
                 }
+                std::this_thread::sleep_for(250ms);
             }
             for (size_t i = 0; i < batch.size(); ++i) batch[i].completed(first ? first + static_cast<long long>(i) : 0);
         }
@@ -263,6 +286,7 @@ private:
     std::condition_variable changed_;
     std::deque<Record> pending_;
     bool stopping_ = false;
+    std::atomic_bool waiting_for_lock_{false};
     std::thread thread_;
 };
 
@@ -404,7 +428,9 @@ private:
         const bool active = job.active.load();
         const bool starting_too_long = active && job.state == "connecting" && now_ms() - job.connecting_since >= 20000;
         put(state.get(), "state", str(!active ? "stopped" : job.cancelled ? "stopping" : job.state));
-        put(state.get(), "error", str(starting_too_long ? "启动超时：SDK 尚未完成打开设备或开始采集" : job.error));
+        const bool waiting_for_database = job.pending > 0 && writer_.waiting_for_lock();
+        put(state.get(), "error", str(starting_too_long ? "启动超时：SDK 尚未完成打开设备或开始采集" :
+            waiting_for_database ? "SQLite 正在等待写锁，待写结果已排队" : job.error));
         put(state.get(), "access_blocked", boolean(job.blocked));
         put(state.get(), "frame", job.frame ? num(job.frame) : copy(nullptr));
         put(state.get(), "detection_backend", job.backend.empty() ? copy(nullptr) : str(job.backend));
@@ -418,6 +444,7 @@ private:
         put(state.get(), "db_saved", num(job.saved));
         put(state.get(), "db_errors", num(job.db_errors));
         put(state.get(), "db_pending", num(job.pending));
+        put(state.get(), "db_waiting_for_lock", boolean(waiting_for_database));
         put(state.get(), "actual_fps", job.actual_fps < 0 ? copy(nullptr) : num(job.actual_fps));
         put(state.get(), "actual_detect_fps", job.actual_detect < 0 ? copy(nullptr) : num(job.actual_detect));
         put(state.get(), "actual_output_fps", job.actual_output < 0 ? copy(nullptr) : num(job.actual_output));
@@ -539,7 +566,7 @@ private:
                            }
                        } else {
                            ++job->db_errors;
-                           job->error = "SQLite 保存失败，请查看 collector.log";
+                           job->error = "SQLite 保存失败，请查看对应采集组日志";
                        }
                        job->changed.notify_all();
                    }, batch_id, captured, number(get(get(batch, "settings"), "speed_m_min")) * 1000 / 60,
