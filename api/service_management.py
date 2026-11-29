@@ -24,6 +24,7 @@ from .worker_socket import worker_socket
 class DeploymentSettings(BaseModel):
     layout_id: str
     gpu: str | None = None
+    inherit_gpu: bool = True
     interfaces: list[str] = []
     resume: bool = False
 
@@ -98,9 +99,10 @@ def service_router(root: Path, data: Path, read_group_status, metrics) -> APIRou
             if proc or socket.with_suffix(".systemd").exists():
                 raise HTTPException(409, "请先停止该组进程再修改部署")
             other_groups = {str(number): {"gpu": config.gpu, "interfaces": list(config.interfaces),
-                                          "resume": config.resume}
+                                          "resume": config.resume, "inherit_gpu": config.inherit_gpu}
                             for number, config in groups.items() if number != group}
-            other_groups[str(group)] = {"gpu": settings.gpu, "interfaces": settings.interfaces, "resume": settings.resume}
+            other_groups[str(group)] = {"gpu": settings.gpu, "interfaces": settings.interfaces,
+                                        "resume": settings.resume, "inherit_gpu": settings.inherit_gpu}
             try:
                 config = parse_groups(other_groups)[group]
             except ValueError as exc:

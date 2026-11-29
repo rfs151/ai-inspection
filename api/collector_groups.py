@@ -11,7 +11,7 @@ class CollectorGroup:
     gpu: str | None = None
     interfaces: tuple[str, ...] = ()
     resume: bool = False
-    inherit_gpu: bool = False
+    inherit_gpu: bool = True
 
 
 def load_groups(data: Path, env=None) -> dict[int, CollectorGroup]:
@@ -33,9 +33,10 @@ def parse_groups(config):
         group = int(key)
         if not 1 <= group <= 99 or str(group) != key or not isinstance(value, dict):
             raise ValueError("组号须为 1–99")
-        if value.keys() - {"gpu", "interfaces", "resume"}:
+        if value.keys() - {"gpu", "interfaces", "resume", "inherit_gpu"}:
             raise ValueError(f"组 {group} 存在未知配置项")
         gpu, interfaces, resume = value.get("gpu"), value.get("interfaces", []), value.get("resume", False)
+        inherit_gpu = value.get("inherit_gpu", True)
         if gpu is not None and (not isinstance(gpu, str) or not re.fullmatch(
                 r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", gpu)):
             raise ValueError(f"组 {group} 的 gpu 须为 GPU UUID 或 null（CPU）")
@@ -45,12 +46,14 @@ def parse_groups(config):
             raise ValueError(f"组 {group} 的 interfaces 须为互不重复的采集卡接口标识")
         if type(resume) is not bool:
             raise ValueError(f"组 {group} 的 resume 须为布尔值")
+        if type(inherit_gpu) is not bool:
+            raise ValueError(f"组 {group} 的 inherit_gpu 须为布尔值")
         if (gpu and gpu.lower() in assigned_gpus) or assigned_interfaces.intersection(interfaces):
             raise ValueError(f"组 {group} 的 GPU 或采集卡接口重复分配")
         if gpu:
             assigned_gpus.add(gpu.lower())
         assigned_interfaces.update(interfaces)
-        groups[group] = CollectorGroup(gpu, tuple(interfaces), resume)
+        groups[group] = CollectorGroup(gpu, tuple(interfaces), resume, inherit_gpu)
     if not groups:
         raise ValueError("至少配置一个采集组")
     return dict(sorted(groups.items()))
