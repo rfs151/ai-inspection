@@ -190,7 +190,8 @@ a { color: #9bcfff }
     <div id="camera-reference-panel">
       <div class="row">
         <input type="file" id="reference-file" accept="image/*" hidden>
-        <button type="button" id="upload-reference">上传参考图</button><span id="reference-status">未设置参考图</span>
+        <button type="button" id="upload-reference">上传参考图</button>
+        <button type="button" id="edit-capture-reference" hidden>采集参考帧</button><span id="reference-status">未设置参考图</span>
         <a id="edit-reference-preview" hidden>预览</a>
         <a id="edit-reference-download" download hidden>下载</a>
       </div>
@@ -273,7 +274,7 @@ a { color: #9bcfff }
     <p id="camera-reference-status" role="status"></p>
     <img id="camera-reference-preview" alt="采集到的参考图" hidden>
     <div class="row">
-      <button type="button" id="camera-reference-save" disabled>确认良品并保存</button>
+      <button type="button" id="camera-reference-save" disabled>作为参考图</button>
       <button type="button" id="camera-reference-cancel">取消</button>
     </div>
   </dialog>
@@ -798,6 +799,7 @@ function modeFields() {
   byId('simulation-source-row').hidden = !showSimulationSource;
   byId('simulation-source').disabled = !showSimulationSource;
   showCameraImagePanel();
+  byId('edit-capture-reference').hidden = simulated || !cameraDialogTarget || cameraDialogTarget.mode === 'virtual_line';
   cameraForm.querySelectorAll('[data-area]').forEach(label => {
     label.hidden = line;
     label.querySelector('input').disabled = line;
@@ -1513,20 +1515,28 @@ on('reference-file', 'change', async event => {
   const button = byId('upload-reference');
   button.disabled = true;
   try {
-    const result = await api('/api/references', {method:'POST', body:file,
-      headers:{'X-Reference-Filename':encodeURIComponent(file.name)}});
-    if (version !== cameraDialogVersion || !cameraDialog.open || byId('camera-reference-panel').hidden) return;
-    const fitted = await fitCameraReference(result.reference, result.width == null ? null : result);
-    if (fitted && version === cameraDialogVersion && cameraDialog.open && !byId('camera-reference-panel').hidden) {
-      setReference(fitted.reference, fitted);
-      showReferenceInfo(fitted, true);
-    }
+    await selectEditorReference(file, file.name, version);
   } catch (error) {
     if (version === cameraDialogVersion && cameraDialog.open) cameraDialogNotice(error.message);
   } finally {
     if (version === cameraDialogVersion) button.disabled = false;
   }
 });
+async function selectEditorReference(file, filename, version) {
+  const current = () => version === cameraDialogVersion && cameraDialog.open &&
+    !byId('camera-reference-panel').hidden;
+  if (!current()) return false;
+  const result = await api('/api/references', {method:'POST', body:file,
+    headers:{'X-Reference-Filename':encodeURIComponent(filename)}});
+  if (!current()) return false;
+  const fitted = await fitCameraReference(result.reference, result.width == null ? null : result);
+  if (!fitted || !current()) return false;
+  setReference(fitted.reference, fitted);
+  showReferenceInfo(fitted, true);
+  return true;
+}
+
+on('edit-capture-reference', 'click', () => captureCameraReference(cameraDialogTarget, cameraDialogVersion));
 on('replay', 'submit', async () => {
   const file = byId('replay-file').files[0];
   if (!file) throw new Error('请先选择待检图片');
@@ -2238,7 +2248,7 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
       inject.dataset.injectionCamera = c.id;
     }
     if (c.recipe.damage || c.recipe.color_stain) {
-      const capture = button(actions, '采集参考图', () => captureCameraReference(c, layout?.id ?? ''));
+      const capture = button(actions, '采集参考图', () => captureCameraReference(c));
       capture.disabled = c.state !== 'stopped' || c.collector_available === false;
       capture.title = c.recipe.reference ? '已设置参考图，可以重新采集' : '尚未设置参考图';
     }
@@ -2254,6 +2264,7 @@ const referenceCaptureStatus = byId('camera-reference-status');
 const referenceSave = byId('camera-reference-save');
 const referenceCancel = byId('camera-reference-cancel');
 let referenceSample = null;
+let referenceEditorVersion = null;
 let referenceCaptureBusy = false;
 
 function setReferenceCaptureBusy(busy) {
@@ -2262,9 +2273,11 @@ function setReferenceCaptureBusy(busy) {
   referenceCancel.disabled = busy;
 }
 
-async function captureCameraReference(camera, layoutId) {
+async function captureCameraReference(camera, editorVersion = null) {
   if (referenceDialog.open) return;
   referenceSample = null;
+  referenceEditorVersion = editorVersion;
+  referenceSave.textContent = editorVersion === null ? '确认良品并保存' : '作为参考图';
   referencePreview.hidden = true;
   referencePreview.removeAttribute('src');
   byId('camera-reference-title').textContent = '采集参考图 · ' + camera.name;
@@ -2272,8 +2285,7 @@ async function captureCameraReference(camera, layoutId) {
   setReferenceCaptureBusy(true);
   referenceDialog.showModal();
   try {
-    const path = '/api/reference-captures/' + encodeURIComponent(camera.id) +
-      '?layout_id=' + encodeURIComponent(layoutId);
+    const path = '/api/reference-captures/' + encodeURIComponent(camera.id);
     referenceSample = await api(path, {method:'POST', signal:AbortSignal.timeout(25000)});
     referencePreview.src = referenceSample.preview;
     referenceCaptureStatus.textContent = '正在加载 ' + resolution(referenceSample.width, referenceSample.height) + ' 的预览…';
@@ -2290,7 +2302,8 @@ referencePreview.addEventListener('load', () => {
   if (!referenceSample || !referenceDialog.open) return;
   referencePreview.hidden = false;
   referenceCaptureStatus.textContent = resolution(referenceSample.width, referenceSample.height) +
-    '。确认纸面完整、没有缺陷后再保存。';
+    (referenceEditorVersion === null ? '。确认纸面完整、没有缺陷后再保存。' :
+      ' · PNG。采集成功，是否将此帧作为参考图？');
   referenceSave.disabled = referenceCaptureBusy;
 });
 referencePreview.addEventListener('error', () => {
@@ -2311,11 +2324,19 @@ on('camera-reference-save', 'click', async () => {
   if (!referenceSample || referenceCaptureBusy || referencePreview.hidden) return;
   setReferenceCaptureBusy(true);
   try {
-    await api(referenceSample.preview + '/save', {method:'POST'});
-    referenceSample = null;
-    referenceDialog.close();
-    notice('良品参考图已保存，下次启动该相机时生效。');
-    await refreshMvsCell();
+    if (referenceEditorVersion === null) {
+      await api(referenceSample.preview + '/save', {method:'POST'});
+      referenceSample = null;
+      referenceDialog.close();
+      notice('良品参考图已保存，下次启动该相机时生效。');
+      await refreshMvsCell();
+      return;
+    }
+    const response = await fetch(referenceSample.preview, {cache:'no-store', signal:AbortSignal.timeout(25000)});
+    if (!response.ok) throw new Error('读取采集帧失败，请重新采集。');
+    if (await selectEditorReference(await response.blob(), '相机参考帧.png', referenceEditorVersion)) {
+      referenceDialog.close();
+    }
   } catch (error) {
     if (referenceDialog.open) referenceCaptureStatus.textContent = error.message;
     else notice(error.message);

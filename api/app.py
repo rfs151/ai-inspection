@@ -1985,14 +1985,17 @@ def require_camera_stopped(camera_id, group):
 
 
 @app.post("/api/reference-captures/{camera_id}")
-def capture_reference(camera_id: str, layout_id: str = ""):
+def capture_reference(camera_id: str, layout_id: str | None = None):
     with camera_action_lock:
         refresh_engine_state()
         with jobs_lock, closing(connect_db()) as db:
             row = camera_row(camera_id, db)
             layout = load_layout(db)
-            if (layout["id"] if layout else "") != layout_id or (layout and camera_id not in layout["cameras"]):
-                raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
+            active_layout_id = layout["id"] if layout else ""
+            if ((layout_id is not None and active_layout_id != layout_id)
+                    or (layout and camera_id not in layout["cameras"])):
+                raise HTTPException(409, "当前布局已变化，请确认相机属于当前布局")
+            layout_id = active_layout_id
             raw = CameraConfig.parse_raw(row["config"])
             if raw.mode == "virtual_line":
                 raise HTTPException(422, "只有 MVS 相机支持从设备采集参考图")
