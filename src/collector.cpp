@@ -313,6 +313,7 @@ struct Job {
     std::map<std::string, double> loss_counts;
     long long frame = 0, saved = 0, db_errors = 0, pending = 0;
     long long connecting_since = now_ms();
+    Json warmup = own(cJSON_CreateNull());
     int width = 0, height = 0;
     double actual_fps = -1, actual_detect = -1, actual_output = -1;
     std::string backend;
@@ -444,6 +445,7 @@ private:
         put(state.get(), "db_saved", num(job.saved));
         put(state.get(), "db_errors", num(job.db_errors));
         put(state.get(), "db_pending", num(job.pending));
+        put(state.get(), "warmup", copy(job.warmup.get()));
         put(state.get(), "db_waiting_for_lock", boolean(waiting_for_database));
         put(state.get(), "actual_fps", job.actual_fps < 0 ? copy(nullptr) : num(job.actual_fps));
         put(state.get(), "actual_detect_fps", job.actual_detect < 0 ? copy(nullptr) : num(job.actual_detect));
@@ -591,6 +593,7 @@ private:
                 job->run = run;
                 job->state = "connecting";
                 job->connecting_since = now_ms();
+                job->warmup = own(cJSON_CreateNull());
                 job->frame = 0;
                 job->width = job->height = 0;
                 job->metrics = object();
@@ -675,6 +678,11 @@ private:
                         std::lock_guard lock(job->mutex);
                         if (event == "threads") job->threads = copy(get(message.get(), "counts"));
                         else {
+                            if (const auto* frames = get(message.get(), "warmup_frames")) {
+                                job->warmup = object();
+                                put(job->warmup.get(), "frames", copy(frames));
+                                put(job->warmup.get(), "elapsed_ms", copy(get(message.get(), "warmup_ms")));
+                            }
                             job->state = job->trigger ? "waiting_trigger" : "capturing";
                             job->error.clear();
                         }

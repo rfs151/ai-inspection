@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -562,7 +563,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
 }
 
 static void inspect(Inspection& result, const cv::Mat& image, const Recipe& recipe,
-                    const cv::Mat& tissue_roi = {}) {
+                    const cv::Mat& tissue_roi = {}, bool warmup = false) {
     const auto start = Clock::now();
     result.used_cuda = false;
     result.used_fast_blackhat = false;
@@ -576,8 +577,8 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     const bool profile = engine_context ? engine_context->options.profile.value_or(default_profile) : default_profile;
     if (profile) {
         thread_local bool first_frame = true;
-        result.timing.emplace().first_frame = first_frame;
-        first_frame = false;
+        result.timing.emplace().first_frame = !warmup && first_frame;
+        if (!warmup) first_frame = false;
     }
 #ifdef WITH_OPENCV_CUDA
     static const bool default_profile_labels = [] {
@@ -600,6 +601,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
             gpu.begin_profile(profile, profile_labels);
             try {
                 inspect_frame(result, image, recipe, tissue_roi, &gpu);
+                if (warmup) gpu.drain();
                 if (result.timing) {
                     auto& timing = *result.timing;
                     gpu.read_profile(timing.cuda, timing.labels ? &*timing.labels : nullptr);
@@ -614,6 +616,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         } catch (const CudaFrameFallback& fallback) {
             result.cuda_fallback = fallback.reason;
         } catch (const cv::Exception& error) {
+            if (warmup) throw;
             enabled = false;
             result.cuda_fallback = "opencv_error";
             std::cerr << "OpenCV CUDA failed; using CPU for this detector: " << error.what() << '\n';
@@ -622,7 +625,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
 #else
     if (cuda_requested()) result.cuda_fallback = "not_built";
 #endif
-    if (!result.used_cuda) {
+    if (!result.used_cuda && !warmup) {
         result.defects.clear();
         result.evidence_omitted = 0;
         inspect_frame(result, image, recipe, tissue_roi, nullptr);
@@ -809,10 +812,15 @@ private:
 class Pipeline {
 public:
     Pipeline(const Recipe& recipe, const fs::path& destination, Fov fov, cv::Mat mask = {}, Placement placement = {},
-             int detect_delay = 0, int write_delay = 0, int detectors = 1, int writers = 1)
+             int detect_delay = 0, int write_delay = 0, int detectors = 1, int writers = 1, cv::Mat warmup = {})
         : recipe_(recipe), destination_(destination), mask_(std::move(mask)), fov_(fov), placement_(placement),
-          detect_delay_(detect_delay), write_delay_(write_delay) {
+          detect_delay_(detect_delay), write_delay_(write_delay), warmup_image_(std::move(warmup)) {
         resize(detectors, writers);
+        if (!warmup_image_.empty()) {
+            std::unique_lock lock(warmup_mutex_);
+            warmup_done_.wait(lock, [&] { return warmed_threads_ == detectors; });
+            warmup_image_.release();
+        }
     }
 
     ~Pipeline() {
@@ -833,9 +841,23 @@ public:
         });
         detectors_.resize(detectors, [this](size_t, const auto& retiring) {
             EngineContextScope scope(context_);
+            // Copy under the lock so a later resize never observes a partial release.
+            cv::Mat warmup;
+            {
+                std::lock_guard lock(warmup_mutex_);
+                warmup = warmup_image_;
+            }
+            if (!warmup.empty()) {
+                warm_detector(warmup);
+                std::lock_guard lock(warmup_mutex_);
+                ++warmed_threads_;
+                warmup_done_.notify_one();
+            }
             detect_frames(retiring.get());
         });
     }
+
+    int warmed_frames() const { return warmed_frames_.load(); }
 
     PipelineCounters counters;
 
@@ -857,6 +879,29 @@ public:
 
 private:
     EngineContext* context_ = engine_context;
+    void warm_detector(const cv::Mat& image) {
+        try {
+            auto warm_recipe = recipe_;
+            if (warm_recipe.has('s') && warm_recipe.color_reference.empty())
+                ::set_color_reference(warm_recipe, image);
+            for (int frame = 0; frame < 8 && !engine_stopping(); ++frame) {
+                Inspection scratch;
+                scratch.size = image.size();
+                scratch.fov = fov_;
+                scratch.placement = placement_;
+                inspect(scratch, image, warm_recipe, mask_, true);
+                if (!scratch.used_cuda) {
+                    std::cerr << "CUDA warmup unavailable: "
+                              << (scratch.cuda_fallback ? scratch.cuda_fallback : "no CUDA path") << '\n';
+                    break;
+                }
+                ++warmed_frames_;
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "CUDA warmup failed: " << error.what() << '\n';
+        }
+    }
+
     class Timings {
     public:
         void add(Clock::time_point start) {
@@ -989,6 +1034,11 @@ private:
     std::atomic_bool writer_failed_{false};
     int detect_delay_, write_delay_;
     Timings detect_times_, write_times_;
+    cv::Mat warmup_image_;
+    std::mutex warmup_mutex_;
+    std::condition_variable warmup_done_;
+    int warmed_threads_ = 0;
+    std::atomic_int warmed_frames_{0};
     Workers writers_, detectors_;
 };
 
@@ -1441,6 +1491,27 @@ static void configure_scan(void* handle, const CameraScan& scan) {
         check(MV_CC_SetIntValueEx(handle, "AcquisitionLineRate", scan.rate), "Set internal line rate");
 }
 
+#ifdef WITH_OPENCV_CUDA
+static cv::Mat camera_warmup_image(void* handle) {
+    MVCC_INTVALUE_EX width{}, height{};
+    MVCC_ENUMVALUE pixel{};
+    if (MV_CC_GetIntValueEx(handle, "Width", &width) != MV_OK ||
+        MV_CC_GetIntValueEx(handle, "Height", &height) != MV_OK ||
+        MV_CC_GetEnumValue(handle, "PixelFormat", &pixel) != MV_OK ||
+        !width.nCurValue || !height.nCurValue || width.nCurValue > 40000000 / height.nCurValue)
+        return {};
+    const int width_px = static_cast<int>(width.nCurValue);
+    const int height_px = static_cast<int>(height.nCurValue);
+    const bool mono = pixel.nCurValue == PixelType_Gvsp_Mono8;
+    cv::Mat image(height_px, width_px, mono ? CV_8UC1 : CV_8UC3, cv::Scalar::all(200));
+    cv::circle(image, {width_px / 4, height_px / 4}, 2, cv::Scalar::all(24), cv::FILLED);
+    cv::line(image, {width_px / 2, height_px / 3}, {width_px / 2, height_px / 2}, cv::Scalar::all(24), 2);
+    cv::circle(image, {width_px * 3 / 4, height_px / 2}, 4, cv::Scalar::all(255), cv::FILLED);
+    return image;
+}
+
+#endif
+
 static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {},
                     const std::atomic_bool* cancelled = nullptr) {
     const std::string mode = args[0], serial = args[1], address = args[2], interface = args[3];
@@ -1506,11 +1577,19 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         check(MV_CC_SetBoolValue(camera.handle, "AcquisitionFrameRateEnable", true), "Enable camera frame rate");
         check(MV_CC_SetFloatValue(camera.handle, "AcquisitionFrameRate", fps), "Set camera frame rate");
     }
-    check(MV_CC_StartGrabbing(camera.handle), "Start camera capture");
-    camera.grabbing = true;
     const bool virtual_device = is_virtual_gige(*selected);
+    cv::Mat warmup;
+#ifdef WITH_OPENCV_CUDA
+    if (cuda_requested()) {
+        try {
+            warmup = camera_warmup_image(camera.handle);
+            if (warmup.empty()) std::cerr << "CUDA warmup skipped: camera dimensions or pixel format unavailable\n";
+        } catch (const cv::Exception& error) {
+            std::cerr << "CUDA warmup image unavailable: " << error.what() << '\n';
+        }
+    }
+#endif
     opening.unlock();
-    send_result("{\"event\":\"ready\"}");
     auto capture_recipe = recipe;
     const bool render_tissue = virtual_device && scan.mode == "area";
     std::optional<TissueRoll> tissue;
@@ -1523,12 +1602,26 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     // still run their capture, detection and writing on separate threads.
     if (cancelled && cuda_requested()) detectors = 1;
 #endif
-    Pipeline pipeline(capture_recipe, output, scan.fov, {}, scan.placement, 0, 0, detectors, scan.writers);
+    const auto warmup_started = Clock::now();
+    Pipeline pipeline(capture_recipe, output, scan.fov, {}, scan.placement, 0, 0, detectors, scan.writers,
+                      std::move(warmup));
     // Release the SDK connection before draining queued detections and evidence.
     struct CloseBeforeDrain {
         Camera& camera;
         ~CloseBeforeDrain() { camera.close(); }
     } close_before_drain{camera};
+    if (stopping()) return;
+    const auto warmup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - warmup_started).count();
+    int start_status;
+    {
+        std::lock_guard lock(open_mutex);
+        if (stopping()) return;
+        start_status = MV_CC_StartGrabbing(camera.handle);
+    }
+    check(start_status, "Start camera capture");
+    camera.grabbing = true;
+    send_result("{\"event\":\"ready\",\"warmup_frames\":" + std::to_string(pipeline.warmed_frames()) +
+                ",\"warmup_ms\":" + std::to_string(warmup_ms) + "}");
     send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(detectors) + "," +
                 std::to_string(scan.writers) + "]}");
     unsigned long index = 0;
