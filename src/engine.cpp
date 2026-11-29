@@ -1799,6 +1799,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     check(MV_CC_OpenDevice(camera.handle, MV_ACCESS_Exclusive), "Open camera");
     camera.open = true;
     configure_scan(camera.handle, scan);
+    const bool virtual_device = is_virtual_gige(*selected);
     if (pixel != "Auto") check(MV_CC_SetEnumValueByString(camera.handle, "PixelFormat", pixel.c_str()), "Set pixel format");
     if (exposure > 0) {
         check(MV_CC_SetEnumValueByString(camera.handle, "ExposureAuto", "Off"), "Disable auto exposure");
@@ -1809,10 +1810,20 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         check(MV_CC_SetFloatValue(camera.handle, "Gain", gain), "Set gain");
     }
     if (fps > 0 && scan.mode == "area") {
-        check(MV_CC_SetBoolValue(camera.handle, "AcquisitionFrameRateEnable", true), "Enable camera frame rate");
-        check(MV_CC_SetFloatValue(camera.handle, "AcquisitionFrameRate", fps), "Set camera frame rate");
+        bool frame_rate_enabled = false;
+        const int frame_rate_status = MV_CC_GetBoolValue(camera.handle, "AcquisitionFrameRateEnable",
+                                                          &frame_rate_enabled);
+        if (frame_rate_status == MV_OK) {
+            int set_status = frame_rate_enabled ? MV_OK :
+                MV_CC_SetBoolValue(camera.handle, "AcquisitionFrameRateEnable", true);
+            if (set_status == MV_OK)
+                set_status = MV_CC_SetFloatValue(camera.handle, "AcquisitionFrameRate", fps);
+            if (set_status != MV_OK && !virtual_device)
+                check(set_status, "Set camera frame rate");
+        } else if (!virtual_device) {
+            check(frame_rate_status, "Read camera frame rate capability");
+        }
     }
-    const bool virtual_device = is_virtual_gige(*selected);
     auto dimension = [&](const char* name, int configured) {
         if (configured > 0) return int64_t(configured);
         MVCC_INTVALUE_EX value{};
