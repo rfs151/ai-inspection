@@ -625,7 +625,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
 #else
     if (cuda_requested()) result.cuda_fallback = "not_built";
 #endif
-    if (!result.used_cuda && !warmup) {
+    if (!result.used_cuda && (!warmup || !cuda_requested())) {
         result.defects.clear();
         result.evidence_omitted = 0;
         inspect_frame(result, image, recipe, tissue_roi, nullptr);
@@ -881,16 +881,17 @@ private:
     EngineContext* context_ = engine_context;
     void warm_detector(const cv::Mat& image) {
         try {
+            const bool gpu = cuda_requested();
             auto warm_recipe = recipe_;
             if (warm_recipe.has('s') && warm_recipe.color_reference.empty())
                 ::set_color_reference(warm_recipe, image);
-            for (int frame = 0; frame < 8 && !engine_stopping(); ++frame) {
+            for (int frame = 0; frame < (gpu ? 8 : 1) && !engine_stopping(); ++frame) {
                 Inspection scratch;
                 scratch.size = image.size();
                 scratch.fov = fov_;
                 scratch.placement = placement_;
                 inspect(scratch, image, warm_recipe, mask_, true);
-                if (!scratch.used_cuda) {
+                if (gpu && !scratch.used_cuda) {
                     std::cerr << "CUDA warmup unavailable: "
                               << (scratch.cuda_fallback ? scratch.cuda_fallback : "no CUDA path") << '\n';
                     break;
@@ -898,7 +899,7 @@ private:
                 ++warmed_frames_;
             }
         } catch (const std::exception& error) {
-            std::cerr << "CUDA warmup failed: " << error.what() << '\n';
+            std::cerr << "Detection warmup failed: " << error.what() << '\n';
         }
     }
 
@@ -1493,7 +1494,6 @@ static void configure_scan(void* handle, const CameraScan& scan) {
         check(MV_CC_SetIntValueEx(handle, "AcquisitionLineRate", scan.rate), "Set internal line rate");
 }
 
-#ifdef WITH_OPENCV_CUDA
 static cv::Mat camera_warmup_image(void* handle) {
     MVCC_INTVALUE_EX width{}, height{};
     MVCC_ENUMVALUE pixel{};
@@ -1511,8 +1511,6 @@ static cv::Mat camera_warmup_image(void* handle) {
     cv::circle(image, {width_px * 3 / 4, height_px / 2}, 4, cv::Scalar::all(255), cv::FILLED);
     return image;
 }
-
-#endif
 
 static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {},
                     const std::atomic_bool* cancelled = nullptr) {
@@ -1582,15 +1580,20 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     const bool virtual_device = is_virtual_gige(*selected);
     cv::Mat warmup;
 #ifdef WITH_OPENCV_CUDA
-    if (cuda_requested()) {
+    const bool gpu_mode = cuda_requested();
+    const bool default_warmup = gpu_mode;
+#else
+    const bool default_warmup = false;
+#endif
+    const bool use_warmup = engine_context ? engine_context->options.warmup.value_or(default_warmup) : default_warmup;
+    if (use_warmup) {
         try {
             warmup = camera_warmup_image(camera.handle);
-            if (warmup.empty()) std::cerr << "CUDA warmup skipped: camera dimensions or pixel format unavailable\n";
+            if (warmup.empty()) std::cerr << "Detection warmup skipped: camera dimensions or pixel format unavailable\n";
         } catch (const cv::Exception& error) {
-            std::cerr << "CUDA warmup image unavailable: " << error.what() << '\n';
+            std::cerr << "Detection warmup image unavailable: " << error.what() << '\n';
         }
     }
-#endif
     opening.unlock();
     auto capture_recipe = recipe;
     const bool render_tissue = virtual_device && scan.mode == "area";
@@ -1602,7 +1605,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
 #ifdef WITH_OPENCV_CUDA
     // A grouped camera owns one detector and one CUDA stream. Other cameras
     // still run their capture, detection and writing on separate threads.
-    if (cancelled && cuda_requested()) detectors = 1;
+    if (cancelled && gpu_mode) detectors = 1;
 #endif
     const auto warmup_started = Clock::now();
     Pipeline pipeline(capture_recipe, output, scan.fov, {}, scan.placement, 0, 0, detectors, scan.writers,

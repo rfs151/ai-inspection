@@ -9,6 +9,7 @@
 
 struct DetectionOptions {
     std::optional<bool> cpu_fast_blackhat, fast_blackhat, batch_ccl, profile, profile_ccl;
+    std::optional<bool> warmup;
 };
 
 struct PipelineLimits {

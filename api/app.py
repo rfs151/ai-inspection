@@ -146,6 +146,11 @@ class CollectorProfile(BaseModel):
     batch_ccl: bool = False
     profile: bool = False
     profile_ccl: bool = False
+    warmup: bool = False
+
+
+class GpuCollectorProfile(CollectorProfile):
+    warmup: bool = True
 
 
 class CameraBuffers(BaseModel):
@@ -157,7 +162,7 @@ class CameraBuffers(BaseModel):
 class CollectorSettings(BaseModel):
     detection_backend: Literal["cpu", "gpu"] = "cpu"
     cpu: CollectorProfile = Field(default_factory=CollectorProfile)
-    gpu: CollectorProfile = Field(default_factory=CollectorProfile)
+    gpu: GpuCollectorProfile = Field(default_factory=GpuCollectorProfile)
     camera_buffers: dict[str, CameraBuffers] | None = None
 
 
@@ -533,7 +538,7 @@ class CameraRun:
             job["cuda"] = int(self.collection.detection_backend == "gpu")
             job["detection_options"] = {
                 name: getattr(self.collection, name) for name in (
-                    "cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "profile", "profile_ccl")
+                    "cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "profile", "profile_ccl", "warmup")
             }
             job["collection_settings"] = self.collection.dict()
         self.update(collector_rpc("start", group=self.group, job=job))
@@ -562,6 +567,7 @@ group_errors = {}
 group_pids = {}
 group_supports_job_options = {}
 group_supports_pipeline_limits = {}
+group_supports_warmup_options = {}
 demo_workers = []
 jobs_lock = threading.Lock()
 camera_action_lock = threading.Lock()
@@ -602,11 +608,13 @@ def refresh_engine_state():
         group_pids.clear()
         group_supports_job_options.clear()
         group_supports_pipeline_limits.clear()
+        group_supports_warmup_options.clear()
         for group, (state, error) in zip(groups, snapshots):
             group_errors[group] = error
             group_pids[group] = state.get("pid") if state else None
             group_supports_job_options[group] = bool(state and state.get("job_detection_options"))
             group_supports_pipeline_limits[group] = bool(state and state.get("job_pipeline_limits"))
+            group_supports_warmup_options[group] = bool(state and state.get("job_warmup_options"))
             if not state:
                 continue
             for job in state["jobs"]:
@@ -1381,12 +1389,13 @@ def legacy_collector_settings(db):
     baseline.profile = os.getenv("INSPECTION_PROFILE") == "1"
     baseline.cpu_fast_blackhat = os.getenv("INSPECTION_CPU_FAST_BLACKHAT", "1") == "1"
     return CollectorSettings(detection_backend=legacy.detection_backend, cpu=baseline,
-                             gpu=baseline.copy(update={
+                             gpu=GpuCollectorProfile(**(baseline.dict() | {
                                  "detect_threads": 1,
+                                 "warmup": True,
                                  "fast_blackhat": os.getenv("INSPECTION_FAST_BLACKHAT") == "1",
                                  "batch_ccl": os.getenv("INSPECTION_BATCH_CCL") == "1",
                                  "profile_ccl": os.getenv("INSPECTION_PROFILE_CCL") == "1",
-                             }))
+                             })))
 
 
 def mvs_settings(db, group=DEFAULT_GROUP):
@@ -1503,6 +1512,9 @@ def launch_camera(row, config, batch=None, layout=None, collection=None):
             buffers = (collector_settings(db, group).camera_buffers or {}).get(row["id"])
     if buffers is not None and buffers != CameraBuffers() and group_supports_pipeline_limits.get(group) is False:
         raise HTTPException(409, f"采集组 {group} 的 C++ 版本尚不支持自定义队列容量，请部署新版")
+    if (batch and collection is not None and collection.warmup != (collection.detection_backend == "gpu")
+            and group_supports_warmup_options.get(group) is False):
+        raise HTTPException(409, f"采集组 {group} 的 C++ 版本尚不支持预热开关，请部署新版")
     run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch,
                     camera_number=row["camera_number"], group=group, collection=collection, buffers=buffers)
     run.start()

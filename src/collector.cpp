@@ -481,6 +481,7 @@ private:
         put(result.get(), "pid", num(getpid()));
         put(result.get(), "job_detection_options", boolean(true));
         put(result.get(), "job_pipeline_limits", boolean(true));
+        put(result.get(), "job_warmup_options", boolean(true));
         auto jobs = array();
         for (auto& entry : jobs_) push(jobs.get(), snapshot(*entry.second));
         put(result.get(), "jobs", std::move(jobs));
@@ -644,7 +645,7 @@ private:
                     return std::nullopt;
                 };
                 context.options = {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("batch_ccl"),
-                                   flag("profile"), flag("profile_ccl")};
+                                   flag("profile"), flag("profile_ccl"), flag("warmup")};
                 context.cancelled = &job->cancelled;
                 context.take_command = [job](std::string& command, bool blocking) {
                     std::unique_lock lock(job->mutex);

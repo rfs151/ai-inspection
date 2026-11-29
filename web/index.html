@@ -284,6 +284,7 @@ a { color: #9bcfff }
       </div>
       <div class="row">
         <label><input name="cpu_cpu_fast_blackhat" type="checkbox">启用 CPU 快速黑帽</label>
+        <label><input name="cpu_warmup" type="checkbox">启动前预热</label>
         <label><input name="cpu_profile" type="checkbox">逐帧分段计时</label>
       </div>
     </fieldset>
@@ -297,6 +298,7 @@ a { color: #9bcfff }
       </div>
       <div class="row">
         <label><input name="gpu_cpu_fast_blackhat" type="checkbox">CPU 回退时启用快速黑帽</label>
+        <label><input name="gpu_warmup" type="checkbox" checked>启动前预热</label>
         <label><input name="gpu_profile" type="checkbox">逐帧分段计时</label>
         <label><input name="gpu_fast_blackhat" type="checkbox">CUDA 快速黑帽（实验）</label>
         <label><input name="gpu_batch_ccl" type="checkbox">合并连通域同步（实验）</label>
