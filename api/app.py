@@ -14,15 +14,18 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import threading
 import time
 from typing import Literal
+from urllib.parse import unquote
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, conint
+from starlette.background import BackgroundTask
 
 from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, selected_layout
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
@@ -40,6 +43,7 @@ os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 LOG = logging.getLogger(__name__)
 TISSUE_SAMPLE = ROOT / "samples" / "white-tissue.png"
+SAMPLE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".pgm", ".ppm", ".pbm"}
 DEFECT_TYPES = {"black_spot": "b", "hair": "h", "damage": "d", "color_stain": "s"}
 PIXEL_FORMATS = Literal["Auto", "Mono8", "BayerRG8", "BayerBG8", "BayerGR8", "BayerGB8",
                         "RGB8", "BGR8", "RGB8Packed", "BGR8Packed"]
@@ -184,6 +188,12 @@ class WorkcellSpeed(BaseModel):
     speed_m_min: float = Field(gt=0, le=300)
 
 
+class ReferenceAdaptation(BaseModel):
+    width: int = Field(default=0, ge=0, le=32768)
+    height: int = Field(default=0, ge=0, le=32768)
+    color: Literal["auto", "mono", "color"] = "auto"
+
+
 @dataclass(frozen=True)
 class MvsBatch:
     id: str
@@ -203,6 +213,8 @@ class CameraConfig(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     mode: Literal["gige", "card", "virtual_line"]
     mvs_demo_slot: int | None = Field(default=None, ge=1, le=3)
+    simulation_source: Literal["reference", "white_tissue"] = "reference"
+    simulation_sample: str = Field(default=TISSUE_SAMPLE.name, min_length=1, max_length=255)
     area_width: int = Field(default=0, ge=0, le=32768)
     area_height: int = Field(default=0, ge=0, le=32768)
     line_width: int = Field(default=1024, ge=128, le=4096)
@@ -290,6 +302,12 @@ def initialize():
             CREATE TABLE IF NOT EXISTS detection_thresholds (
                 id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS reference_captures (
+                id TEXT PRIMARY KEY, camera_id TEXT NOT NULL, revision INTEGER NOT NULL, layout_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS reference_files (
+                id TEXT PRIMARY KEY, original_name TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS evidence_cleanup (
                 run_id TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(run_id, name)
             );
@@ -329,12 +347,15 @@ def detection_thresholds(db):
     return DetectionThresholds.parse_raw(row["config"])
 
 
-def recipe_args(recipe, virtual=False):
+def recipe_args(recipe, virtual=False, *, use_reference=False, simulate_from_reference=False):
     enabled = "".join(code for name, code in DEFECT_TYPES.items() if getattr(recipe, name))
     if not enabled:
         raise HTTPException(422, "至少启用一种缺陷检测")
     reference = ""
-    if (recipe.damage or recipe.color_stain) and (recipe.reference or not virtual):
+    if simulate_from_reference and not recipe.reference:
+        raise HTTPException(422, "MVS 虚拟相机需要先保存良品参考图，再启动模拟检测")
+    if ((recipe.damage or recipe.color_stain) and (recipe.reference or not virtual)
+            or (use_reference or simulate_from_reference) and recipe.reference):
         if not re.fullmatch(r"[0-9a-f]{32}", recipe.reference):
             raise HTTPException(422, "破损或异色检测需要上传同尺寸良品参考图")
         path = DATA / "references" / recipe.reference
@@ -449,6 +470,36 @@ def validate_detection_backend(settings, group):
         raise HTTPException(422, "当前检测引擎没有可用的 OpenCV CUDA 设备，请使用 CUDA 版引擎或选择 CPU")
 
 
+def uses_sample_image(config):
+    return bool(config.mvs_demo_slot and config.scan_type == "area" and config.simulation_source == "white_tissue")
+
+
+def is_simulation_sample(path):
+    return path.suffix.lower() in SAMPLE_IMAGE_SUFFIXES and not path.is_symlink() and path.is_file()
+
+
+def validate_simulation_sample(filename):
+    if filename != Path(filename).name or not is_simulation_sample(TISSUE_SAMPLE.parent / filename):
+        raise HTTPException(422, "所选模拟样例图片不存在或格式不受支持")
+
+
+def hardware_capture_args(config, recipe_options, *, reference_only=False):
+    scan = "line_" + config.line_clock if config.scan_type == "line" else "area"
+    area = scan == "area"
+    mode = "virtual-gige" if config.mvs_demo_slot else config.mode
+    if not reference_only and uses_sample_image(config):
+        mode = "virtual-gige-sample"
+        validate_simulation_sample(config.simulation_sample)
+        recipe_options = [*recipe_options[:-1], config.simulation_sample]
+    fov = [str(value or 0) for value in effective_fov(config)]
+    placement = list(map(str, (config.position_x_mm, config.position_y_mm, config.station_row)))
+    return ["capture", mode, config.serial, config.ip, config.interface, config.pixel_format, "",
+            str(config.fps), str(config.exposure_us), str(config.gain), *recipe_options, scan,
+            str(config.area_width if area else config.line_width),
+            str(config.area_height if area else config.line_height), str(config.line_rate), *fov,
+            *physical_args(config.recipe), *placement, str(int(config.continuous_position and not area))]
+
+
 class CameraRun:
     """Web-side view of a C++ job. It owns no worker or subprocess."""
 
@@ -487,7 +538,11 @@ class CameraRun:
     def start(self):
         cfg = self.config
         virtual = cfg.mode == "virtual_line"
-        args = recipe_args(cfg.recipe, virtual or bool(self.demo) or cfg.mvs_demo_slot is not None)
+        sample = uses_sample_image(cfg) and not self.demo
+        active_recipe = cfg.recipe.copy(update={"reference": ""}) if sample else cfg.recipe
+        args = recipe_args(active_recipe, virtual or bool(self.demo) or sample,
+                           use_reference=not virtual and not self.demo and not sample,
+                           simulate_from_reference=bool(cfg.mvs_demo_slot and cfg.scan_type == "area" and not sample))
         scan = "line_" + cfg.line_clock if cfg.scan_type == "line" else "area"
         fov = [str(value or 0) for value in effective_fov(cfg)]
         placement = list(map(str, (cfg.position_x_mm, cfg.position_y_mm, cfg.station_row)))
@@ -509,12 +564,7 @@ class CameraRun:
                        cfg.line_view, *placement]
             path_index = 5
         else:
-            mode = "virtual-gige" if cfg.mvs_demo_slot else cfg.mode
-            command = ["capture", mode, cfg.serial, cfg.ip, cfg.interface, cfg.pixel_format, "",
-                       str(cfg.fps), str(cfg.exposure_us), str(cfg.gain), *args, scan,
-                       str(cfg.line_width if scan != "area" else cfg.area_width),
-                       str(cfg.line_height if scan != "area" else cfg.area_height), str(cfg.line_rate), *fov, *thresholds,
-                       *placement, str(int(cfg.continuous_position and cfg.scan_type == "line"))]
+            command = hardware_capture_args(cfg, args)
             path_index = 6
             if self.mvs_batch:
                 settings = self.collection or self.mvs_batch.settings
@@ -524,12 +574,14 @@ class CameraRun:
         if self.demo and "sensor_mode" in self.demo[0]:
             command.append(self.demo[0]["sensor_mode"])
         job = {"id": self.camera_id, "name": cfg.name, "revision": self.revision, "config": cfg.dict(),
-               "recipe": cfg.recipe.dict(), "args": command, "path_index": path_index,
+               "recipe": active_recipe.dict(), "args": command, "path_index": path_index,
                "demo": demo_spec, "requested_threads": self.requested_threads,
                "camera_number": self.camera_number, "offset_mm": cfg.position_y_mm,
                "batch": self.mvs_batch.specification() if self.mvs_batch else None,
                "cuda": int(self.mvs_batch.settings.detection_backend == "gpu") if self.mvs_batch else -1,
                "trigger": virtual and cfg.trigger_mode == "On"}
+        if sample:
+            job["recipe"]["simulation_sample"] = cfg.simulation_sample
         layout_id = current_deployment(DATA)[0]
         if layout_id:
             job["layout_id"] = layout_id
@@ -819,6 +871,8 @@ def sync_demo_mvs(settings: DemoConfig):
             fps = min(240, camera["fps"] / height_scale) if not mono and not settings.fps_color else camera["fps"]
             config = CameraConfig(
                 name=f"MVS 虚拟面阵 · {camera['name']}", mode="gige", serial=serial, mvs_demo_slot=slot,
+                simulation_source=previous.simulation_source if previous else "reference",
+                simulation_sample=previous.simulation_sample if previous else TISSUE_SAMPLE.name,
                 area_width=width, area_height=height,
                 pixel_format="Mono8" if mono else next(p for p in device["pixel_formats"] if p != "Mono8"),
                 sensor_mode="mono" if mono else "color", fps=fps,
@@ -826,7 +880,7 @@ def sync_demo_mvs(settings: DemoConfig):
                 station_row=camera["row"], position_x_mm=camera["x_mm"], position_y_mm=camera["offset_mm"],
                 recipe=recipe,
             )
-            validate_camera(config)
+            validate_camera(config, check_reference=bool(config.recipe.reference))
             if previous:
                 if previous.scan_type != config.scan_type:
                     changed_scan_types.append(camera_id)
@@ -952,9 +1006,11 @@ def demo_status(workcell: int | None = None):
             "cameras": cameras, **mapped}
 
 
-def camera_row(camera_id):
-    with closing(connect_db()) as db:
-        row = db.execute("SELECT * FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
+def camera_row(camera_id, db=None):
+    if db is None:
+        with closing(connect_db()) as connection:
+            return camera_row(camera_id, connection)
+    row = db.execute("SELECT * FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "相机不存在")
     return row
@@ -964,6 +1020,8 @@ def public_camera(row, *, include_run_state=True):
     run = runs.get(row["id"]) if include_run_state else None
     config = json.loads(row["config"])
     config.setdefault("scan_type", "area")
+    config.setdefault("simulation_source", "reference")
+    config.setdefault("simulation_sample", TISSUE_SAMPLE.name)
     if config["mode"] == "virtual_line":
         config["scan_type"] = "line"
         config.setdefault("trigger_mode", "Off")
@@ -1039,7 +1097,7 @@ def effective_fov(config):
     return config.fov_width_mm, height
 
 
-def validate_camera(config):
+def validate_camera(config, *, check_reference=True):
     virtual = config.mode == "virtual_line"
     if virtual:
         config.scan_type = "line"
@@ -1057,7 +1115,12 @@ def validate_camera(config):
         raise HTTPException(422, "本工位的彩色配方仅启用异色检测")
     if recipe.color_stain and config.pixel_format == "Mono8" and not virtual:
         raise HTTPException(422, "异色检测需要 Bayer 或 RGB/BGR 彩色图像")
-    recipe_args(recipe, virtual or config.mvs_demo_slot is not None)
+    sample = uses_sample_image(config)
+    if sample:
+        validate_simulation_sample(config.simulation_sample)
+    checked_recipe = recipe if check_reference and not sample else recipe.copy(update={"reference": ""})
+    recipe_args(checked_recipe, virtual or not check_reference or sample,
+                simulate_from_reference=bool(check_reference and config.mvs_demo_slot and config.scan_type == "area" and not sample))
     width, height = effective_fov(config)
     validate_metric(recipe, width, height)
     if (width is None) != (height is None):
@@ -1096,7 +1159,9 @@ def save_camera(config, camera_id=None, revision=None):
             if (previous.mvs_demo_slot and config.mode == previous.mode and config.serial == previous.serial
                     and config.scan_type == previous.scan_type and config.sensor_mode == previous.sensor_mode):
                 config.mvs_demo_slot = previous.mvs_demo_slot
-        validate_camera(config)
+        validate_camera(config, check_reference=bool(config.recipe.reference))
+        if config.recipe.reference and not uses_sample_image(config):
+            validate_camera_reference(config, camera_id)
         for row in records:
             if row["id"] == camera_id:
                 continue
@@ -1488,7 +1553,7 @@ def require_job_options(groups):
             raise HTTPException(409, f"采集组 {group} 的 C++ 版本过旧，请部署新版采集进程")
 
 
-def prepare_camera(row, thresholds, settings=None, layout=None):
+def prepare_camera(row, thresholds, settings=None, layout=None, *, check_reference=True):
     cfg = CameraConfig.parse_raw(row["config"])
     cfg.recipe = cfg.recipe.copy(update=thresholds.dict())
     position = layout_position(layout, row["id"])
@@ -1498,7 +1563,7 @@ def prepare_camera(row, thresholds, settings=None, layout=None):
         raise HTTPException(409, "请先在「设备配置」启用此相机")
     if not ENGINE.is_file():
         raise HTTPException(503, "检测引擎不存在，请先编译")
-    validate_camera(cfg)
+    validate_camera(cfg, check_reference=check_reference)
     if cfg.scan_type == "area" and settings and settings.area_fps_mode == "custom":
         if settings.custom_fps is None:
             raise HTTPException(422, "请输入自定义面阵帧率")
@@ -1877,17 +1942,265 @@ async def write_upload(request, path):
         raise
 
 
+def reference_draft_path(draft_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", draft_id):
+        raise HTTPException(404, "参考图预览不存在")
+    return DATA / "references" / f".draft-{draft_id}.png"
+
+
+def require_camera_stopped(camera_id, group):
+    require_online([group])
+    run = runs.get(camera_id)
+    if run and run.is_active():
+        raise HTTPException(409, "请先停止该相机，再采集或保存参考图")
+
+
+@app.post("/api/reference-captures/{camera_id}")
+def capture_reference(camera_id: str, layout_id: str = ""):
+    with camera_action_lock:
+        refresh_engine_state()
+        with jobs_lock, closing(connect_db()) as db:
+            row = camera_row(camera_id, db)
+            layout = load_layout(db)
+            if (layout["id"] if layout else "") != layout_id or (layout and camera_id not in layout["cameras"]):
+                raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
+            raw = CameraConfig.parse_raw(row["config"])
+            if raw.mode == "virtual_line":
+                raise HTTPException(422, "只有 MVS 相机支持从设备采集参考图")
+            group = camera_group(camera_id, layout, raw)
+            require_camera_stopped(camera_id, group)
+            config = prepare_camera(row, detection_thresholds(db), mvs_settings(db, group), layout, check_reference=False)
+        draft_id = uuid4().hex
+        draft = reference_draft_path(draft_id)
+        with tempfile.TemporaryDirectory(prefix="reference-sample-", dir=DATA / "references") as directory:
+            sample = Path(directory) / "frame.png"
+            # Keep the normal SDK parameter positions. The reference command never uses a detection recipe.
+            args = hardware_capture_args(config, ["", "0", "0", "0", "0", ""], reference_only=True)
+            args[0], args[6] = "capture-reference", str(sample)
+            try:
+                result = engine_command(args, 20, group)
+            except HTTPException as exc:
+                if exc.status_code == 422 and exc.detail == "不支持该引擎命令":
+                    raise HTTPException(409, f"采集组 {group} 的 C++ 版本不支持采集参考图，请更新并重启该组进程") from exc
+                raise
+            expected = (config.area_width, config.area_height) if config.scan_type == "area" else (
+                config.line_width, config.line_height)
+            if any(size and result.get(key) != size for key, size in zip(("width", "height"), expected)):
+                raise HTTPException(422, "相机返回的图像尺寸与配置不同，请确认设备输出完整帧")
+            if not sample.is_file():
+                raise HTTPException(502, "采集进程没有返回参考图")
+            try:
+                with closing(connect_db()) as db, db:
+                    previous = db.execute("SELECT id FROM reference_captures WHERE camera_id=?", (camera_id,)).fetchall()
+                    db.execute("DELETE FROM reference_captures WHERE camera_id=?", (camera_id,))
+                    db.execute("INSERT INTO reference_captures VALUES(?,?,?,?)",
+                               (draft_id, camera_id, row["revision"], layout_id))
+                    sample.rename(draft)
+            except BaseException:
+                draft.unlink(missing_ok=True)
+                raise
+        for item in previous:
+            reference_draft_path(item["id"]).unlink(missing_ok=True)
+    return {"id": draft_id, "preview": f"/api/reference-captures/drafts/{draft_id}", **result}
+
+
+@app.get("/api/reference-captures/drafts/{draft_id}")
+def preview_reference_capture(draft_id: str):
+    path = reference_draft_path(draft_id)
+    with closing(connect_db()) as db:
+        exists = db.execute("SELECT 1 FROM reference_captures WHERE id=?", (draft_id,)).fetchone()
+    if not exists or not path.is_file():
+        raise HTTPException(404, "参考图预览不存在，请重新采集")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/reference-captures/drafts/{draft_id}/save")
+def save_reference_capture(draft_id: str):
+    draft = reference_draft_path(draft_id)
+    target = DATA / "references" / draft_id
+    linked = False
+    with camera_action_lock:
+        refresh_engine_state()
+        try:
+            with jobs_lock, closing(connect_db()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                sample = db.execute("SELECT * FROM reference_captures WHERE id=?", (draft_id,)).fetchone()
+                if not sample or not draft.is_file():
+                    raise HTTPException(404, "参考图预览不存在，请重新采集")
+                row = camera_row(sample["camera_id"], db)
+                layout = load_layout(db)
+                if row["revision"] != sample["revision"] or (layout["id"] if layout else "") != sample["layout_id"]:
+                    raise HTTPException(409, "相机配置或布局已变化，请重新采集参考图")
+                config = CameraConfig.parse_raw(row["config"])
+                require_camera_stopped(row["id"], camera_group(row["id"], layout, config))
+                config.recipe.reference = draft_id
+                os.link(draft, target)
+                linked = True
+                db.execute("INSERT INTO reference_files VALUES(?,?)",
+                           (draft_id, reference_filename(config.name + "-参考图.png")))
+                db.execute("UPDATE cameras SET config=?, revision=revision+1 WHERE id=?", (config.json(), row["id"]))
+                db.execute("DELETE FROM reference_captures WHERE id=?", (draft_id,))
+        except BaseException:
+            if linked:
+                target.unlink(missing_ok=True)
+            raise
+        draft.unlink(missing_ok=True)
+    return {"reference": draft_id}
+
+
+@app.delete("/api/reference-captures/drafts/{draft_id}", status_code=204)
+def discard_reference_capture(draft_id: str):
+    draft = reference_draft_path(draft_id)
+    with camera_action_lock, closing(connect_db()) as db, db:
+        db.execute("DELETE FROM reference_captures WHERE id=?", (draft_id,))
+        draft.unlink(missing_ok=True)
+    return Response(status_code=204)
+
+
 @app.post("/api/references")
 async def add_reference(request: Request):
     reference = uuid4().hex
     path = DATA / "references" / reference
     await write_upload(request, path)
     try:
-        await asyncio.to_thread(engine_command, ["validate-reference", str(path)], 15)
+        info = await asyncio.to_thread(reference_image_info, path)
+        filename = reference_filename(unquote(request.headers.get("x-reference-filename", "")))
+        if filename:
+            await asyncio.to_thread(store_reference_name, reference, filename)
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    return {"reference": reference}
+    return {"reference": reference, "original_name": filename, "path": str(path), **info}
+
+
+def reference_filename(filename):
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    return "".join(character for character in basename if character.isprintable()).strip()[:255]
+
+
+def store_reference_name(reference, filename):
+    with closing(connect_db()) as db, db:
+        db.execute("INSERT INTO reference_files VALUES(?,?)", (reference, filename))
+
+
+def reference_original_name(reference):
+    with closing(connect_db()) as db:
+        row = db.execute("SELECT original_name FROM reference_files WHERE id=?", (reference,)).fetchone()
+    return row["original_name"] if row else ""
+
+
+def saved_reference_path(reference):
+    if not re.fullmatch(r"[0-9a-f]{32}", reference):
+        raise HTTPException(404, "参考图不存在")
+    path = DATA / "references" / reference
+    if not path.is_file():
+        raise HTTPException(404, "参考图不存在")
+    return path
+
+
+def reference_image_info(path):
+    info = reference_image_command(["validate-reference", str(path)], 15)
+    if not all(key in info for key in ("width", "height", "bits", "channels")):
+        raise HTTPException(409, "当前采集进程版本不支持参考图尺寸和格式检查，请更新后重试")
+    return info
+
+
+def reference_image_command(args, timeout):
+    try:
+        result = engine_command(args, timeout)
+        if args[0] != "validate-reference" or "width" in result:
+            return result
+    except HTTPException as exc:
+        if exc.status_code != 503 and exc.detail != "不支持该引擎命令":
+            raise
+    # Image-only operations can also run while the camera group processes are stopped.
+    try:
+        process = subprocess.run([str(ENGINE), *args], cwd=ROOT, timeout=timeout,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "参考图处理超时") from exc
+    except OSError as exc:
+        raise HTTPException(503, "参考图处理需要已编译的检测引擎") from exc
+    if process.returncode:
+        diagnostic = process.stderr.strip().splitlines()
+        raise HTTPException(422, diagnostic[-1] if diagnostic else "无法处理参考图")
+    try:
+        return json.loads(process.stdout)
+    except ValueError as exc:
+        raise HTTPException(502, "参考图结果格式无效") from exc
+
+
+def validate_camera_reference(config, camera_id):
+    info = reference_image_info(saved_reference_path(config.recipe.reference))
+    width, height = ((config.line_width, config.line_height) if config.scan_type == "line"
+                     else (config.area_width, config.area_height))
+    run = runs.get(camera_id)
+    if run and run.state.get("frame_size"):
+        actual_width, actual_height = run.state["frame_size"]
+        width, height = width or actual_width, height or actual_height
+    required_channels = (3 if config.recipe.color_stain or config.sensor_mode == "color"
+                         else 1 if config.sensor_mode == "mono" or config.pixel_format == "Mono8"
+                         else 3 if config.pixel_format != "Auto" else None)
+    if (width and info["width"] != width) or (height and info["height"] != height):
+        raise HTTPException(422, "参考图尺寸与相机目标帧尺寸不同，请先确认裁剪或补齐")
+    if info["bits"] != 8 or info["channels"] not in (1, 3) or (
+            required_channels is not None and info["channels"] != required_channels):
+        raise HTTPException(422, "参考图须转换成相机模式对应的 8 位灰度或彩色图，请先确认转换")
+
+
+@app.get("/api/references/{reference}")
+def get_reference_image_info(reference: str):
+    path = saved_reference_path(reference)
+    return {**reference_image_info(path), "original_name": reference_original_name(reference), "path": str(path)}
+
+
+@app.get("/api/references/{reference}/image")
+def reference_image_file(reference: str, download: bool = False):
+    path = saved_reference_path(reference)
+    return serve_image_file(path, download, reference_name=f"reference-{reference}")
+
+
+def serve_image_file(path, download, *, reference_name=None):
+    info = reference_image_info(path)
+    formats = {"PNG": ("image/png", "png"), "JPEG": ("image/jpeg", "jpg"),
+               "BMP": ("image/bmp", "bmp"), "WebP": ("image/webp", "webp"), "TIFF": ("image/tiff", "tif")}
+    media, extension = formats.get(info["format"], ("application/octet-stream", "img"))
+    filename = f"{reference_name}.{extension}" if reference_name else path.name
+    if download or media in ("image/png", "image/jpeg", "image/bmp", "image/webp"):
+        return FileResponse(path, media_type=media, filename=filename,
+                            content_disposition_type="attachment" if download else "inline")
+    directory = tempfile.TemporaryDirectory(prefix="reference-preview-", dir=DATA / "references")
+    output = Path(directory.name) / "preview.png"
+    try:
+        reference_image_command(["adapt-reference", str(path), str(output), "0", "0", "auto"], 20)
+        if not output.is_file():
+            raise HTTPException(502, "检测引擎没有返回参考图预览")
+    except BaseException:
+        directory.cleanup()
+        raise
+    return FileResponse(output, media_type="image/png", background=BackgroundTask(directory.cleanup))
+
+
+@app.post("/api/references/{reference}/adapt")
+def adapt_reference_image(reference: str, settings: ReferenceAdaptation):
+    original = saved_reference_path(reference)
+    original_name = reference_original_name(reference)
+    adapted = uuid4().hex
+    target = DATA / "references" / adapted
+    with tempfile.TemporaryDirectory(prefix="reference-adapt-", dir=DATA / "references") as directory:
+        output = Path(directory) / "adapted.png"
+        result = reference_image_command(["adapt-reference", str(original), str(output), str(settings.width),
+                                          str(settings.height), settings.color], 20)
+        if not output.is_file():
+            raise HTTPException(502, "检测引擎没有返回调整后的参考图")
+        output.rename(target)
+    if original_name:
+        try:
+            store_reference_name(adapted, original_name)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return {"reference": adapted, "original_name": original_name, "path": str(target), **result}
 
 
 @app.post("/api/replay")
@@ -2074,6 +2387,30 @@ def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "
         if result.get("binary_hex"):
             return Response(bytes.fromhex(result["binary_hex"]), media_type="image/jpeg")
     raise HTTPException(404, "缺陷局部图不存在")
+
+
+@app.get("/api/samples")
+def simulation_samples():
+    return sorted((entry.name for entry in TISSUE_SAMPLE.parent.iterdir() if is_simulation_sample(entry)),
+                  key=lambda name: (name.casefold(), name))
+
+
+def simulation_sample_path(filename):
+    if filename != Path(filename).name or not is_simulation_sample(TISSUE_SAMPLE.parent / filename):
+        raise HTTPException(404, "模拟样例图片不存在")
+    return TISSUE_SAMPLE.parent / filename
+
+
+@app.get("/api/samples/files/{filename}")
+def simulation_sample_info(filename: str):
+    path = simulation_sample_path(filename)
+    return {**reference_image_info(path), "path": str(path)}
+
+
+@app.get("/api/samples/files/{filename}/image")
+def simulation_sample_image(filename: str, download: bool = False):
+    path = simulation_sample_path(filename)
+    return serve_image_file(path, download)
 
 
 @app.get("/api/samples/white-tissue", include_in_schema=False)

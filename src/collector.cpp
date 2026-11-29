@@ -763,7 +763,8 @@ private:
         auto args = arguments(get(command, "args"));
         const auto& name = args[1];
         if (name != "opencv-info" && name != "discover" && name != "validate-reference" &&
-            name != "replay" && name != "crop-evidence") throw RpcError(422, "不支持该引擎命令");
+            name != "replay" && name != "crop-evidence" && name != "capture-reference" &&
+            name != "adapt-reference") throw RpcError(422, "不支持该引擎命令");
         std::string payload;
         EngineContext context;
         context.emit = [&](const std::string& line) { payload = line; };

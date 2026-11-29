@@ -49,6 +49,11 @@ button:disabled { opacity: .55; cursor: default }
 #confirm-dialog { width: min(480px, calc(100% - 28px)); padding: 20px }
 #confirm-message { line-height: 1.55; overflow-wrap: anywhere }
 #confirm-dialog .row { justify-content: flex-end; margin: 18px 0 0 }
+#image-preview-dialog { max-width: min(1100px, calc(100vw - 32px)); max-height: calc(100vh - 32px) }
+#image-preview-dialog::backdrop { background: #080e16b3 }
+#image-preview-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+#image-preview-title { margin: 0 }
+#image-preview-content { display: block; max-width: 100%; max-height: 75vh; object-fit: contain; margin: 12px auto 0 }
 #camera-dialog-status, #layout-dialog-status { color: #ffcf85 }
 .danger { color: #ffb9b9; border-color: #a45b66 }
 .defect-position { font-size: 13px; color: #bdc9d6 }
@@ -64,6 +69,8 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #camera-run-grid .row button { white-space: nowrap }
 #mvs-toggle-view { margin-inline-start: auto }
 #camera-run-grid.compact .mvs-detail { display: none }
+#camera-reference-preview { display: block; max-width: 100%; max-height: 60vh; object-fit: contain }
+#edit-reference-details { overflow-wrap: anywhere }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
 #service-history-dialog canvas { display: block; width: 100%; height: auto; margin: 6px 0 12px }
 .scroll { overflow-x: auto }
@@ -144,6 +151,9 @@ a { color: #9bcfff }
       <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" step="any" value="0"></label>
       <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required></label>
       <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required></label>
+      <label id="simulation-source-row" hidden>模拟帧来源
+        <select id="simulation-source" required><option value="reference">相机参考图</option></select>
+      </label>
       <label data-hardware id="area-fps">帧率（0 保留设备值）<input name="fps" type="number" min="0" max="240" step="any" value="0" required></label>
       <label data-hardware>曝光 μs（0 保留设备值）<input name="exposure_us" type="number" min="0" max="10000000" step="any" value="0" required></label>
       <label data-hardware>增益（−1 保留设备值）<input name="gain" type="number" min="-1" max="100" step="any" value="-1" required></label>
@@ -177,9 +187,26 @@ a { color: #9bcfff }
       <label><input type="checkbox" name="damage">破损</label>
       <label><input type="checkbox" name="color_stain">异色脏污</label>
     </div>
-    <div class="row">
-      <label>破损／异色良品参考图<input type="file" id="reference-file" accept="image/*"></label>
-      <button type="button" id="upload-reference">上传参考图</button><span id="reference-status">未设置参考图</span>
+    <div id="camera-reference-panel">
+      <div class="row">
+        <input type="file" id="reference-file" accept="image/*" hidden>
+        <button type="button" id="upload-reference">上传参考图</button><span id="reference-status">未设置参考图</span>
+        <a id="edit-reference-preview" hidden>预览</a>
+        <a id="edit-reference-download" download hidden>下载</a>
+      </div>
+      <p class="recipe-note">小于相机帧的参考图会按原尺寸平铺复制，保留原图纹理。</p>
+      <div id="edit-reference-details" hidden>
+        <div>文件名 <span id="edit-reference-name"></span></div>
+        <div>保存路径 <code id="edit-reference-path"></code></div>
+      </div>
+    </div>
+    <div id="camera-sample-panel" hidden>
+      <div class="row">
+        <span id="camera-sample-status" role="status"></span>
+        <a id="camera-sample-preview" hidden>预览</a>
+        <a id="camera-sample-download" download hidden>下载</a>
+      </div>
+      <div id="camera-sample-details" hidden>文件路径 <code id="camera-sample-path"></code></div>
     </div>
     <div class="row">
       <button type="submit">保存相机配置</button>
@@ -233,6 +260,15 @@ a { color: #9bcfff }
         <th class="mvs-detail">检测 / 写盘 P95 · P99</th><th>操作</th></tr></thead><tbody id="camera-run-rows"></tbody></table>
     </div>
   </div>
+  <dialog id="camera-reference-dialog" aria-labelledby="camera-reference-title">
+    <h3 id="camera-reference-title">采集参考图</h3>
+    <p id="camera-reference-status" role="status"></p>
+    <img id="camera-reference-preview" alt="采集到的参考图" hidden>
+    <div class="row">
+      <button type="button" id="camera-reference-save" disabled>确认良品并保存</button>
+      <button type="button" id="camera-reference-cancel">取消</button>
+    </div>
+  </dialog>
   <h3>本次检测结果</h3>
   <div class="row">
     <button id="mvs-change-paper" type="button" disabled>换纸</button>
@@ -495,6 +531,14 @@ a { color: #9bcfff }
     <button id="confirm-accept" value="accept">确定</button>
   </form>
 </dialog>
+<dialog id="image-preview-dialog" aria-labelledby="image-preview-title">
+  <header>
+    <h2 id="image-preview-title">图片预览</h2>
+    <form method="dialog"><button autofocus>关闭</button></form>
+  </header>
+  <p id="image-preview-status" role="status" hidden></p>
+  <img id="image-preview-content" alt="" hidden>
+</dialog>
 <script type="module">
 const byId = id => document.getElementById(id);
 const cameraForm = byId('camera'), recipeForm = byId('recipe'), cameraDialog = byId('camera-dialog');
@@ -574,9 +618,85 @@ function on(id, event, callback) {
     try { notice(); await callback(e); } catch (error) { notice(error.message); }
   });
 }
-function setReference(value) {
+function showReferenceInfo(info, pending = false) {
+  byId('reference-status').textContent = '参考图 · ' + info.width + ' × ' + info.height + ' · ' +
+    info.format + ' · ' + info.bits + ' 位' + (info.channels === 1 ? '灰度' : '彩色') +
+    (info.channels === 4 ? '（含透明通道）' : '') + (pending ? '，请保存相机配置' : '');
+  byId('edit-reference-name').textContent = info.original_name || reference;
+  byId('edit-reference-path').textContent = info.path ?? '';
+  byId('edit-reference-details').hidden = !info.path;
+}
+
+function setReference(value, info = null) {
   reference = value;
+  const preview = byId('edit-reference-preview');
+  const download = byId('edit-reference-download');
+  preview.hidden = download.hidden = !value;
+  byId('edit-reference-details').hidden = true;
+  if (value) {
+    preview.href = '/api/references/' + encodeURIComponent(value) + '/image';
+    download.href = preview.href + '?download=true';
+  }
   byId('reference-status').textContent = value ? '已设置参考图' : '未设置参考图';
+  if (info) showReferenceInfo(info);
+}
+
+async function loadSavedReferenceInfo() {
+  const id = reference;
+  const version = cameraDialogVersion;
+  if (!id) return;
+  try {
+    const info = await api('/api/references/' + encodeURIComponent(id));
+    if (id === reference && version === cameraDialogVersion && cameraDialog.open) showReferenceInfo(info);
+  } catch (error) {
+    if (id === reference && version === cameraDialogVersion && cameraDialog.open)
+      byId('reference-status').textContent = '参考图信息读取失败 · ' + error.message;
+  }
+}
+
+function cameraReferenceTarget() {
+  const fields = cameraForm.elements;
+  const virtual = fields.mode.value === 'virtual_line';
+  const line = virtual || fields.scan_type.value === 'line';
+  const prefix = line ? 'line_' : 'area_';
+  const [actualWidth, actualHeight] = cameraDialogTarget?.frame_size ?? [0, 0];
+  let color = fields.sensor_mode.value;
+  if (virtual) color = fields.line_view.value === 'color' ? 'color' : 'mono';
+  else if (fields.color_stain.checked) color = 'color';
+  else if (color === 'auto' && fields.pixel_format.value !== 'Auto') {
+    color = fields.pixel_format.value === 'Mono8' ? 'mono' : 'color';
+  }
+  return {
+    width: Number(fields[prefix + 'width'].value) || actualWidth,
+    height: Number(fields[prefix + 'height'].value) || actualHeight,
+    color
+  };
+}
+
+async function fitCameraReference(id, info = null) {
+  const path = '/api/references/' + encodeURIComponent(id);
+  info ??= await api(path);
+  const target = cameraReferenceTarget();
+  const adjustments = [];
+  let needsConfirmation = false;
+  for (const [axis, label] of [['width', '宽度'], ['height', '高度']]) {
+    if (target[axis] && target[axis] !== info[axis]) {
+      const cropping = target[axis] < info[axis];
+      if (cropping) needsConfirmation = true;
+      adjustments.push(label + ' ' + info[axis] + ' → ' + target[axis] + ' px（' +
+        (cropping ? '居中裁剪' : '平铺复制补齐') + '）');
+    }
+  }
+  const sizeAdjustments = adjustments.length;
+  if (info.bits !== 8) adjustments.push(info.bits + ' 位 → 8 位');
+  if (target.color === 'mono' && info.channels !== 1) adjustments.push('彩色 → 灰度');
+  if (target.color === 'color' && info.channels === 1) adjustments.push('灰度 → 三通道彩色格式，原图的真实颜色无法恢复');
+  if (info.channels === 4) adjustments.push('去除透明通道');
+  if (!adjustments.length) return {reference:id, ...info};
+  const confirmed = (!needsConfirmation && adjustments.length === sizeAdjustments) || await confirmAction('适配参考图',
+    adjustments.join('；') + '。请确认处理后纸面仍与相机画面对齐。异色检测建议使用原始彩色良品图。',
+    '确定并适配');
+  return confirmed ? api(path + '/adapt', json('POST', target)) : null;
 }
 function readRecipeParameters() {
   const values = Object.fromEntries(new FormData(recipeForm));
@@ -652,6 +772,10 @@ function modeFields() {
   cameraForm.querySelectorAll('[data-hardware]').forEach(field => { field.hidden = simulated; });
   cameraForm.querySelectorAll('[data-virtual]').forEach(field => { field.hidden = !simulated; });
   byId('area-fps').hidden = line;
+  const showSimulationSource = !line && mode === 'gige' && Boolean(cameraDialogTarget?.mvs_demo_slot);
+  byId('simulation-source-row').hidden = !showSimulationSource;
+  byId('simulation-source').disabled = !showSimulationSource;
+  showCameraImagePanel();
   cameraForm.querySelectorAll('[data-area]').forEach(label => {
     label.hidden = line;
     label.querySelector('input').disabled = line;
@@ -707,6 +831,60 @@ function cameraDialogNotice(message = '') {
   status.textContent = message;
   status.hidden = !message;
 }
+function showCameraImagePanel() {
+  const select = byId('simulation-source');
+  const sample = !select.disabled && select.value.startsWith('sample:');
+  byId('camera-reference-panel').hidden = sample;
+  byId('camera-sample-panel').hidden = !sample;
+  return sample;
+}
+async function loadCameraImageSource() {
+  if (!showCameraImagePanel()) return loadSavedReferenceInfo();
+  const select = byId('simulation-source');
+  const selected = select.value;
+  const version = cameraDialogVersion;
+  const status = byId('camera-sample-status');
+  const details = byId('camera-sample-details');
+  const preview = byId('camera-sample-preview');
+  const download = byId('camera-sample-download');
+  const path = '/api/samples/files/' + encodeURIComponent(selected.slice('sample:'.length));
+  const current = () => version === cameraDialogVersion && cameraDialog.open && select.value === selected;
+  details.hidden = preview.hidden = download.hidden = true;
+  status.textContent = '正在读取样例图片…';
+  try {
+    const info = await api(path);
+    if (!current()) return;
+    const pixels = ({1:'灰度', 3:'彩色（3 通道）', 4:'彩色（含透明通道）'})[info.channels] ?? info.channels + ' 通道';
+    status.textContent = info.width + ' × ' + info.height + ' px · ' + info.format + ' · ' + info.bits + ' 位' + pixels;
+    byId('camera-sample-path').textContent = info.path;
+    preview.href = path + '/image';
+    download.href = preview.href + '?download=true';
+    details.hidden = preview.hidden = download.hidden = false;
+  } catch (error) {
+    if (current()) status.textContent = '读取样例图片失败 · ' + error.message;
+  }
+}
+async function loadSimulationSources(config) {
+  const select = byId('simulation-source');
+  const version = cameraDialogVersion;
+  const saved = config?.simulation_source === 'white_tissue' ? config.simulation_sample : null;
+  select.replaceChildren(new Option('相机参考图', 'reference'));
+  if (saved) select.add(new Option(saved, 'sample:' + saved));
+  select.value = saved ? 'sample:' + saved : 'reference';
+  loadCameraImageSource();
+  if (!config?.mvs_demo_slot) return;
+  try {
+    const samples = await api('/api/samples');
+    if (version !== cameraDialogVersion || !cameraDialog.open) return;
+    const selected = select.value;
+    select.replaceChildren(new Option('相机参考图', 'reference'),
+      ...samples.map(name => new Option(name, 'sample:' + name)));
+    if (saved && !samples.includes(saved)) select.add(new Option(saved + '（文件不存在）', 'sample:' + saved));
+    select.value = selected;
+  } catch (error) {
+    if (version === cameraDialogVersion && cameraDialog.open) cameraDialogNotice('读取模拟样例失败 · ' + error.message);
+  }
+}
 function openCameraDialog(config = null) {
   const resume = !config && resumeNewCamera;
   resumeNewCamera = false;
@@ -727,6 +905,7 @@ function openCameraDialog(config = null) {
   if (config) fillCameraFields(config);
   else modeFields();
   if (!cameraDialog.open) cameraDialog.showModal();
+  loadSimulationSources(config);
 }
 function cell(row, text) {
   const td = row.insertCell();
@@ -1101,11 +1280,22 @@ async function saveCamera() {
   if ('continuous_position' in body) body.continuous_position = body.continuous_position === 'true';
   for (const key of Object.keys(types)) delete body[key];
   body.recipe = {...readDefectTypes(), reference};
+  const source = byId('simulation-source');
+  if (!source.disabled) {
+    body.simulation_source = source.value === 'reference' ? 'reference' : 'white_tissue';
+    if (body.simulation_source === 'white_tissue') body.simulation_sample = source.value.slice('sample:'.length);
+  }
   const path = target ? `/api/cameras/${target.id}?revision=${target.revision}` : '/api/cameras';
   const submit = cameraForm.querySelector('[type="submit"]');
   cameraSaving = submit.disabled = true;
   let saved;
   try {
+    if (reference && body.simulation_source !== 'white_tissue') {
+      const fitted = await fitCameraReference(reference);
+      if (!fitted) return;
+      body.recipe.reference = fitted.reference;
+      setReference(fitted.reference, fitted);
+    }
     saved = await api(path, json(target ? 'PUT' : 'POST', body));
   } catch (error) {
     cameraDialogNotice(error.message);
@@ -1198,15 +1388,29 @@ on('recipe-doc', 'click', () => {
   for (const [key, value] of Object.entries(documentThresholds)) recipeForm.elements[key].value = value;
   notice('已填入文档阈值，请点击「保存检测参数」');
 });
-on('upload-reference', 'click', async () => {
-  const file = byId('reference-file').files[0];
-  if (!file) return cameraDialogNotice('请先选择参考图');
+on('simulation-source', 'change', loadCameraImageSource);
+on('edit-reference-preview', 'click', event => openImagePreview(event.currentTarget.href, '相机参考图'));
+on('camera-sample-preview', 'click', event => openImagePreview(event.currentTarget.href, '模拟样例图'));
+on('upload-reference', 'click', () => {
+  const input = byId('reference-file');
+  input.value = '';
+  input.click();
+});
+on('reference-file', 'change', async event => {
+  const file = event.target.files[0];
+  if (!file) return;
   const version = cameraDialogVersion;
   const button = byId('upload-reference');
   button.disabled = true;
   try {
-    const result = await api('/api/references', {method:'POST', body:file});
-    if (version === cameraDialogVersion && cameraDialog.open) setReference(result.reference);
+    const result = await api('/api/references', {method:'POST', body:file,
+      headers:{'X-Reference-Filename':encodeURIComponent(file.name)}});
+    if (version !== cameraDialogVersion || !cameraDialog.open || byId('camera-reference-panel').hidden) return;
+    const fitted = await fitCameraReference(result.reference, result.width == null ? null : result);
+    if (fitted && version === cameraDialogVersion && cameraDialog.open && !byId('camera-reference-panel').hidden) {
+      setReference(fitted.reference, fitted);
+      showReferenceInfo(fitted, true);
+    }
   } catch (error) {
     if (version === cameraDialogVersion && cameraDialog.open) cameraDialogNotice(error.message);
   } finally {
@@ -1342,13 +1546,43 @@ async function calculateDemo(showGeometry = demoWorkcell === 300) {
   }
 }
 
-function appendImageLink(cell, url, label) {
+function openImagePreview(url, title) {
+  const dialog = byId('image-preview-dialog');
+  const image = byId('image-preview-content');
+  const status = byId('image-preview-status');
+  byId('image-preview-title').textContent = title;
+  image.hidden = true;
+  image.alt = title;
+  status.textContent = '正在加载图片…';
+  status.hidden = false;
+  image.onload = () => {
+    image.hidden = false;
+    status.hidden = true;
+  };
+  image.onerror = () => { status.textContent = '图片加载失败'; };
+  image.src = url;
+  if (!dialog.open) dialog.showModal();
+}
+byId('image-preview-dialog').addEventListener('close', () => {
+  const image = byId('image-preview-content');
+  image.onload = image.onerror = null;
+  image.removeAttribute('src');
+});
+
+function appendImageLink(cell, url, label, modal = false) {
   if (!url) return;
   if (cell.childElementCount) cell.append(' · ');
   const link = document.createElement('a');
   link.href = url;
-  link.target = '_blank';
-  link.rel = 'noopener';
+  if (modal) {
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      openImagePreview(url, label);
+    });
+  } else {
+    link.target = '_blank';
+    link.rel = 'noopener';
+  }
   link.textContent = label;
   cell.append(link);
 }
@@ -1393,7 +1627,7 @@ function renderDemoGeometry(cameras, webWidth = cameras[0]?.web_width_mm ?? demo
     cell(row, [m.detect_p95_ms, m.detect_p99_ms].map(num).join(' / ') + ' ms');
     cell(row, [m.write_p95_ms, m.write_p99_ms].map(num).join(' / ') + ' ms');
     const preview = row.insertCell();
-    if (c.latest_ng) appendImageLink(preview, c.latest_ng.image, '查看局部图 · 帧 ' + c.latest_ng.frame);
+    if (c.latest_ng) appendImageLink(preview, c.latest_ng.image, '查看局部图 · 帧 ' + c.latest_ng.frame, true);
     else preview.textContent = c.state ? '暂无 NG 图' : '—';
   }
   const bandwidth = cameras.reduce((sum, c) => sum + c.mb_s, 0);
@@ -1770,9 +2004,90 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
     control.dataset.mvsAction = path;
     control.dataset.mvsActionLabel = control.textContent;
     control.dataset.mvsActionDisabled = String(control.disabled);
+    if (c.recipe.damage || c.recipe.color_stain) {
+      const capture = button(actions, '采集参考图', () => captureCameraReference(c, layout?.id ?? ''));
+      capture.disabled = c.state !== 'stopped' || c.collector_available === false;
+      capture.title = c.recipe.reference ? '已设置参考图，可以重新采集' : '尚未设置参考图';
+    }
   }
   updateMvsActionLabels();
 }
+
+const referenceDialog = byId('camera-reference-dialog');
+const referencePreview = byId('camera-reference-preview');
+const referenceCaptureStatus = byId('camera-reference-status');
+const referenceSave = byId('camera-reference-save');
+const referenceCancel = byId('camera-reference-cancel');
+let referenceSample = null;
+let referenceCaptureBusy = false;
+
+function setReferenceCaptureBusy(busy) {
+  referenceCaptureBusy = busy;
+  referenceSave.disabled = busy || !referenceSample || referencePreview.hidden;
+  referenceCancel.disabled = busy;
+}
+
+async function captureCameraReference(camera, layoutId) {
+  if (referenceDialog.open) return;
+  referenceSample = null;
+  referencePreview.hidden = true;
+  referencePreview.removeAttribute('src');
+  byId('camera-reference-title').textContent = '采集参考图 · ' + camera.name;
+  referenceCaptureStatus.textContent = '正在取一张完整帧，请保持良品位于正式检测位置。';
+  setReferenceCaptureBusy(true);
+  referenceDialog.showModal();
+  try {
+    const path = '/api/reference-captures/' + encodeURIComponent(camera.id) +
+      '?layout_id=' + encodeURIComponent(layoutId);
+    referenceSample = await api(path, {method:'POST', signal:AbortSignal.timeout(25000)});
+    referencePreview.src = referenceSample.preview;
+    referenceCaptureStatus.textContent = '正在加载 ' + resolution(referenceSample.width, referenceSample.height) + ' 的预览…';
+  } catch (error) {
+    referenceCaptureStatus.textContent = error.status === 404 && error.message === 'Not Found'
+      ? '当前 Web 服务没有采集参考图接口，请重启 Web 后刷新页面。'
+      : error.message;
+  } finally {
+    setReferenceCaptureBusy(false);
+  }
+}
+
+referencePreview.addEventListener('load', () => {
+  if (!referenceSample || !referenceDialog.open) return;
+  referencePreview.hidden = false;
+  referenceCaptureStatus.textContent = resolution(referenceSample.width, referenceSample.height) +
+    '。确认纸面完整、没有缺陷后再保存。';
+  referenceSave.disabled = referenceCaptureBusy;
+});
+referencePreview.addEventListener('error', () => {
+  if (referenceSample && referenceDialog.open) referenceCaptureStatus.textContent = '预览加载失败，请重新采集。';
+});
+referenceDialog.addEventListener('cancel', event => {
+  if (referenceCaptureBusy) event.preventDefault();
+});
+referenceDialog.addEventListener('close', () => {
+  const sample = referenceSample;
+  referenceSample = null;
+  referencePreview.hidden = true;
+  referencePreview.removeAttribute('src');
+  if (sample) api(sample.preview, {method:'DELETE'}).catch(error => notice(error.message));
+});
+on('camera-reference-cancel', 'click', () => referenceDialog.close());
+on('camera-reference-save', 'click', async () => {
+  if (!referenceSample || referenceCaptureBusy || referencePreview.hidden) return;
+  setReferenceCaptureBusy(true);
+  try {
+    await api(referenceSample.preview + '/save', {method:'POST'});
+    referenceSample = null;
+    referenceDialog.close();
+    notice('良品参考图已保存，下次启动该相机时生效。');
+    await refreshMvsCell();
+  } catch (error) {
+    if (referenceDialog.open) referenceCaptureStatus.textContent = error.message;
+    else notice(error.message);
+  } finally {
+    setReferenceCaptureBusy(false);
+  }
+});
 
 function renderMvsResults(status) {
   const counts = status.recent_counts;
@@ -1795,7 +2110,7 @@ function renderMvsResults(status) {
       item.textContent = (types[d.type] ?? d.type) + (d.cross_mm == null ? '' : ' · X ' + mvsNumber(d.cross_mm) +
         (d.longitudinal_mm == null ? '' : ' / 估算 Y ' + mvsNumber(d.longitudinal_mm)) + ' mm');
       details.append(item);
-      appendImageLink(evidence, d.image, '查看局部图');
+      appendImageLink(evidence, d.image, '查看局部图', true);
     }
   }
   const gaps = byId('mvs-gaps');
