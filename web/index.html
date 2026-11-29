@@ -2247,11 +2247,6 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
       });
       inject.dataset.injectionCamera = c.id;
     }
-    if (c.recipe.damage || c.recipe.color_stain) {
-      const capture = button(actions, '采集参考图', () => captureCameraReference(c));
-      capture.disabled = c.state !== 'stopped' || c.collector_available === false;
-      capture.title = c.recipe.reference ? '已设置参考图，可以重新采集' : '尚未设置参考图';
-    }
   }
   updateInjectionButtons();
   void syncInjectionSettings();
@@ -2273,11 +2268,10 @@ function setReferenceCaptureBusy(busy) {
   referenceCancel.disabled = busy;
 }
 
-async function captureCameraReference(camera, editorVersion = null) {
+async function captureCameraReference(camera, editorVersion) {
   if (referenceDialog.open) return;
   referenceSample = null;
   referenceEditorVersion = editorVersion;
-  referenceSave.textContent = editorVersion === null ? '确认良品并保存' : '作为参考图';
   referencePreview.hidden = true;
   referencePreview.removeAttribute('src');
   byId('camera-reference-title').textContent = '采集参考图 · ' + camera.name;
@@ -2302,8 +2296,7 @@ referencePreview.addEventListener('load', () => {
   if (!referenceSample || !referenceDialog.open) return;
   referencePreview.hidden = false;
   referenceCaptureStatus.textContent = resolution(referenceSample.width, referenceSample.height) +
-    (referenceEditorVersion === null ? '。确认纸面完整、没有缺陷后再保存。' :
-      ' · PNG。采集成功，是否将此帧作为参考图？');
+    ' · PNG。采集成功，是否将此帧作为参考图？';
   referenceSave.disabled = referenceCaptureBusy;
 });
 referencePreview.addEventListener('error', () => {
@@ -2324,14 +2317,6 @@ on('camera-reference-save', 'click', async () => {
   if (!referenceSample || referenceCaptureBusy || referencePreview.hidden) return;
   setReferenceCaptureBusy(true);
   try {
-    if (referenceEditorVersion === null) {
-      await api(referenceSample.preview + '/save', {method:'POST'});
-      referenceSample = null;
-      referenceDialog.close();
-      notice('良品参考图已保存，下次启动该相机时生效。');
-      await refreshMvsCell();
-      return;
-    }
     const response = await fetch(referenceSample.preview, {cache:'no-store', signal:AbortSignal.timeout(25000)});
     if (!response.ok) throw new Error('读取采集帧失败，请重新采集。');
     if (await selectEditorReference(await response.blob(), '相机参考帧.png', referenceEditorVersion)) {
