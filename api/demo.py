@@ -85,7 +85,7 @@ def plan(cfg):
                 input_mb_s=sum(c["input_mb_s"] for c in cameras))
 
 
-def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=()):
+def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=(), defect_window=None):
     events, gaps = [], []
     tracks = {c["number"]: [] for c in cameras}
     for result_id, result in rows:
@@ -96,6 +96,8 @@ def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=())
             track.append(result)
         for index, defect in enumerate(result["defects"]):
             if "longitudinal_mm" in defect and defect["longitudinal_mm"] >= 0:
+                if defect_window and not defect_window[0] <= defect["longitudinal_mm"] <= defect_window[1]:
+                    continue
                 events.append(dict(type=defect["type"], x=defect["cross_mm"], y=defect["longitudinal_mm"],
                                    camera_number=result["camera_number"], frame=result["frame"], id=result_id,
                                    image=f"/api/results/{result_id}/image/{index}" if defect.get("image") else None))
@@ -124,7 +126,7 @@ def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=())
             if end is not None and start > max(0, end) + 1e-4:
                 gaps.append(dict(camera_number=number, begin_mm=max(0, end), end_mm=start))
             end = start + camera["fov_height_mm"]
-    defects = merged[-100:]
+    defects = merged if defect_window else merged[-100:]
     if balance_defects and len(merged) > 100:
         counts = defaultdict(int)
         ranked = []

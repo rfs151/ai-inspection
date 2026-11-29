@@ -189,6 +189,11 @@ class WorkcellSpeed(BaseModel):
     speed_m_min: float = Field(gt=0, le=300)
 
 
+class PaperChangeSettings(BaseModel):
+    mode: Literal["manual", "automatic"] = "manual"
+    length_m: Literal[15, 30, 50] = 50
+
+
 class ReferenceAdaptation(BaseModel):
     width: int = Field(default=0, ge=0, le=32768)
     height: int = Field(default=0, ge=0, le=32768)
@@ -213,12 +218,12 @@ class MvsBatch:
 class CameraConfig(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     mode: Literal["gige", "card", "virtual_line"]
-    mvs_demo_slot: int | None = Field(default=None, ge=1, le=3)
+    mvs_demo_slot: int | None = Field(default=None, ge=1, le=8)
     simulation_source: Literal["reference", "white_tissue"] = "reference"
     simulation_sample: str = Field(default=TISSUE_SAMPLE.name, min_length=1, max_length=255)
     area_width: int = Field(default=0, ge=0, le=32768)
     area_height: int = Field(default=0, ge=0, le=32768)
-    line_width: int = Field(default=1024, ge=128, le=4096)
+    line_width: int = Field(default=1024, ge=128, le=16384)
     line_height: int = Field(default=768, ge=128, le=8192)
     line_rate: int = Field(default=768, ge=10, le=100000)
     scan_type: Literal["area", "line"] = "area"
@@ -312,6 +317,9 @@ def initialize():
             CREATE TABLE IF NOT EXISTS production_batch (
                 id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS paper_change_settings (
+                id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS detection_thresholds (
                 id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
             );
@@ -353,6 +361,10 @@ def initialize():
         db.execute("""CREATE INDEX IF NOT EXISTS inspection_mvs_batch
             ON inspections(json_extract(result, '$.mvs_batch'), id)
             WHERE json_extract(result, '$.mvs_batch') IS NOT NULL""")
+
+        db.execute("""CREATE INDEX IF NOT EXISTS inspection_mvs_position
+            ON inspections(json_extract(result, '$.mvs_batch'), camera_id, json_extract(result, '$.roll_y_mm'))
+            WHERE json_extract(result, '$.roll_y_mm') IS NOT NULL""")
 
 
 def detection_thresholds(db):
@@ -644,6 +656,34 @@ def batch_from_snapshot(spec, roll=None):
     return MvsBatch(spec["id"], spec["epoch"], MvsWorkcellSettings(**spec["settings"]), roll) if spec else None
 
 
+def read_paper_change_settings(db):
+    row = db.execute("SELECT config FROM paper_change_settings WHERE id=1").fetchone()
+    return PaperChangeSettings.parse_raw(row["config"]) if row else PaperChangeSettings()
+
+
+def advance_automatic_paper(db, batch, active, settings):
+    global mvs_batch
+    if not active or settings.mode != "automatic" or batch is None:
+        return batch
+    latest = db.execute("SELECT epoch FROM production_rolls WHERE batch=? ORDER BY epoch DESC LIMIT 1",
+                        (batch.id,)).fetchone()
+    if latest is None:
+        return batch
+    duration_ms = round(settings.length_m * 60000 / batch.settings.speed_m_min)
+    now_ms = time.monotonic_ns() // 1_000_000
+    boundary = latest["epoch"] + duration_ms
+    if boundary > now_ms:
+        return batch
+    with db:
+        while boundary <= now_ms:
+            roll = uuid4().hex
+            db.execute("INSERT OR IGNORE INTO production_rolls VALUES (?, ?, ?)", (batch.id, boundary, roll))
+            boundary += duration_ms
+    updated = read_production_batch(db)
+    mvs_batch = updated
+    return updated
+
+
 def read_production_batch(db):
     row = db.execute("SELECT config FROM production_batch WHERE id=1").fetchone()
     if not row:
@@ -724,17 +764,36 @@ async def sample_service_metrics():
         await asyncio.sleep(SAMPLE_INTERVAL)
 
 
+def update_automatic_paper():
+    with jobs_lock, closing(connect_db()) as db:
+        settings = read_paper_change_settings(db)
+        if settings.mode == "automatic":
+            advance_automatic_paper(
+                db, mvs_batch, any(run.mvs_batch and run.is_active() for run in runs.values()), settings)
+
+
+async def monitor_automatic_paper():
+    while True:
+        try:
+            await asyncio.to_thread(update_automatic_paper)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            LOG.exception("Cannot advance automatic paper roll")
+        await asyncio.sleep(0.5)
+
+
 @asynccontextmanager
 async def lifespan(app):
     initialize()
     service_metrics.initialize()
     sampling = asyncio.create_task(sample_service_metrics())
+    paper_monitor = asyncio.create_task(monitor_automatic_paper())
     cleanup = asyncio.create_task(asyncio.to_thread(cleanup_evidence))
     try:
         yield
     finally:
         sampling.cancel()
-        await asyncio.gather(sampling, return_exceptions=True)
+        paper_monitor.cancel()
+        await asyncio.gather(sampling, paper_monitor, return_exceptions=True)
         await cleanup
 
 
@@ -1112,6 +1171,8 @@ def effective_fov(config):
 
 def validate_camera(config, *, check_reference=True):
     virtual = config.mode == "virtual_line"
+    if virtual and config.line_width > 4096:
+        raise HTTPException(422, "线阵仿真的行宽最大为 4096 px")
     if virtual:
         config.scan_type = "line"
         config.sensor_mode = "color" if config.line_view == "color" else "mono"
@@ -1617,11 +1678,14 @@ def launch_camera(row, config, batch=None, layout=None, collection=None):
 
 
 @app.get("/api/camera-run")
-def camera_run_status():
+def camera_run_status(map_length_m: int = 30):
+    if map_length_m not in (15, 30, 50):
+        raise HTTPException(422, "缺陷图长度请选择 15、30 或 50 米")
     with jobs_lock, closing(connect_db()) as db:
         settings = mvs_settings(db)
-        batch = mvs_batch
+        paper_settings = read_paper_change_settings(db)
         active = any(run.mvs_batch and run.is_active() for run in runs.values())
+        batch = advance_automatic_paper(db, mvs_batch, active, paper_settings)
         layout, assigned = selected_mvs_cameras(db)
         collector_groups = []
         groups = current_deployment(DATA)[3]
@@ -1655,6 +1719,7 @@ def camera_run_status():
             camera["layout_position"] = (layout_position(layout, row["id"])
                                          if camera["fov_height_mm"] is not None else None)
         results, mapped = [], {"defects": [], "gaps": []}
+        map_end_mm = 0
         counts = {"OK": 0, "NG": 0, "INCOMPLETE": 0}
         if batch and cameras:
             # Keep this view scoped to enabled cameras in the current MVS run.
@@ -1669,13 +1734,48 @@ def camera_run_status():
                     ORDER BY id DESC LIMIT 30""", (batch.current_roll, *ids))]
             for _, result in recent:
                 counts[result["verdict"]] += 1
-            mapped = roll_map(recent,
-                              [{**c, "number": c["camera_number"]} for c in cameras if c["fov_height_mm"]], merge=False)
+            positioned = [{**c, "number": c["camera_number"]} for c in cameras if c["fov_height_mm"]]
+            mapped = roll_map(recent, positioned, merge=False)
+            position = "json_extract(result, '$.roll_y_mm')"
+            bounds = []
+            for camera in positioned:
+                latest = db.execute(
+                    f"""SELECT MAX({position}) FROM inspections
+                        WHERE json_extract(result, '$.mvs_batch') = ? AND camera_id = ?
+                        AND {position} IS NOT NULL""",
+                    (batch.current_roll, camera["id"])).fetchone()[0]
+                if latest is not None:
+                    bounds.append((camera, latest + camera["fov_height_mm"]))
+            map_end_mm = max((end for _, end in bounds), default=0)
+            map_end_mm = max(0, map_end_mm)
+            map_start_mm = max(0, map_end_mm - map_length_m * 1000)
+            map_rows = []
+            for camera, end in bounds:
+                if end < map_start_mm:
+                    continue
+                map_rows.extend((row["id"], json.loads(row["result"])) for row in db.execute(
+                    f"""SELECT id, result FROM inspections
+                        WHERE json_extract(result, '$.mvs_batch') = ? AND camera_id = ?
+                        AND {position} IS NOT NULL AND {position} >= ? AND verdict = 'NG'""",
+                    (batch.current_roll, camera["id"], map_start_mm - camera["fov_height_mm"])))
+            mapped["defects"] = roll_map(map_rows, positioned, merge=False,
+                                         defect_window=(map_start_mm, map_end_mm))["defects"]
         roll_id = batch.current_roll if batch else None
     return {"settings": settings.dict(), "active": active, "batch": roll_id,
             "cameras": cameras, "layout": layout, "unavailable": unavailable, "scan_types": scan_types,
             "results": results, "recent_counts": counts,
-            "collector_groups": collector_groups, **mapped}
+            "collector_groups": collector_groups, "map_end_mm": map_end_mm,
+            "paper_change": paper_settings.dict(), **mapped}
+
+
+@app.put("/api/camera-run/paper-change")
+def set_paper_change_settings(settings: PaperChangeSettings):
+    with jobs_lock, closing(connect_db()) as db, db:
+        db.execute("""INSERT INTO paper_change_settings(id, config) VALUES(1, ?)
+                      ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (settings.json(),))
+        advance_automatic_paper(db, mvs_batch,
+                                any(run.mvs_batch and run.is_active() for run in runs.values()), settings)
+    return settings
 
 
 @app.post("/api/camera-run/change-paper")
@@ -1684,6 +1784,8 @@ def change_mvs_paper(batch: str):
     with jobs_lock, closing(connect_db()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         current = read_production_batch(db)
+        if read_paper_change_settings(db).mode != "manual":
+            raise HTTPException(409, "自动换纸模式下请切换为手动模式")
         if current is None or batch != current.current_roll:
             raise HTTPException(409, "当前卷已更新，请刷新后重试")
         if not any(run.mvs_batch and run.is_active() for run in runs.values()):
