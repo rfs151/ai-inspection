@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -9,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 #include <opencv2/core.hpp>
 
 template<class T>
@@ -68,7 +68,7 @@ private:
 
 class FramePool {
 public:
-    static constexpr size_t capacity = 8;
+    explicit FramePool(size_t capacity) : slots_(capacity) {}
 
     std::shared_ptr<cv::Mat> acquire() {
         for (auto& slot : slots_) {
@@ -85,5 +85,5 @@ private:
         cv::Mat image;
         std::atomic_bool in_use{false};
     };
-    std::array<Slot, capacity> slots_;
+    std::vector<Slot> slots_;
 };

@@ -982,12 +982,14 @@ private:
             << ",\"write_errors\":" << counters.write_errors
             << ",\"evidence_omitted\":" << counters.evidence_omitted
             << ",\"output\":" << counters.output
-            << ",\"frame_pool\":" << FramePool::capacity
+            << ",\"frame_pool\":" << limits_.frame_pool
             << ",\"capture_depth\":" << capture_depth << ",\"capture_peak\":" << capture_peak
             << ",\"writer_depth\":" << writer_depth << ",\"writer_peak\":" << writer_peak
             << ",\"detect_p95_ms\":" << detect_p95 << ",\"detect_p99_ms\":" << detect_p99
             << ",\"write_p95_ms\":" << write_p95 << ",\"write_p99_ms\":" << write_p99
-            << ",\"queue_limit\":" << queue_capacity << "}}";
+            << ",\"queue_limit\":" << limits_.capture_queue
+            << ",\"capture_queue_limit\":" << limits_.capture_queue
+            << ",\"writer_queue_limit\":" << limits_.writer_queue << "}}";
         send_result(msg.str());
     }
 
@@ -1021,16 +1023,16 @@ private:
         }
     }
 
-    static constexpr size_t queue_capacity = 4;
     const std::string route_ = result_route;
     Recipe recipe_;
     fs::path destination_;
     cv::Mat mask_;
     Fov fov_;
     Placement placement_;
-    FramePool pool_;
-    BoundedQueue<CapturedFrame> captures_{queue_capacity};
-    BoundedQueue<Inspection> results_{queue_capacity};
+    const PipelineLimits limits_ = context_ ? context_->limits : PipelineLimits{};
+    FramePool pool_{limits_.frame_pool};
+    BoundedQueue<CapturedFrame> captures_{limits_.capture_queue};
+    BoundedQueue<Inspection> results_{limits_.writer_queue};
     std::atomic_bool writer_failed_{false};
     int detect_delay_, write_delay_;
     Timings detect_times_, write_times_;

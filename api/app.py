@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, conint
 
 from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, selected_layout
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
@@ -148,10 +148,17 @@ class CollectorProfile(BaseModel):
     profile_ccl: bool = False
 
 
+class CameraBuffers(BaseModel):
+    capture_queue: conint(strict=True, ge=1, le=64) = 4
+    frame_pool: conint(strict=True, ge=1, le=64) = 8
+    writer_queue: conint(strict=True, ge=1, le=64) = 4
+
+
 class CollectorSettings(BaseModel):
     detection_backend: Literal["cpu", "gpu"] = "cpu"
     cpu: CollectorProfile = Field(default_factory=CollectorProfile)
     gpu: CollectorProfile = Field(default_factory=CollectorProfile)
+    camera_buffers: dict[str, CameraBuffers] | None = None
 
 
 class ActiveCollectorProfile(CollectorProfile):
@@ -439,10 +446,12 @@ def validate_detection_backend(settings, group):
 class CameraRun:
     """Web-side view of a C++ job. It owns no worker or subprocess."""
 
-    def __init__(self, camera_id, config, revision, demo=None, mvs_batch=None, camera_number=None, group=DEFAULT_GROUP, collection=None):
+    def __init__(self, camera_id, config, revision, demo=None, mvs_batch=None, camera_number=None, group=DEFAULT_GROUP,
+                 collection=None, buffers=None):
         self.camera_id, self.config, self.revision = camera_id, config, revision
         self.group = group
         self.collection = collection
+        self.buffers = buffers
         self.demo, self.mvs_batch, self.camera_number = demo, mvs_batch, camera_number
         self.state = {}
         self.active = self.stopping = False
@@ -518,6 +527,8 @@ class CameraRun:
         layout_id = current_deployment(DATA)[0]
         if layout_id:
             job["layout_id"] = layout_id
+        if self.buffers is not None:
+            job["pipeline_limits"] = self.buffers.dict()
         if self.collection is not None:
             job["cuda"] = int(self.collection.detection_backend == "gpu")
             job["detection_options"] = {
@@ -550,6 +561,7 @@ mvs_batch = None
 group_errors = {}
 group_pids = {}
 group_supports_job_options = {}
+group_supports_pipeline_limits = {}
 demo_workers = []
 jobs_lock = threading.Lock()
 camera_action_lock = threading.Lock()
@@ -589,10 +601,12 @@ def refresh_engine_state():
         group_errors.clear()
         group_pids.clear()
         group_supports_job_options.clear()
+        group_supports_pipeline_limits.clear()
         for group, (state, error) in zip(groups, snapshots):
             group_errors[group] = error
             group_pids[group] = state.get("pid") if state else None
             group_supports_job_options[group] = bool(state and state.get("job_detection_options"))
+            group_supports_pipeline_limits[group] = bool(state and state.get("job_pipeline_limits"))
             if not state:
                 continue
             for job in state["jobs"]:
@@ -1387,6 +1401,17 @@ def layout_collector_groups(db):
     return sorted(set(layout["capture_groups"].values())) if layout else []
 
 
+def layout_group_cameras(db, group):
+    layout = load_layout(db)
+    if not layout:
+        return []
+    assigned = layout["capture_groups"]
+    return [
+        {"id": row["id"], "camera_number": row["camera_number"], "name": json.loads(row["config"])["name"]}
+        for row in hardware_rows(db) if assigned.get(row["id"]) == group
+    ]
+
+
 @app.get("/api/collector-settings")
 def get_collector_settings(group: int | None = None):
     with closing(connect_db()) as db:
@@ -1395,9 +1420,14 @@ def get_collector_settings(group: int | None = None):
             group = groups[0] if groups else None
         layout = selected_layout(db)
         deployments = current_deployment(DATA)[3]
+        cameras = layout_group_cameras(db, group) if group is not None else []
+        settings = collector_settings(db, group) if group is not None else None
+        if settings is not None:
+            saved = settings.camera_buffers or {}
+            settings.camera_buffers = {camera["id"]: saved.get(camera["id"], CameraBuffers()) for camera in cameras}
         return {"group": group, "groups": groups, "layout_id": layout["id"] if layout else None,
                 "deployed_groups": [item for item in groups if item in deployments],
-                "settings": collector_settings(db, group) if group is not None else None}
+                "cameras": cameras, "settings": settings}
 
 
 @app.put("/api/collector-settings")
@@ -1415,6 +1445,12 @@ def save_collector_settings(settings: CollectorSettings, group: int = DEFAULT_GR
             require_online([group])
         if any(run.group == group and run.is_active() for run in runs.values()):
             raise HTTPException(409, f"请等待采集组 {group} 停止后再保存配置")
+        if settings.camera_buffers is None:
+            settings.camera_buffers = collector_settings(db, group).camera_buffers
+        else:
+            members = {camera["id"] for camera in layout_group_cameras(db, group)}
+            if settings.camera_buffers.keys() - members:
+                raise HTTPException(422, "队列设置包含不属于当前采集组的相机，请刷新页面")
         db.execute("INSERT OR REPLACE INTO layout_collector_settings VALUES(?,?,?)",
                    (layout_id, group, settings.json()))
     return settings
@@ -1461,8 +1497,14 @@ def current_mvs_batch(settings):
 def launch_camera(row, config, batch=None, layout=None, collection=None):
     group = camera_group(row["id"], layout, config)
     require_online([group])
+    buffers = None
+    if layout:
+        with closing(connect_db()) as db:
+            buffers = (collector_settings(db, group).camera_buffers or {}).get(row["id"])
+    if buffers is not None and buffers != CameraBuffers() and group_supports_pipeline_limits.get(group) is False:
+        raise HTTPException(409, f"采集组 {group} 的 C++ 版本尚不支持自定义队列容量，请部署新版")
     run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch,
-                    camera_number=row["camera_number"], group=group, collection=collection)
+                    camera_number=row["camera_number"], group=group, collection=collection, buffers=buffers)
     run.start()
     runs[row["id"]] = run
 

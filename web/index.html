@@ -304,6 +304,14 @@ a { color: #9bcfff }
       </div>
       <small>GPU 模式下，每路固定使用 1 个检测线程。</small>
     </fieldset>
+    <fieldset id="collector-camera-buffers" hidden disabled>
+      <legend>每台相机的队列与帧池</legend>
+      <p>CPU 和 GPU 共用这些容量。图像帧池也供采集和检测线程使用。</p>
+      <div class="scroll">
+        <table><thead><tr><th>相机</th><th>待检测队列（帧）</th><th>图像帧池（帧）</th>
+          <th>待写盘队列（条）</th></tr></thead><tbody id="collector-buffer-rows"></tbody></table>
+      </div>
+    </fieldset>
     <button id="collector-save" type="submit" disabled>保存采集配置</button>
     <p id="collector-settings-status" role="status"></p>
   </form>
@@ -741,10 +749,10 @@ function renderPipeline(cameras) {
     cell(row, c.name);
     metricsCell(row, [['收到', m.received], ['帧号缺口', m.frame_gaps], ['残帧 / 丢包', `${m.incomplete} / ${m.lost_packets}`],
       ['SDK 取帧失败', m.sdk_errors]]);
-    metricsCell(row, [['队列 / 峰值', `${m.capture_depth}/${m.queue_limit} / ${m.capture_peak}`],
+    metricsCell(row, [['队列 / 峰值', `${m.capture_depth}/${m.capture_queue_limit ?? m.queue_limit} / ${m.capture_peak}`],
       ['帧池容量 / 丢帧', `${m.frame_pool} / ${m.pool_drops}`], ['转换失败 / 队列丢帧', `${m.convert_errors} / ${m.capture_drops}`],
       ['检测完成 / 失败', `${m.detected} / ${m.detection_errors}`]]);
-    metricsCell(row, [['队列 / 峰值', `${m.writer_depth}/${m.queue_limit} / ${m.writer_peak}`],
+    metricsCell(row, [['队列 / 峰值', `${m.writer_depth}/${m.writer_queue_limit ?? m.queue_limit} / ${m.writer_peak}`],
       ['已输出 / 队列丢弃', `${m.output} / ${m.writer_drops}`], ['JPEG 失败的记录', m.write_errors], ['超上限省略的局部图', m.evidence_omitted]]);
     metricsCell(row, [['结果已保存', c.db_saved], ['SQLite 写入失败', c.db_errors]]);
   }
@@ -2009,8 +2017,13 @@ let loadedCollectorLayout = null;
 let collectorGroupDeployed = false;
 let collectorSettingsSaving = false;
 let collectorSettingsLoading = false;
+let collectorBufferCameras = [];
+const bufferLabels = {capture_queue:'待检测队列', frame_pool:'图像帧池', writer_queue:'待写盘队列'};
 
 function updateCollectorFields() {
+  const buffers = byId('collector-camera-buffers');
+  buffers.hidden = collectorBufferCameras.length === 0;
+  buffers.disabled = !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
   for (const mode of ['cpu', 'gpu']) {
     const panel = byId('collector-profile-' + mode);
     panel.hidden = collectorForm.elements.detection_backend.value !== mode;
@@ -2033,6 +2046,25 @@ function renderCollectorSettings(settings) {
       else field.value = value ?? '';
     }
   }
+  const rows = byId('collector-buffer-rows');
+  rows.replaceChildren();
+  for (const camera of collectorBufferCameras) {
+    const row = rows.insertRow();
+    row.dataset.camera = camera.id;
+    const label = '#' + camera.camera_number + ' · ' + camera.name;
+    cell(row, label);
+    for (const [key, caption] of Object.entries(bufferLabels)) {
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.min = '1';
+      input.max = '64';
+      input.required = true;
+      input.dataset.buffer = key;
+      input.value = settings.camera_buffers[camera.id][key];
+      input.setAttribute('aria-label', label + ' ' + caption);
+      cell(row, '').append(input);
+    }
+  }
   updateCollectorFields();
 }
 
@@ -2052,6 +2084,7 @@ async function loadCollectorSettings() {
     loadedCollectorLayout = data.layout_id;
     loadedCollectorGroup = data.group === null ? null : String(data.group);
     collectorGroupDeployed = data.deployed_groups.includes(data.group);
+    collectorBufferCameras = data.cameras;
     collectorGroup.value = loadedCollectorGroup ?? '';
     if (data.settings) renderCollectorSettings(data.settings);
     collectorStatus.textContent = loadedCollectorGroup === null ? '请在「MVS 相机」选择包含采集组的布局。' :
@@ -2059,6 +2092,7 @@ async function loadCollectorSettings() {
   } catch (error) {
     loadedCollectorGroup = null;
     collectorGroupDeployed = false;
+    collectorBufferCameras = [];
     collectorStatus.textContent = error.message;
   } finally {
     collectorSettingsLoading = false;
@@ -2083,6 +2117,12 @@ on('collector-settings', 'submit', async () => {
           field.value === '' ? null : field.valueAsNumber) : field.value
     ]));
   }
+  settings.camera_buffers = Object.fromEntries([...byId('collector-buffer-rows').rows].map(row => [
+    row.dataset.camera,
+    Object.fromEntries([...row.querySelectorAll('input[data-buffer]')].map(input => [
+      input.dataset.buffer, input.valueAsNumber
+    ]))
+  ]));
   const group = loadedCollectorGroup;
   collectorSettingsSaving = true;
   collectorSave.disabled = true;

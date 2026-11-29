@@ -11,12 +11,19 @@ struct DetectionOptions {
     std::optional<bool> cpu_fast_blackhat, fast_blackhat, batch_ccl, profile, profile_ccl;
 };
 
+struct PipelineLimits {
+    size_t capture_queue = 4;
+    size_t frame_pool = 8;
+    size_t writer_queue = 4;
+};
+
 struct EngineContext {
     std::function<void(const std::string&)> emit;
     std::function<bool(std::string&, bool)> take_command;
     const std::atomic_bool* cancelled = nullptr;
     int cuda = -1;
     DetectionOptions options;
+    PipelineLimits limits;
 };
 
 extern thread_local EngineContext* engine_context;

@@ -109,6 +109,23 @@ struct RpcError : std::runtime_error {
     int status;
 };
 
+PipelineLimits job_pipeline_limits(const cJSON* spec) {
+    PipelineLimits limits;
+    const auto* config = get(spec, "pipeline_limits");
+    if (!config) return limits;
+    if (!cJSON_IsObject(config)) throw RpcError(422, "相机队列容量配置无效");
+    auto read = [config](const char* key, size_t fallback) {
+        const auto* field = get(config, key);
+        if (!field) return fallback;
+        const auto value = number(field);
+        if (!(value >= 1 && value <= 64) || value != static_cast<size_t>(value))
+            throw RpcError(422, "相机队列容量必须是 1 到 64 的整数");
+        return static_cast<size_t>(value);
+    };
+    return {read("capture_queue", limits.capture_queue), read("frame_pool", limits.frame_pool),
+            read("writer_queue", limits.writer_queue)};
+}
+
 struct DatabaseError : std::runtime_error {
     DatabaseError(int result, const char* message) : std::runtime_error(message), code(result & 0xff) {}
     int code;
@@ -295,7 +312,8 @@ struct Job {
         : specification(copy(spec)), id(text(get(spec, "id"))), name(text(get(spec, "name"))),
           revision(number(get(spec, "revision"))), recipe(dump(get(spec, "recipe"))),
           args(arguments(get(spec, "args"))), path_index(number(get(spec, "path_index"))),
-          cuda(number(get(spec, "cuda"), -1)), trigger(cJSON_IsTrue(get(spec, "trigger"))) {}
+          cuda(number(get(spec, "cuda"), -1)), trigger(cJSON_IsTrue(get(spec, "trigger"))),
+          limits(job_pipeline_limits(spec)) {}
     Json specification;
     std::string id, name, state = "connecting", error, run;
     long long revision;
@@ -304,6 +322,7 @@ struct Job {
     size_t path_index;
     int cuda;
     bool trigger, blocked = false, resumed = false;
+    PipelineLimits limits;
     std::atomic_bool cancelled{false}, active{true};
     std::mutex mutex;
     std::condition_variable changed;
@@ -461,6 +480,7 @@ private:
         auto result = object();
         put(result.get(), "pid", num(getpid()));
         put(result.get(), "job_detection_options", boolean(true));
+        put(result.get(), "job_pipeline_limits", boolean(true));
         auto jobs = array();
         for (auto& entry : jobs_) push(jobs.get(), snapshot(*entry.second));
         put(result.get(), "jobs", std::move(jobs));
@@ -530,6 +550,8 @@ private:
             put(result, "layout_id", copy(layout));
         if (const auto* settings = get(job.specification.get(), "collection_settings"))
             put(result, "collection_settings", copy(settings));
+        if (const auto* limits = get(job.specification.get(), "pipeline_limits"))
+            put(result, "pipeline_limits", copy(limits));
     }
     void record(const std::shared_ptr<Job>& job, const std::string& run, Json result) {
         tag(*job, result.get());
@@ -613,6 +635,7 @@ private:
                 double previous_time = -1;
                 EngineContext context;
                 context.cuda = job->cuda;
+                context.limits = job->limits;
                 const auto* options = get(job->specification.get(), "detection_options");
                 const auto flag = [options](const char* name) -> std::optional<bool> {
                     const auto* value = get(options, name);
