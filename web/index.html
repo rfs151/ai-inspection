@@ -879,6 +879,8 @@ function renderCameraConfigs(cameras) {
 }
 
 async function refresh() {
+  const showResults = !byId('results-page').hidden;
+  if (!showResults && byId('cameras-page').hidden) return;
   const version = ++refreshVersion;
   const camera = byId('camera-filter').value;
   const filter = new URLSearchParams({camera_id:camera, verdict:byId('verdict').value,
@@ -898,6 +900,7 @@ async function refresh() {
     cameraFilter.value = selectedCamera;
     if (!draggingCameraSwitch) renderCameraConfigs(cameras);
   });
+  if (!showResults) return refreshCameras;
   const [, page, stats] = await Promise.all([
     refreshCameras, api('/api/results/page?' + filter), api('/api/stats?' + new URLSearchParams({camera_id:camera}))
   ]);
@@ -1225,8 +1228,21 @@ on('clear-results', 'click', async () => {
 });
 modeFields();
 loadDetectionThresholds();
-refresh().catch(error => notice(error.message));
-setInterval(() => { if (!document.hidden) refresh().catch(error => notice(error.message)); }, 3000);
+let refreshingVisiblePage = false;
+async function pollVisiblePage() {
+  if (refreshingVisiblePage || document.hidden) return;
+  refreshingVisiblePage = true;
+  try {
+    await refresh();
+  } catch (error) {
+    if (!byId('cameras-page').hidden || !byId('results-page').hidden) notice(error.message);
+  } finally {
+    refreshingVisiblePage = false;
+  }
+}
+window.addEventListener('hashchange', pollVisiblePage);
+pollVisiblePage();
+setInterval(pollVisiblePage, 3000);
 const demoForm = byId('demo-form');
 let demoPlan = null;
 let activeDemoRoll = null;
@@ -2110,13 +2126,21 @@ for (const action of ['start', 'stop']) {
   control.dataset.mvsActionDisabled = String(control.disabled);
   on(id, 'click', () => runMvsAction(path, action, mvsBlockedCameras, mvsRenderedLayoutId));
 }
-function pollMvsCell() {
-  if (mvsPendingAction) return;
+const mvsTimeoutMessage = '相机状态查询超时，页面将自动重试';
+let mvsPolling = false;
+async function pollMvsCell() {
+  if (mvsPendingAction || mvsPolling || byId('camera-run-page').hidden) return;
+  mvsPolling = true;
   const version = mvsActionVersion;
-  refreshMvsCell().catch(error => {
-    if (version !== mvsActionVersion) return;
-    notice(error.name === 'TimeoutError' ? '相机状态查询超时，页面将自动重试' : error.message);
-  });
+  try {
+    await refreshMvsCell();
+    if (byId('notice').textContent === mvsTimeoutMessage) notice();
+  } catch (error) {
+    if (version !== mvsActionVersion || byId('camera-run-page').hidden) return;
+    notice(error.name === 'TimeoutError' ? mvsTimeoutMessage : error.message);
+  } finally {
+    mvsPolling = false;
+  }
 }
 window.addEventListener('hashchange', pollMvsCell);
 pollMvsCell();
