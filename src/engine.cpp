@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -288,12 +289,13 @@ private:
 struct SimulatedDefect {
     const char* kind;
     cv::Rect box;
+    cv::Scalar value;
 };
 
 struct TissueRoll;
 struct SampleEvidence {
     std::shared_ptr<const TissueRoll> tissue;
-    double roll_y;
+    std::vector<SimulatedDefect> defects;
 };
 static cv::Mat render_sample_evidence(const SampleEvidence& sample, cv::Rect region, cv::Size size);
 
@@ -310,7 +312,7 @@ struct Inspection {
     std::optional<DetectionTiming> timing;
     const char* sample_kind = nullptr;
     const char* simulation_source = nullptr;
-    std::optional<SimulatedDefect> simulated_defect;
+    std::vector<SimulatedDefect> simulated_defect;
     std::optional<SampleEvidence> sample_evidence;
     std::vector<Defect> defects;
     bool detect_error = false;
@@ -761,10 +763,11 @@ static void publish_inspection(const Inspection& result) {
         json << ",\"captured_at_ms\":" << *result.captured_at_ms;
     if (result.sample_kind) json << ",\"sample_kind\":\"" << result.sample_kind << '"';
     if (result.simulation_source) json << ",\"simulation_source\":\"" << result.simulation_source << '"';
-    if (result.simulation_source && std::string_view(result.simulation_source) == "camera_reference") {
+    if (result.simulation_source) {
         json << ",\"simulated_defects\":[";
-        if (result.simulated_defect) {
-            const auto& item = *result.simulated_defect;
+        for (size_t i = 0; i < result.simulated_defect.size(); ++i) {
+            if (i) json << ',';
+            const auto& item = result.simulated_defect[i];
             json << "{\"type\":\"" << item.kind << "\",\"x\":" << item.box.x << ",\"y\":" << item.box.y
                  << ",\"width\":" << item.box.width << ",\"height\":" << item.box.height << '}';
         }
@@ -856,7 +859,7 @@ struct CapturedFrame {
     std::optional<double> roll_y_mm = std::nullopt;
     std::optional<int64_t> captured_at_ms = std::nullopt;
     const char* simulation_source = nullptr;
-    std::optional<SimulatedDefect> simulated_defect = std::nullopt;
+    std::vector<SimulatedDefect> simulated_defect;
     std::optional<SampleEvidence> sample_evidence = std::nullopt;
 };
 
@@ -1027,7 +1030,7 @@ private:
             result.placement = placement_;
             result.sample_kind = frame.sample_kind;
             result.simulation_source = frame.simulation_source;
-            result.simulated_defect = frame.simulated_defect;
+            result.simulated_defect = std::move(frame.simulated_defect);
             result.sample_evidence = std::move(frame.sample_evidence);
             try {
                 const auto start = Clock::now();
@@ -1313,9 +1316,32 @@ struct TissueRoll {
     }
 };
 
+static void paint_simulated_defect(cv::Mat& image, const SimulatedDefect& defect, cv::Point origin = {}) {
+    const auto& box = defect.box;
+    const cv::Rect visible = (box - origin) & cv::Rect({}, image.size());
+    if (visible.empty()) return;
+    const auto kind = std::string_view(defect.kind);
+    if (kind == "hair") {
+        image(visible).setTo(defect.value);
+    } else if (kind == "black_spot") {
+        // Include pixels by their centers so a small disk retains its physical area.
+        for (int y = visible.y; y < visible.br().y; ++y) {
+            const double dy = (2.0 * (y + origin.y - box.y) + 1) / box.height - 1;
+            auto* pixels = image.ptr<uchar>(y);
+            for (int x = visible.x; x < visible.br().x; ++x) {
+                const double dx = (2.0 * (x + origin.x - box.x) + 1) / box.width - 1;
+                if (dx * dx + dy * dy <= 1) pixels[x] = static_cast<uchar>(defect.value[0]);
+            }
+        }
+    } else {
+        cv::ellipse(image, cv::Point(box.x + box.width / 2, box.y + box.height / 2) - origin,
+                    {(box.width - 1) / 2, (box.height - 1) / 2}, 0, 0, 360, defect.value, cv::FILLED);
+    }
+}
+
 static cv::Mat render_sample_evidence(const SampleEvidence& sample, cv::Rect region, cv::Size size) {
     auto crop = sample.tissue->texture(region).clone();
-    sample.tissue->draw_defects(crop, sample.roll_y, region.tl());
+    for (const auto& defect : sample.defects) paint_simulated_defect(crop, defect, region.tl());
     if (crop.size() != size) cv::resize(crop, crop, size, 0, 0, cv::INTER_AREA);
     return crop;
 }
@@ -1620,64 +1646,103 @@ static cv::Mat camera_warmup_image(void* handle) {
     return image;
 }
 
-class ReferenceSimulation {
+class DefectSimulator {
 public:
-    ReferenceSimulation(const char* path, const Recipe& recipe, Fov fov)
-        : clean_(load_reference_image(path)), fov_(fov) {
+    DefectSimulator(cv::Mat clean, const Recipe& recipe, Fov fov, bool use_reference_mask)
+        : clean_(std::move(clean)), mask_(use_reference_mask ? recipe.reference_mask : cv::Mat{}), fov_(fov) {
         if (clean_.depth() != CV_8U || (clean_.channels() != 1 && clean_.channels() != 3))
             throw std::runtime_error("仿真参考图须为 8 位灰度或彩色图，请先在设备配置中适配");
-        for (const auto& kind : {std::pair{'b', "black_spot"}, {'h', "hair"}, {'d', "damage"}, {'s', "color_stain"}})
-            if (recipe.has(kind.first)) marks_.push_back(kind);
-        surface_ = recipe.reference_mask.empty() ? cv::Rect(0, 0, clean_.cols, clean_.rows) :
-                                                   cv::boundingRect(recipe.reference_mask);
+        surface_ = mask_.empty() ? cv::Rect({}, clean_.size()) : cv::boundingRect(mask_);
+        if (surface_.empty()) return;
+        if (clean_.channels() == 1) {
+            if (recipe.has('b')) add('b', "black_spot", 0.27, 0.27, {5, 5});
+            if (recipe.has('h')) add('h', "hair", 0.13, 5.5, {3, 48});
+            if (recipe.has('d')) add('d', "damage", 1.8, 1.7, {25, 30});
+        } else if (recipe.has('s')) {
+            add('s', "color_stain", 3, 2, {36, 24});
+        }
     }
 
     cv::Size size() const { return clean_.size(); }
     int channels() const { return clean_.channels(); }
 
-    std::optional<SimulatedDefect> draw(cv::Mat& image, unsigned long index) const {
+    std::vector<SimulatedDefect> draw(cv::Mat& image, const DefectInjection& injection) {
         clean_.copyTo(image);
-        if (marks_.empty() || index % 10) return std::nullopt;
-        const auto [kind, name] = marks_[(index / 10 - 1) % marks_.size()];
-        const cv::Point center(surface_.x + surface_.width / 2, surface_.y + surface_.height / 2);
-        const auto width = [&](double mm, int fallback) {
-            return cvRound(std::clamp(fov_.valid() ? mm * clean_.cols / fov_.width : double(fallback),
-                                      1., double(surface_.width)));
-        };
-        const auto height = [&](double mm, int fallback) {
-            return cvRound(std::clamp(fov_.valid() ? mm * clean_.rows / fov_.height : double(fallback),
-                                      1., double(surface_.height)));
-        };
-        auto box_at = [&](int columns, int rows) {
-            return cv::Rect(center.x - columns / 2, center.y - rows / 2, columns, rows) & surface_;
-        };
-        cv::Rect box;
-        if (kind == 'h') {
-            box = box_at(width(0.13, 3), height(5.5, 48));
-            image(box).setTo(cv::Scalar::all(24));
-        } else {
-            if (kind == 'd') box = box_at(width(1.8, 25), height(1.7, 30));
-            else if (kind == 's') box = box_at(width(3, 36), height(2, 24));
-            else box = box_at(width(0.24, 5), height(0.24, 5));
-            auto region = image(box);
-            cv::Scalar value = cv::Scalar::all(kind == 'd' ? 255 : 24);
-            if (kind == 's') {
-                const auto pixel = clean_.at<cv::Vec3b>(center);
-                value = {double(pixel[0]), double(pixel[1] + (pixel[1] < 128 ? 75 : -75)),
-                         double(pixel[2] + (pixel[2] < 128 ? 90 : -90))};
-                if (std::abs(value[1] - value[2]) < 35) value[2] = pixel[2] < 128 ? 0 : 255;
-            }
-            cv::ellipse(region, {box.width / 2, box.height / 2}, {(box.width - 1) / 2, (box.height - 1) / 2},
-                        0, 0, 360, value, cv::FILLED);
+        std::vector<SimulatedDefect> defects;
+        if (marks_.empty() || injection.mode == InjectionMode::off) return defects;
+        char selected = injection.kind;
+        if (injection.mode == InjectionMode::automatic && !injection.rates) {
+            if (!std::bernoulli_distribution(injection.rate / 100)(rng_)) return defects;
+            selected = marks_[std::uniform_int_distribution<size_t>(0, marks_.size() - 1)(rng_)].code;
         }
-        return SimulatedDefect{name, box};
+        for (const auto& mark : marks_) {
+            bool inject = mark.code == selected;
+            if (injection.mode == InjectionMode::automatic && injection.rates) {
+                const auto index = std::string_view("bhds").find(mark.code);
+                inject = std::bernoulli_distribution((*injection.rates)[index] / 100)(rng_);
+            }
+            if (inject)
+                if (auto defect = draw_mark(image, mark)) defects.push_back(*defect);
+        }
+        return defects;
     }
 
 private:
-    cv::Mat clean_;
+    struct Mark {
+        char code;
+        const char* name;
+        cv::Size size;
+    };
+
+    std::optional<SimulatedDefect> draw_mark(cv::Mat& image, const Mark& mark) {
+        auto position = random_position(mark.size);
+        if (!position) return std::nullopt;
+        const cv::Rect box(*position, mark.size);
+        cv::Scalar value = cv::Scalar::all(mark.code == 'd' ? 255 : 24);
+        if (mark.code == 's') {
+            const auto pixel = clean_.at<cv::Vec3b>(box.tl() + cv::Point(box.width / 2, box.height / 2));
+            value = {double(pixel[0]), double(pixel[1] + (pixel[1] < 128 ? 75 : -75)),
+                     double(pixel[2] + (pixel[2] < 128 ? 90 : -90))};
+            if (std::abs(value[1] - value[2]) < 35) value[2] = pixel[2] < 128 ? 0 : 255;
+        }
+        SimulatedDefect defect{mark.name, box, value};
+        paint_simulated_defect(image, defect);
+        return defect;
+    }
+
+    void add(char code, const char* name, double width, double height, cv::Size fallback) {
+        const auto pixels = [&](double mm, int resolution, double extent, int default_size, int limit) {
+            return cvRound(std::clamp(fov_.valid() ? mm * resolution / extent : double(default_size),
+                                      1., double(limit)));
+        };
+        marks_.push_back({code, name, {pixels(width, clean_.cols, fov_.width, fallback.width, surface_.width),
+                                      pixels(height, clean_.rows, fov_.height, fallback.height, surface_.height)}});
+    }
+
+    std::optional<cv::Point> random_position(cv::Size size) {
+        const int margin_x = std::min(16, (surface_.width - size.width) / 2);
+        const int margin_y = std::min(16, (surface_.height - size.height) / 2);
+        std::uniform_int_distribution<int> x(surface_.x + margin_x, surface_.br().x - size.width - margin_x);
+        std::uniform_int_distribution<int> y(surface_.y + margin_y, surface_.br().y - size.height - margin_y);
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const cv::Point position{x(rng_), y(rng_)};
+            if (mask_.empty() || cv::countNonZero(mask_(cv::Rect(position, size))) == size.area())
+                return position;
+        }
+        // Find valid placements for irregular product masks that occupy little of their bounding box.
+        cv::Mat valid;
+        cv::erode(mask_, valid, cv::Mat::ones(size, CV_8U), {0, 0}, 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+        std::vector<cv::Point> positions;
+        cv::findNonZero(valid, positions);
+        if (positions.empty()) return std::nullopt;
+        return positions[std::uniform_int_distribution<size_t>(0, positions.size() - 1)(rng_)];
+    }
+
+    cv::Mat clean_, mask_;
     Fov fov_;
     cv::Rect surface_;
-    std::vector<std::pair<char, const char*>> marks_;
+    std::vector<Mark> marks_;
+    std::mt19937 rng_{std::random_device{}()};
 };
 
 static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {},
@@ -1755,7 +1820,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     };
     Recipe capture_recipe = recipe;
     std::shared_ptr<TissueRoll> tissue;
-    std::optional<ReferenceSimulation> simulation;
+    std::optional<DefectSimulator> simulation;
     if (virtual_device && scan.mode == "area" && !reference_only) {
         capture_recipe.transmitted = recipe.has('d');
         capture_recipe.reference_mask.release(); // Simulated holes use the same bright-pixel test for either source.
@@ -1777,12 +1842,13 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
             tissue = std::make_shared<TissueRoll>(sample.c_str(), width, height, color ? 2 : 1, 300, view,
                                                   scan.fov.valid() ? scan.placement.x : 0, color, true);
             if (color) set_color_reference(capture_recipe, tissue->clean);
+            simulation.emplace(tissue->clean, recipe, view, false);
         } else {
             if (!reference_path[0]) throw std::runtime_error("MVS 虚拟相机需要先保存良品参考图");
-            simulation.emplace(reference_path, recipe, scan.fov);
+            simulation.emplace(load_reference_image(reference_path), recipe, scan.fov, true);
         }
     }
-    const auto reference_size = tissue ? tissue->clean.size() : simulation ? simulation->size() :
+    const auto reference_size = simulation ? simulation->size() :
         recipe.has('s') ? recipe.color_reference.size() : recipe.reference_mask.size();
     if (!reference_size.empty()) {
         const auto width = dimension("Width", scan.width);
@@ -1837,7 +1903,8 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     camera.grabbing = true;
     if (pipeline) {
         send_result("{\"event\":\"ready\",\"warmup_frames\":" + std::to_string(pipeline->warmed_frames()) +
-                    ",\"warmup_ms\":" + std::to_string(warmup_ms) + "}");
+                    ",\"warmup_ms\":" + std::to_string(warmup_ms) +
+                    (simulation ? ",\"defect_injection\":true}" : "}"));
         send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(detectors) + "," +
                     std::to_string(scan.writers) + "]}");
     }
@@ -1874,7 +1941,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         ++counters.received;
         ++index;
         std::shared_ptr<cv::Mat> image;
-        std::optional<SimulatedDefect> simulated_defect;
+        std::vector<SimulatedDefect> simulated_defect;
         const auto info = frame.stFrameInfo;
         const uint64_t frame_number = info.nFrameNum;
         if (index > 1) {
@@ -1911,15 +1978,12 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
             const bool mono = info.enPixelType == PixelType_Gvsp_Mono8 && source_size == size;
             if (simulation && (simulation->size() != cv::Size(info.nWidth, info.nHeight) ||
                                simulation->channels() != (mono ? 1 : 3)))
-                throw std::runtime_error("仿真参考图尺寸或色彩通道与相机实际输出不同");
-            if (tissue && (tissue->clean.size() != cv::Size(info.nWidth, info.nHeight) ||
-                           tissue->color == mono))
-                throw std::runtime_error("相机实际输出与内置样例所需的尺寸或色彩通道不同");
+                throw std::runtime_error("仿真底图尺寸或色彩通道与相机实际输出不同");
             try {
                 if (simulation) {
-                    simulated_defect = simulation->draw(*image, index);
-                } else if (tissue) {
-                    tissue->draw_frame(*image, roll_y);
+                    const auto injection = engine_context && engine_context->take_injection
+                        ? engine_context->take_injection() : DefectInjection{};
+                    simulated_defect = simulation->draw(*image, injection);
                 } else if (mono) {
                     image->create(info.nHeight, info.nWidth, CV_8UC1);
                     std::copy_n(frame.pBufAddr, size, image->data);
@@ -1951,11 +2015,11 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                         ",\"height\":" + std::to_string(image->rows) + "}");
             return;
         }
-        pipeline->submit({std::move(image), index, frame_number, simulation || tissue ? "area_roll" : nullptr, position_frame,
+        pipeline->submit({std::move(image), index, frame_number, simulation ? "area_roll" : nullptr, position_frame,
                          track_roll ? std::optional<double>{roll_y} : std::nullopt,
                          std::chrono::duration_cast<std::chrono::milliseconds>(received_at.time_since_epoch()).count(),
-                         simulation ? "camera_reference" : tissue ? "white_tissue" : nullptr, simulated_defect,
-                         tissue ? std::optional<SampleEvidence>{SampleEvidence{tissue, roll_y}} : std::nullopt});
+                         tissue ? "white_tissue" : simulation ? "camera_reference" : nullptr, simulated_defect,
+                         tissue ? std::optional<SampleEvidence>{SampleEvidence{tissue, simulated_defect}} : std::nullopt});
     }
     if (reference_only) throw std::runtime_error("参考图采集已取消");
 }

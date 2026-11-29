@@ -244,6 +244,15 @@ class CameraConfig(BaseModel):
     recipe: Recipe = Field(default_factory=Recipe)
 
 
+class DefectInjectionRequest(BaseModel):
+    mode: Literal["off", "automatic", "manual"]
+    rate: float = Field(default=0, ge=0, le=100)
+    kind: Literal["black_spot", "hair", "damage", "color_stain"] | None = None
+    kinds: list[Literal["black_spot", "hair", "damage", "color_stain"]] = Field(default_factory=list, max_items=4)
+    rates: tuple[float, float, float, float] | None = None
+    session: str
+
+
 def connect_db():
     db = sqlite3.connect(DATA / "inspection.sqlite3", timeout=5)
     db.row_factory = sqlite3.Row
@@ -1879,6 +1888,22 @@ def apply_camera_run_action(action, group, *, gpu_checked=False):
                         LOG.exception("Cannot roll back camera start %s", run.camera_id)
                 raise
         return {"count": len(pending)}
+
+
+@app.post("/api/cameras/{camera_id}/defect-injection")
+def control_defect_injection(camera_id: str, request: DefectInjectionRequest, layout_id: str | None = None):
+    with camera_action_lock, jobs_lock:
+        deployment = current_deployment(DATA)
+        if layout_id is not None and (deployment[0] or "") != layout_id:
+            raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
+        run = runs.get(camera_id)
+        if not run or not run.is_active() or run.is_stopping() or run.session != request.session:
+            raise HTTPException(409, "采集会话已变化，请重新打开缺陷注入")
+        if not run.state.get("defect_injection"):
+            raise HTTPException(409, "当前采集不支持缺陷注入")
+        run.update(collector_rpc("defect_injection", group=run.group, deployment=deployment,
+                                 id=camera_id, **request.dict(exclude_none=True)))
+        return run.state["defect_injection"]
 
 
 @app.post("/api/cameras/{camera_id}/{action}")

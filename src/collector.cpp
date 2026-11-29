@@ -327,6 +327,9 @@ struct Job {
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::string> commands;
+    DefectInjection injection;
+    std::deque<char> pending_injections;
+    bool supports_injection = false;
     Json metrics = object(), threads = own(cJSON_CreateNull()), latest_ng = own(cJSON_CreateNull());
     Json requested_threads = own(cJSON_CreateNull());
     std::map<std::string, double> loss_counts;
@@ -390,6 +393,51 @@ public:
         if (action == "stop") {
             forget(id);
             cancel(job);
+        } else if (action == "defect_injection") {
+            std::lock_guard guard(job.mutex);
+            if (job.cancelled || job.state != "capturing" || !job.supports_injection)
+                throw RpcError(409, "请先启动支持缺陷注入的 MVS 虚拟面阵相机");
+            if (text(get(command, "session")) != job.run)
+                throw RpcError(409, "采集会话已变化，请重新打开缺陷注入");
+            const auto mode = text(get(command, "mode"));
+            const auto kind = text(get(command, "kind"));
+            const auto rate = number(get(command, "rate"), -1);
+            if ((mode != "off" && mode != "automatic" && mode != "manual") || !(rate >= 0 && rate <= 100))
+                throw RpcError(422, "注入模式或缺陷率无效");
+            const auto selected = mode == "manual" ? InjectionMode::manual :
+                mode == "automatic" ? InjectionMode::automatic : InjectionMode::off;
+            DefectInjection settings{selected, rate, 0, std::nullopt};
+            if (const auto* rates = get(command, "rates"); rates) {
+                if (!cJSON_IsArray(rates) || cJSON_GetArraySize(rates) != 4)
+                    throw RpcError(422, "需要提供四种缺陷的注入率");
+                settings.rates.emplace();
+                for (int i = 0; i < 4; ++i) {
+                    const double value = number(cJSON_GetArrayItem(rates, i), -1);
+                    if (!(value >= 0 && value <= 100)) throw RpcError(422, "缺陷率必须在 0–100% 之间");
+                    (*settings.rates)[i] = value;
+                }
+            }
+            std::string queued;
+            const auto* recipe = get(job.specification.get(), "recipe");
+            const auto queue_kind = [&](const std::string& name) {
+                for (const auto& [key, code] : {std::pair{"black_spot", 'b'}, {"hair", 'h'},
+                                               {"damage", 'd'}, {"color_stain", 's'}}) {
+                    if (name == key && selected == InjectionMode::manual && cJSON_IsTrue(get(recipe, key))) {
+                        if (queued.find(code) == std::string::npos) queued += code;
+                        return;
+                    }
+                }
+                throw RpcError(422, "请选择此相机已启用的缺陷类型");
+            };
+            if (!kind.empty()) queue_kind(kind);
+            const auto* kinds = get(command, "kinds");
+            for (int i = 0; i < cJSON_GetArraySize(kinds); ++i)
+                queue_kind(text(cJSON_GetArrayItem(kinds, i)));
+            if (selected == job.injection.mode && job.pending_injections.size() + queued.size() > 32)
+                throw RpcError(429, "缺陷注入队列已满");
+            if (selected != job.injection.mode) job.pending_injections.clear();
+            job.injection = settings;
+            job.pending_injections.insert(job.pending_injections.end(), queued.begin(), queued.end());
         } else if (action == "trigger" || action == "threads") {
             std::lock_guard guard(job.mutex);
             if (job.cancelled) throw RpcError(409, "采集正在停止");
@@ -465,6 +513,18 @@ private:
         put(state.get(), "db_errors", num(job.db_errors));
         put(state.get(), "db_pending", num(job.pending));
         put(state.get(), "warmup", copy(job.warmup.get()));
+        if (job.supports_injection) {
+            auto injection = object();
+            put(injection.get(), "mode", str(job.injection.mode == InjectionMode::manual ? "manual" :
+                job.injection.mode == InjectionMode::automatic ? "automatic" : "off"));
+            put(injection.get(), "rate", num(job.injection.rate));
+            if (job.injection.rates) {
+                auto rates = array();
+                for (double rate : *job.injection.rates) push(rates.get(), num(rate));
+                put(injection.get(), "rates", std::move(rates));
+            }
+            put(state.get(), "defect_injection", std::move(injection));
+        }
         put(state.get(), "db_waiting_for_lock", boolean(waiting_for_database));
         put(state.get(), "actual_fps", job.actual_fps < 0 ? copy(nullptr) : num(job.actual_fps));
         put(state.get(), "actual_detect_fps", job.actual_detect < 0 ? copy(nullptr) : num(job.actual_detect));
@@ -615,6 +675,8 @@ private:
                 std::lock_guard lock(job->mutex);
                 job->run = run;
                 job->state = "connecting";
+                job->pending_injections.clear();
+                job->supports_injection = false;
                 job->connecting_since = now_ms();
                 job->warmup = own(cJSON_CreateNull());
                 job->frame = 0;
@@ -639,6 +701,16 @@ private:
                 context.limits = job->limits;
                 context.options = detection_options(job->specification.get());
                 context.cancelled = &job->cancelled;
+                context.take_injection = [job] {
+                    std::lock_guard lock(job->mutex);
+                    if (job->cancelled) return DefectInjection{};
+                    auto injection = job->injection;
+                    if (!job->pending_injections.empty()) {
+                        injection.kind = job->pending_injections.front();
+                        job->pending_injections.pop_front();
+                    }
+                    return injection;
+                };
                 context.take_command = [job](std::string& command, bool blocking) {
                     std::unique_lock lock(job->mutex);
                     auto ready = [&] { return job->cancelled || !job->commands.empty(); };
@@ -694,6 +766,7 @@ private:
                         std::lock_guard lock(job->mutex);
                         if (event == "threads") job->threads = copy(get(message.get(), "counts"));
                         else {
+                            job->supports_injection = cJSON_IsTrue(get(message.get(), "defect_injection"));
                             if (const auto* frames = get(message.get(), "warmup_frames")) {
                                 job->warmup = object();
                                 put(job->warmup.get(), "frames", copy(frames));
