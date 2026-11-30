@@ -313,7 +313,7 @@ struct Inspection {
     std::optional<DetectionTiming> timing;
     const char* sample_kind = nullptr;
     const char* simulation_source = nullptr;
-    std::vector<SimulatedDefect> simulated_defect;
+    std::vector<SimulatedDefect> simulated_defect{};
     std::optional<SampleEvidence> sample_evidence;
     std::vector<Defect> defects;
     bool detect_error = false;
@@ -862,7 +862,7 @@ struct CapturedFrame {
     std::optional<double> roll_y_mm = std::nullopt;
     std::optional<int64_t> captured_at_ms = std::nullopt;
     const char* simulation_source = nullptr;
-    std::vector<SimulatedDefect> simulated_defect;
+    std::vector<SimulatedDefect> simulated_defect{};
     std::optional<SampleEvidence> sample_evidence = std::nullopt;
     Clock::time_point queued_at = Clock::now();
 };
@@ -1624,7 +1624,7 @@ static void append_dimensions(std::ostream& result, MV_CC_DEVICE_INFO* device) {
         MVCC_INTVALUE_EX value{};
         if (MV_CC_GetIntValueEx(camera.handle, item.first, &value) == MV_OK && value.nCurValue > 0) {
             result << ",\"" << item.second << "\":" << value.nCurValue;
-            if (is_virtual_gige(*device) && std::string_view(item.first).size() <= 6) {
+            if (std::string_view(item.first) == "Width" || std::string_view(item.first) == "Height") {
                 result << ",\"" << item.second << "_min\":" << value.nMin
                        << ",\"" << item.second << "_limit\":" << value.nMax
                        << ",\"" << item.second << "_step\":" << value.nInc;
@@ -2260,6 +2260,7 @@ static void capture_group() {
 static int engine_command(int argc, char** argv) {
         const std::string command = argc > 1 ? argv[1] : "";
         if (command == "interfaces" && argc == 2) {
+#ifdef WITH_MVS
             Mvs sdk;
             MV_INTERFACE_INFO_LIST interfaces{};
             check(MV_CC_EnumInterfaces(MV_CXP_INTERFACE | MV_CAMERALINK_INTERFACE | MV_XOF_INTERFACE |
@@ -2277,6 +2278,9 @@ static int engine_command(int argc, char** argv) {
             }
             result << ']';
             send_result(result.str());
+#else
+            send_result("[]");
+#endif
         } else if (command == "opencv-info" && argc == 2) {
 #ifdef WITH_OPENCV_CUDA
             const bool built_with_cuda = true;

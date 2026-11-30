@@ -110,7 +110,7 @@ a { color: #9bcfff }
 <aside class="sidebar">
   <h1>相机缺陷检测</h1>
   <nav id="main-nav" aria-label="主菜单">
-    <a href="#camera-run-page" aria-current="page">MVS 相机</a>
+    <a href="#camera-run-page" aria-current="page">采集检测</a>
     <a href="#cameras-page">设备配置</a>
     <a href="#camera-layout-page">相机布局</a>
     <a href="#collector-settings-page">采集配置</a>
@@ -147,8 +147,8 @@ a { color: #9bcfff }
       <label>工位排号<input name="station_row" type="number" min="0" max="99" value="0"></label>
       <label>横向原点 X（mm）<input name="position_x_mm" type="number" step="any" value="0"></label>
       <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" step="any" value="0"></label>
-      <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required></label>
-      <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required></label>
+      <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required><small id="area-width-capability"></small></label>
+      <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required><small id="area-height-capability"></small></label>
       <label>单帧像素数（MP）<output id="camera-frame-pixels">未读取</output></label>
       <label id="area-pitch-x-row" data-area>物方横向间距（mm/px）<input id="area-pitch-x" readonly></label>
       <label id="area-pitch-y-row" data-area>物方纵向间距（mm/px）<input id="area-pitch-y" readonly></label>
@@ -229,7 +229,7 @@ a { color: #9bcfff }
   </div>
 </section>
 <section class="panel" id="camera-run-page" aria-labelledby="camera-run-title" hidden>
-  <h2 id="camera-run-title" tabindex="-1">MVS 相机</h2>
+  <h2 id="camera-run-title" tabindex="-1">采集检测</h2>
   <div class="row">
     <label>采集布局<select id="layout-selection" disabled></select></label>
     <span id="mvs-layout-name"></span>
@@ -251,7 +251,7 @@ a { color: #9bcfff }
     <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
     <label>缺陷注入<select id="mvs-injection-mode">
       <option value="off">不注入</option>
-      <option value="automatic">自动注入</option>
+      <option value="automatic" selected>自动注入</option>
       <option value="manual">手动注入</option>
     </select></label>
     <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
@@ -358,7 +358,7 @@ a { color: #9bcfff }
       <label>采集组<select id="collector-group" disabled></select></label>
       <label>生效模式<select name="detection_backend"><option value="cpu">CPU</option><option value="gpu">GPU（CUDA）</option></select></label>
     </div>
-    <p>每组只能启用一种检测模式。停止该组后保存配置，再到「MVS 相机」启动该组即可生效。</p>
+    <p>每组只能启用一种检测模式。停止该组后保存配置，再到「采集检测」启动该组即可生效。</p>
     <fieldset id="collector-profile-cpu">
       <legend>CPU 配置</legend>
       <div class="grid">
@@ -507,13 +507,8 @@ a { color: #9bcfff }
 </section>
 <section class="panel" id="results-page" aria-labelledby="results-title" hidden>
   <h2 id="results-title" tabindex="-1">检测结果</h2>
-  <form id="replay" class="row">
-    <label>回放相机参数<select id="replay-camera"><option value="">使用设备表单参数</option></select></label>
-    <label>待检图片<input type="file" id="replay-file" accept="image/*" required></label>
-    <button type="submit">执行回放检测</button>
-  </form>
   <div class="row"><select id="camera-filter" aria-label="相机筛选"><option value="">所有来源</option></select>
-    <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option>NG</option><option value="INCOMPLETE">未完成</option></select>
+    <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option selected>NG</option><option value="INCOMPLETE">未完成</option></select>
     <button id="refresh">刷新</button><button id="clear-results" class="danger">清除全部历史</button></div>
   <p class="stats" id="stats"></p>
   <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>检测计时</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
@@ -919,7 +914,6 @@ function updateLinePeriod() {
 }
 function setEditing(config) {
   edit = config;
-  byId('replay-camera').value = edit?.id ?? '';
 }
 function fillCameraFields(config) {
   for (const field of cameraForm.elements) {
@@ -1285,9 +1279,6 @@ async function refresh() {
     if (version < renderedCameraVersion) return;
     renderedCameraVersion = version;
     listedCameras = cameras;
-    const replayCamera = byId('replay-camera');
-    replayCamera.replaceChildren(new Option('使用设备表单参数', ''), ...cameras.map(c => new Option(c.name, c.id)));
-    replayCamera.value = edit?.id ?? '';
     renderPipeline(cameras);
     const cameraFilter = byId('camera-filter');
     const selectedCamera = cameraFilter.value;
@@ -1421,6 +1412,12 @@ on('devices', 'change', () => {
   const device = devices[Number(key)];
   discoveredFrameSize = device.width && device.height ? [device.width, device.height] : null;
   selectedVirtualGigE = Boolean(device.mvs_virtual);
+  for (const [axis, key] of [['width', 'width'], ['height', 'height']]) {
+    const step = device[`${key}_step`];
+    byId(`area-${axis}-capability`).textContent = step
+      ? `设备范围 ${device[`${key}_min`]}–${device[`${key}_limit`]} px，步进 ${step} px`
+      : '';
+  }
   if (device.camera_id && device.camera_id !== cameraDialogTarget?.id) {
     const registered = listedCameras.find(camera => camera.id === device.camera_id);
     if (!cameraDialogTarget && registered?.state === 'stopped') {
@@ -1634,11 +1631,6 @@ function resetCameraEditor() {
   setReference('');
   modeFields();
 }
-byId('replay-camera').addEventListener('change', event => {
-  const camera = listedCameras.find(c => c.id === event.target.value);
-  if (camera) loadCamera(camera);
-  else resetCameraEditor();
-});
 const documentThresholds = {spot_kernel_radius:3, spot_mm:.20, hair_mm:5, damage_mm2:1, delta_e:5, stain_area_mm2:1};
 const documentReferences = {
   contrast: '文档采用局部 μ+4σ 和候选对比度下限，当前使用固定暗残差阈值。',
@@ -1711,23 +1703,6 @@ async function selectEditorReference(file, filename, version) {
 }
 
 on('edit-capture-reference', 'click', () => captureCameraReference(cameraDialogTarget, cameraDialogVersion));
-on('replay', 'submit', async () => {
-  const file = byId('replay-file').files[0];
-  if (!file) throw new Error('请先选择待检图片');
-  const params = new URLSearchParams({...selectedDefectTypes(), reference: edit?.recipe.reference ?? reference});
-  const fields = cameraForm.elements;
-  const width = edit ? edit.fov_width_mm : Number(fields.fov_width_mm.value);
-  const pitch = fields.line_pitch_mm.disabled ? 0 : Number(fields.line_pitch_mm.value);
-  const height = edit ? edit.effective_height_mm : pitch ? pitch * Number(fields.line_height.value) : Number(fields.fov_height_mm.value);
-  if (width && height) {
-    params.set('fov_width_mm', width);
-    params.set('fov_height_mm', height);
-  }
-  const result = await api('/api/replay?' + params, {method:'POST', body:file});
-  resetPage();
-  notice(`回放完成 · ${result.verdict} · ${result.defects.length} 个缺陷`);
-  await refresh();
-});
 for (const [id, event] of [['refresh','click'], ['verdict','change'], ['camera-filter','change'], ['page-size','change']]) {
   on(id, event, () => { resetPage(); return refresh(); });
 }
@@ -2194,6 +2169,14 @@ const injectionKindInputs = [];
 let injectionCameras = [];
 let injectionLayoutId = '';
 let injectionRates = [1, 1, 1, 1];
+const injectionRatesStorageKey = 'mvs-injection-rates-v1';
+try {
+  const savedRates = JSON.parse(localStorage.getItem(injectionRatesStorageKey) || 'null');
+  if (Array.isArray(savedRates) && savedRates.length === 4 &&
+      savedRates.every(rate => Number.isFinite(rate) && rate >= 0 && rate <= 100)) {
+    injectionRates = savedRates;
+  }
+} catch (error) {}
 let injectionBusy = false;
 const appliedInjectionSettings = new Map();
 
@@ -2207,7 +2190,7 @@ function injectionField(panel, title, properties) {
 
 for (const [kind, title] of Object.entries(types)) {
   injectionRateInputs.push(injectionField(injectionRatesPanel, title + '（%）',
-    {type:'number', min:'0', max:'100', step:'any', value:'1', required:true}));
+    {type:'number', min:'0', max:'100', step:'any', value:String(injectionRates[injectionRateInputs.length]), required:true}));
   injectionKindInputs.push(injectionField(injectionKindsPanel, title, {type:'checkbox', value:kind}));
 }
 
@@ -2276,6 +2259,8 @@ injectionMode.addEventListener('change', () => {
   updateInjectionButtons();
   void syncInjectionSettings();
 });
+injectionRatesPanel.hidden = injectionMode.value !== 'automatic';
+injectionKindsPanel.hidden = injectionMode.value !== 'manual';
 injectionRatesPanel.addEventListener('change', () => {
   const invalid = injectionRateInputs.find(input => !input.validity.valid);
   if (invalid) {
@@ -2283,6 +2268,9 @@ injectionRatesPanel.addEventListener('change', () => {
     return;
   }
   injectionRates = injectionRateInputs.map(input => input.valueAsNumber);
+  try {
+    localStorage.setItem(injectionRatesStorageKey, JSON.stringify(injectionRates));
+  } catch (error) {}
   void syncInjectionSettings();
 });
 injectionKindsPanel.addEventListener('change', updateInjectionButtons);
@@ -2841,7 +2829,7 @@ async function controlCollectorService(group, action, layoutId) {
   if (serviceBusy) return;
   const label = {start:'启动', stop:'停止', restart:'重启'}[action];
   if (action !== 'start' && !await confirmAction(label + '采集组 ' + group.group,
-      action === 'restart' ? '重启会停止该组当前采集。新进程就绪后，请在 MVS 相机页重新启动采集。' :
+      action === 'restart' ? '重启会停止该组当前采集。新进程就绪后，请在「采集检测」页重新启动采集。' :
         '停止进程会结束该组正在运行的采集和检测。', label, true)) return;
   if (serviceBusy) return;
   serviceBusy = true;
@@ -3088,7 +3076,7 @@ async function loadCollectorSettings() {
     collectorBufferCameras = data.cameras;
     collectorGroup.value = loadedCollectorGroup ?? '';
     if (data.settings) renderCollectorSettings(data.settings);
-    collectorStatus.textContent = loadedCollectorGroup === null ? '请在「MVS 相机」选择包含采集组的布局。' :
+    collectorStatus.textContent = loadedCollectorGroup === null ? '请在「采集检测」选择包含采集组的布局。' :
       collectorGroupDeployed ? '' : '该组尚未部署，部署后可保存配置。';
   } catch (error) {
     loadedCollectorGroup = null;

@@ -18,13 +18,20 @@ if [[ "$command" == start || "$command" == daemon || "$command" == restart || "$
 fi
 
 case "$command" in
-  build)
-    options=(-DINSPECTION_WITH_OPENCV_CUDA=ON)
+  build|build-gpu|build-cpu)
+    if [[ "$command" == build-cpu ]]; then
+      build_dir=build/cpu
+      options=(-DINSPECTION_WITH_OPENCV_CUDA=OFF)
+    else
+      build_dir=build/gpu
+      options=(-DINSPECTION_WITH_OPENCV_CUDA=ON)
+    fi
+    options+=("-DMVS_ROOT=${MVS_ROOT:-/opt/MVS}")
     if [[ -z "${CUDACXX:-}" && -x /usr/local/cuda/bin/nvcc ]]; then
       export CUDACXX=/usr/local/cuda/bin/nvcc
     fi
     opencv_config="${OpenCV_DIR:-}"
-    if [[ -z "$opencv_config" && -f build/opencv-cuda-sdk/lib/cmake/opencv4/OpenCVConfig.cmake ]]; then
+    if [[ -z "$opencv_config" && -f build/opencv-cuda-sdk/lib/cmake/opencv4/OpenCVConfig.cmake && "$command" != build-cpu ]]; then
       opencv_config="$PWD/build/opencv-cuda-sdk/lib/cmake/opencv4"
     fi
     if [[ -n "$opencv_config" ]]; then
@@ -33,8 +40,9 @@ case "$command" in
     if [[ -n "${CMAKE_CUDA_ARCHITECTURES:-}" ]]; then
       options+=("-DCMAKE_CUDA_ARCHITECTURES=$CMAKE_CUDA_ARCHITECTURES")
     fi
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMVS_ROOT="${MVS_ROOT:-/opt/MVS}" "${options[@]}"
-    cmake --build build --parallel
+    cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Release "${options[@]}"
+    cmake --build "$build_dir" --parallel
+    cmake -E copy "$build_dir/inspection_engine" build/inspection_engine
     ;;
   start|daemon|status|stop|restart|collector-start|collector-status|collector-stop|collector-restart)
     exec "$python" - "$command" "${2:-}" <<'PY'
@@ -300,5 +308,5 @@ if command == "start":
     os.execvpe(interpreter, web_args(interpreter, host, port), env)
 PY
     ;;
-  *) echo "用法：$0 build | start | daemon | status | stop | restart | collector-start | collector-status [组号] | collector-stop [组号] | collector-restart [组号]" >&2; exit 1 ;;
+  *) echo "用法：$0 build-cpu | build-gpu | build（GPU 别名） | start | daemon | status | stop | restart | collector-start | collector-status [组号] | collector-stop [组号] | collector-restart [组号]" >&2; exit 1 ;;
 esac
