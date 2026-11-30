@@ -305,8 +305,6 @@ a { color: #9bcfff }
   </div>
   <canvas id="mvs-map" width="720" height="170" style="display:block;width:100%;height:170px" role="img" aria-label="MVS 缺陷位置图，横轴为估算卷长，纵轴为幅宽。"></canvas>
   <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>检测计时</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
-  <h3>估算纵向覆盖缺口</h3>
-  <div class="scroll"><table><thead><tr><th>相机</th><th>卷长起点（mm）</th><th>卷长终点（mm）</th></tr></thead><tbody id="mvs-gaps"></tbody></table></div>
 </section>
 <section class="panel" id="service-management-page" aria-labelledby="service-management-title" hidden>
   <h2 id="service-management-title" tabindex="-1">服务管理</h2>
@@ -2550,14 +2548,6 @@ function renderMvsResults(status) {
       details.append(item);
       appendImageLink(evidence, d.image, '查看局部图', true);
     }
-  }
-  const gaps = byId('mvs-gaps');
-  gaps.replaceChildren();
-  for (const g of [...status.gaps].reverse()) {
-    const row = gaps.insertRow();
-    cell(row, '#' + g.camera_number);
-    cell(row, mvsNumber(g.begin_mm));
-    cell(row, mvsNumber(g.end_mm));
   }
 }
 
