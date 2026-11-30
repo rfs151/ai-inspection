@@ -309,6 +309,7 @@ struct Inspection {
     std::optional<double> roll_y_mm;
     std::optional<int64_t> captured_at_ms;
     double elapsed_ms = 0;
+    std::optional<double> capture_queue_wait_ms;
     std::optional<DetectionTiming> timing;
     const char* sample_kind = nullptr;
     const char* simulation_source = nullptr;
@@ -749,6 +750,8 @@ static void publish_inspection(const Inspection& result) {
     json << std::setprecision(10) << "{\"verdict\":\"" << verdict << "\",\"frame\":" << result.frame
          << ",\"width\":" << result.size.width << ",\"height\":" << result.size.height
          << ",\"elapsed_ms\":" << result.elapsed_ms;
+    if (result.capture_queue_wait_ms)
+        json << ",\"capture_queue_wait_ms\":" << *result.capture_queue_wait_ms;
     if (result.placement.row) {
         json << ",\"station_row\":" << result.placement.row
              << ",\"position_scope\":\"" << (result.roll_y_mm ? "host_estimate" : result.placement.cumulative ?
@@ -861,6 +864,7 @@ struct CapturedFrame {
     const char* simulation_source = nullptr;
     std::vector<SimulatedDefect> simulated_defect;
     std::optional<SampleEvidence> sample_evidence = std::nullopt;
+    Clock::time_point queued_at = Clock::now();
 };
 
 class Workers {
@@ -906,6 +910,11 @@ public:
              int detect_delay = 0, int write_delay = 0, int detectors = 1, int writers = 1, cv::Mat warmup = {})
         : recipe_(recipe), destination_(destination), mask_(std::move(mask)), fov_(fov), placement_(placement),
           detect_delay_(detect_delay), write_delay_(write_delay), warmup_image_(std::move(warmup)) {
+        for (const char* stage : {"gpu_path_wall", "host_input", "host_silhouette", "host_component_readback",
+                                  "host_geometry", "host_evidence_crop"})
+            detect_stage_times_.try_emplace(stage);
+        for (const char* stage : cuda_phase_names) detect_stage_times_.try_emplace(stage);
+        for (const char* stage : {"evidence_write", "result_publish"}) write_stage_times_.try_emplace(stage);
         resize(detectors, writers);
         if (!warmup_image_.empty()) {
             std::unique_lock lock(warmup_mutex_);
@@ -993,9 +1002,11 @@ private:
     class Timings {
     public:
         void add(Clock::time_point start) {
+            add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        }
+        void add(double milliseconds) {
             std::lock_guard lock(mutex_);
-            values_[count_++ % values_.size()] =
-                std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            values_[count_++ % values_.size()] = milliseconds;
         }
 
         std::pair<double, double> percentiles() {
@@ -1007,11 +1018,47 @@ private:
             return {ordered[(95 * size + 99) / 100 - 1], ordered[(99 * size + 99) / 100 - 1]};
         }
 
+        size_t count() {
+            std::lock_guard lock(mutex_);
+            return count_;
+        }
+
     private:
         std::mutex mutex_;
         std::array<double, 128> values_{};
         size_t count_ = 0;
     };
+
+    static void append_stage_percentiles(std::ostringstream& msg, const char* key,
+                                         std::map<std::string, Timings>& stages, bool p95) {
+        msg << ",\"" << key << "\":{";
+        bool first = true;
+        for (auto& [name, times] : stages) {
+            if (!times.count()) continue;
+            const auto values = times.percentiles();
+            if (!first) msg << ',';
+            msg << '"' << name << "\":" << (p95 ? values.first : values.second);
+            first = false;
+        }
+        msg << '}';
+    }
+
+    void record_detection_stages(const Inspection& result) {
+        if (!result.timing) return;
+        const auto& timing = *result.timing;
+        const auto add = [this](const char* name, double value) {
+            if (value > 0) detect_stage_times_.at(name).add(value);
+        };
+        if (result.used_cuda) add("gpu_path_wall", timing.host_cuda_attempt);
+        add("host_input", timing.host_input);
+        add("host_silhouette", timing.host_silhouette);
+        add("host_component_readback", timing.host_component_readback);
+        add("host_geometry", timing.host_geometry);
+        add("host_evidence_crop", timing.host_evidence_crop);
+        if (result.used_cuda)
+            for (size_t i = 0; i < timing.cuda.size(); ++i)
+                add(cuda_phase_names[i], timing.cuda[i]);
+    }
 
     void detect_frames(const std::atomic_bool& retiring) {
         CapturedFrame frame{};
@@ -1032,11 +1079,13 @@ private:
             result.simulation_source = frame.simulation_source;
             result.simulated_defect = std::move(frame.simulated_defect);
             result.sample_evidence = std::move(frame.sample_evidence);
+            result.capture_queue_wait_ms = std::chrono::duration<double, std::milli>(
+                Clock::now() - frame.queued_at).count();
             try {
-                const auto start = Clock::now();
                 if (detect_delay_) std::this_thread::sleep_for(std::chrono::milliseconds(detect_delay_));
                 inspect(result, *frame.image, recipe_, mask_);
-                detect_times_.add(start);
+                detect_times_.add(result.elapsed_ms);
+                record_detection_stages(result);
                 ++counters.detected;
             } catch (const std::exception& error) {
                 std::cerr << error.what() << '\n';
@@ -1077,8 +1126,12 @@ private:
             << ",\"capture_depth\":" << capture_depth << ",\"capture_peak\":" << capture_peak
             << ",\"writer_depth\":" << writer_depth << ",\"writer_peak\":" << writer_peak
             << ",\"detect_p95_ms\":" << detect_p95 << ",\"detect_p99_ms\":" << detect_p99
-            << ",\"write_p95_ms\":" << write_p95 << ",\"write_p99_ms\":" << write_p99
-            << ",\"queue_limit\":" << limits_.capture_queue
+            << ",\"write_p95_ms\":" << write_p95 << ",\"write_p99_ms\":" << write_p99;
+        append_stage_percentiles(msg, "detect_stage_p95_ms", detect_stage_times_, true);
+        append_stage_percentiles(msg, "detect_stage_p99_ms", detect_stage_times_, false);
+        append_stage_percentiles(msg, "write_stage_p95_ms", write_stage_times_, true);
+        append_stage_percentiles(msg, "write_stage_p99_ms", write_stage_times_, false);
+        msg << ",\"queue_limit\":" << limits_.capture_queue
             << ",\"capture_queue_limit\":" << limits_.capture_queue
             << ",\"writer_queue_limit\":" << limits_.writer_queue << "}}";
         send_result(msg.str());
@@ -1095,10 +1148,14 @@ private:
                 if (state == BoundedQueue<Inspection>::Read::item) {
                     const auto start = Clock::now();
                     if (write_delay_) std::this_thread::sleep_for(std::chrono::milliseconds(write_delay_));
+                    const auto evidence_start = Clock::now();
                     write_inspection(job, destination_);
+                    write_stage_times_.at("evidence_write").add(evidence_start);
                     write_times_.add(start);
                     if (job.evidence_error) ++counters.write_errors;
+                    const auto publish_start = Clock::now();
                     publish_inspection(job);
+                    write_stage_times_.at("result_publish").add(publish_start);
                     ++counters.output;
                     job = {};
                 }
@@ -1127,6 +1184,7 @@ private:
     std::atomic_bool writer_failed_{false};
     int detect_delay_, write_delay_;
     Timings detect_times_, write_times_;
+    std::map<std::string, Timings> detect_stage_times_, write_stage_times_;
     cv::Mat warmup_image_;
     std::mutex warmup_mutex_;
     std::condition_variable warmup_done_;
@@ -1605,16 +1663,28 @@ struct CameraScan {
     int detectors = 1, writers = 1;
 };
 
-static void configure_scan(void* handle, const CameraScan& scan) {
+struct LineRateDiagnostics {
+    int requested = 0;
+    int write_status = MV_OK;
+    int configured_status = MV_OK;
+    int64_t configured = 0;
+    int resulting_status = MV_OK;
+    int64_t resulting = 0;
+    int frame_status = MV_OK;
+    double frame_rate = 0;
+};
+
+static LineRateDiagnostics configure_scan(void* handle, const CameraScan& scan) {
+    LineRateDiagnostics diagnostics;
     if (scan.mode == "area") {
         if (scan.width > 0) check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
         if (scan.height > 0) check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
         check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Select continuous acquisition");
-        return;
+        return diagnostics;
     }
     check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
     check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
-    if (scan.mode == "line_device") return;
+    if (scan.mode == "line_device") return diagnostics;
     if (scan.mode != "line_internal") throw std::runtime_error("Invalid camera scan configuration");
     check(MV_CC_SetEnumValueByString(handle, "TriggerSelector", "LineStart"), "Select line trigger");
     check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Use internal line clock");
@@ -1624,8 +1694,32 @@ static void configure_scan(void* handle, const CameraScan& scan) {
     bool enabled = false;
     if (MV_CC_GetBoolValue(handle, "AcquisitionLineRateEnable", &enabled) == MV_OK && !enabled)
         check(MV_CC_SetBoolValue(handle, "AcquisitionLineRateEnable", true), "Enable line rate");
-    if (MV_CC_SetFloatValue(handle, "AcquisitionLineRate", scan.rate) != MV_OK)
-        check(MV_CC_SetIntValueEx(handle, "AcquisitionLineRate", scan.rate), "Set internal line rate");
+    diagnostics.requested = scan.rate;
+    diagnostics.write_status = MV_CC_SetIntValueEx(handle, "AcquisitionLineRate", scan.rate);
+    if (diagnostics.write_status != MV_OK)
+        std::cerr << "Line-rate SDK requested=" << diagnostics.requested << " write_rc=0x"
+                  << std::hex << std::uppercase << static_cast<uint32_t>(diagnostics.write_status)
+                  << std::dec << '\n';
+    check(diagnostics.write_status, "Set internal line rate");
+
+    MVCC_INTVALUE_EX configured_rate{};
+    diagnostics.configured_status = MV_CC_GetIntValueEx(handle, "AcquisitionLineRate", &configured_rate);
+    if (diagnostics.configured_status == MV_OK) diagnostics.configured = configured_rate.nCurValue;
+    MVCC_INTVALUE_EX resulting_rate{};
+    diagnostics.resulting_status = MV_CC_GetIntValueEx(handle, "ResultingLineRate", &resulting_rate);
+    if (diagnostics.resulting_status == MV_OK) diagnostics.resulting = resulting_rate.nCurValue;
+    MVCC_FLOATVALUE resulting_fps{};
+    diagnostics.frame_status = MV_CC_GetFloatValue(handle, "ResultingFrameRate", &resulting_fps);
+    if (diagnostics.frame_status == MV_OK) diagnostics.frame_rate = resulting_fps.fCurValue;
+    std::cerr << "Line-rate SDK requested=" << diagnostics.requested
+              << " write_rc=0x" << std::hex << diagnostics.write_status << std::dec
+              << " configured=" << (diagnostics.configured_status == MV_OK ? std::to_string(diagnostics.configured) : "unavailable")
+              << " configured_rc=0x" << std::hex << diagnostics.configured_status << std::dec
+              << " resulting_line=" << (diagnostics.resulting_status == MV_OK ? std::to_string(diagnostics.resulting) : "unavailable")
+              << " resulting_line_rc=0x" << std::hex << diagnostics.resulting_status << std::dec
+              << " resulting_fps=" << (diagnostics.frame_status == MV_OK ? std::to_string(diagnostics.frame_rate) : "unavailable")
+              << " resulting_fps_rc=0x" << std::hex << diagnostics.frame_status << std::dec << '\n';
+    return diagnostics;
 }
 
 static cv::Mat camera_warmup_image(void* handle) {
@@ -1665,6 +1759,7 @@ public:
 
     cv::Size size() const { return clean_.size(); }
     int channels() const { return clean_.channels(); }
+    const cv::Mat& clean() const { return clean_; }
 
     std::vector<SimulatedDefect> draw(cv::Mat& image, const DefectInjection& injection) {
         clean_.copyTo(image);
@@ -1798,7 +1893,26 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     check(MV_CC_CreateHandle(&camera.handle, selected), "Create camera handle");
     check(MV_CC_OpenDevice(camera.handle, MV_ACCESS_Exclusive), "Open camera");
     camera.open = true;
-    configure_scan(camera.handle, scan);
+    const auto line_rate_diagnostics = configure_scan(camera.handle, scan);
+    std::string line_rate_json;
+    if (scan.mode == "line_internal") {
+        auto sdk_code = [](int code) {
+            std::ostringstream value;
+            value << "\"0x" << std::hex << std::uppercase << static_cast<uint32_t>(code) << "\"";
+            return value.str();
+        };
+        auto sdk_value = [](int status, const std::string& value) {
+            return status == MV_OK ? value : std::string("null");
+        };
+        line_rate_json = ",\"line_rate_sdk\":{\"requested\":" + std::to_string(line_rate_diagnostics.requested) +
+            ",\"write_rc\":" + sdk_code(line_rate_diagnostics.write_status) +
+            ",\"configured\":" + sdk_value(line_rate_diagnostics.configured_status, std::to_string(line_rate_diagnostics.configured)) +
+            ",\"configured_rc\":" + sdk_code(line_rate_diagnostics.configured_status) +
+            ",\"resulting_line\":" + sdk_value(line_rate_diagnostics.resulting_status, std::to_string(line_rate_diagnostics.resulting)) +
+            ",\"resulting_line_rc\":" + sdk_code(line_rate_diagnostics.resulting_status) +
+            ",\"resulting_fps\":" + sdk_value(line_rate_diagnostics.frame_status, std::to_string(line_rate_diagnostics.frame_rate)) +
+            ",\"resulting_fps_rc\":" + sdk_code(line_rate_diagnostics.frame_status) + "}";
+    }
     const bool virtual_device = is_virtual_gige(*selected);
     if (pixel != "Auto") check(MV_CC_SetEnumValueByString(camera.handle, "PixelFormat", pixel.c_str()), "Set pixel format");
     if (exposure > 0) {
@@ -1832,10 +1946,14 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     Recipe capture_recipe = recipe;
     std::shared_ptr<TissueRoll> tissue;
     std::optional<DefectSimulator> simulation;
-    if (virtual_device && scan.mode == "area" && !reference_only) {
+    if (virtual_device && !reference_only &&
+        (scan.mode == "area" || scan.mode == "line_internal" || scan.mode == "line_device")) {
         capture_recipe.transmitted = recipe.has('d');
         capture_recipe.reference_mask.release(); // Simulated holes use the same bright-pixel test for either source.
-        if (sample_mode) {
+      if (scan.mode != "area") {
+        if (!reference_path[0]) throw std::runtime_error("MVS 虚拟线阵相机需要先保存良品参考图");
+        simulation.emplace(load_reference_image(reference_path), recipe, scan.fov, true);
+      } else if (sample_mode) {
             const auto width = dimension("Width", scan.width), height = dimension("Height", scan.height);
             if (width < 1 || height < 1 || width > 40000000 || height > 40000000 || width * height > 40000000)
                 throw std::runtime_error("无法获取内置样例所需的相机帧尺寸");
@@ -1877,7 +1995,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     const bool use_warmup = engine_context ? engine_context->options.warmup.value_or(default_warmup) : default_warmup;
     if (!reference_only && use_warmup) {
         try {
-            warmup = tissue ? tissue->clean : camera_warmup_image(camera.handle);
+            warmup = tissue ? tissue->clean : simulation ? simulation->clean() : camera_warmup_image(camera.handle);
             if (warmup.empty()) std::cerr << "Detection warmup skipped: camera dimensions or pixel format unavailable\n";
         } catch (const cv::Exception& error) {
             std::cerr << "Detection warmup image unavailable: " << error.what() << '\n';
@@ -1915,6 +2033,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     if (pipeline) {
         send_result("{\"event\":\"ready\",\"warmup_frames\":" + std::to_string(pipeline->warmed_frames()) +
                     ",\"warmup_ms\":" + std::to_string(warmup_ms) +
+                    line_rate_json +
                     (simulation ? ",\"defect_injection\":true}" : "}"));
         send_result("{\"event\":\"threads\",\"counts\":[1," + std::to_string(detectors) + "," +
                     std::to_string(scan.writers) + "]}");
@@ -2026,7 +2145,8 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                         ",\"height\":" + std::to_string(image->rows) + "}");
             return;
         }
-        pipeline->submit({std::move(image), index, frame_number, simulation ? "area_roll" : nullptr, position_frame,
+        pipeline->submit({std::move(image), index, frame_number,
+                         simulation && scan.mode == "area" ? "area_roll" : nullptr, position_frame,
                          track_roll ? std::optional<double>{roll_y} : std::nullopt,
                          std::chrono::duration_cast<std::chrono::milliseconds>(received_at.time_since_epoch()).count(),
                          tissue ? "white_tissue" : simulation ? "camera_reference" : nullptr, simulated_defect,
@@ -2139,7 +2259,25 @@ static void capture_group() {
 
 static int engine_command(int argc, char** argv) {
         const std::string command = argc > 1 ? argv[1] : "";
-        if (command == "opencv-info" && argc == 2) {
+        if (command == "interfaces" && argc == 2) {
+            Mvs sdk;
+            MV_INTERFACE_INFO_LIST interfaces{};
+            check(MV_CC_EnumInterfaces(MV_CXP_INTERFACE | MV_CAMERALINK_INTERFACE | MV_XOF_INTERFACE |
+                                       MV_XOC_INTERFACE | MV_VIR_INTERFACE, &interfaces),
+                  "Enumerate frame grabber interfaces");
+            std::ostringstream result;
+            result << '[';
+            for (unsigned i = 0; i < interfaces.nInterfaceNum; ++i) {
+                const auto* item = interfaces.pInterfaceInfos[i];
+                if (i) result << ',';
+                result << "{\"id\":" << quote(field(item->chInterfaceID))
+                       << ",\"name\":" << quote(field(item->chDisplayName))
+                       << ",\"model\":" << quote(field(item->chModelName))
+                       << ",\"serial\":" << quote(field(item->chSerialNumber)) << '}';
+            }
+            result << ']';
+            send_result(result.str());
+        } else if (command == "opencv-info" && argc == 2) {
 #ifdef WITH_OPENCV_CUDA
             const bool built_with_cuda = true;
 #else

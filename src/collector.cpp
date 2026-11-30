@@ -336,6 +336,7 @@ struct Job {
     long long frame = 0, saved = 0, db_errors = 0, pending = 0;
     long long connecting_since = now_ms();
     Json warmup = own(cJSON_CreateNull());
+    Json line_rate_sdk = own(cJSON_CreateNull());
     int width = 0, height = 0;
     double actual_fps = -1, actual_detect = -1, actual_output = -1;
     std::string backend;
@@ -513,6 +514,7 @@ private:
         put(state.get(), "db_errors", num(job.db_errors));
         put(state.get(), "db_pending", num(job.pending));
         put(state.get(), "warmup", copy(job.warmup.get()));
+        put(state.get(), "line_rate_sdk", copy(job.line_rate_sdk.get()));
         if (job.supports_injection) {
             auto injection = object();
             put(injection.get(), "mode", str(job.injection.mode == InjectionMode::manual ? "manual" :
@@ -654,7 +656,9 @@ private:
                            job->error = "SQLite 保存失败，请查看对应采集组日志";
                        }
                        job->changed.notify_all();
-                   }, batch_id, captured, number(get(get(batch, "settings"), "speed_m_min")) * 1000 / 60,
+                   }, batch_id, captured,
+                   number(get(job->specification.get(), "transport_speed_m_min"),
+                          number(get(get(batch, "settings"), "speed_m_min"))) * 1000 / 60,
                    number(get(job->specification.get(), "offset_mm"))};
         {
             std::lock_guard lock(job->mutex);
@@ -772,6 +776,8 @@ private:
                                 put(job->warmup.get(), "frames", copy(frames));
                                 put(job->warmup.get(), "elapsed_ms", copy(get(message.get(), "warmup_ms")));
                             }
+                            job->line_rate_sdk = get(message.get(), "line_rate_sdk")
+                                ? copy(get(message.get(), "line_rate_sdk")) : own(cJSON_CreateNull());
                             job->state = job->trigger ? "waiting_trigger" : "capturing";
                             job->error.clear();
                         }
