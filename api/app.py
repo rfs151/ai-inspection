@@ -143,8 +143,6 @@ class MvsWorkcellSettings(BaseModel):
 
 
 class CollectorProfile(BaseModel):
-    area_fps_mode: Literal["camera", "custom"] = "camera"
-    custom_fps: float | None = Field(default=None, ge=0.1, le=240)
     detect_threads: int = Field(default=1, ge=1, le=4)
     writer_threads: int = Field(default=1, ge=1, le=4)
     cpu_fast_blackhat: bool = True
@@ -165,16 +163,25 @@ class CameraBuffers(BaseModel):
     writer_queue: conint(strict=True, ge=1, le=64) = 4
 
 
+class CameraRateSettings(BaseModel):
+    area_fps_mode: Literal["camera", "custom"] = "camera"
+    custom_fps: float | None = Field(default=None, ge=0.1, le=240)
+    line_rate_mode: Literal["camera", "custom"] = "camera"
+    custom_line_rate: int | None = Field(default=None, ge=10, le=100000)
+
+
 class CollectorSettings(BaseModel):
     detection_backend: Literal["cpu", "gpu"] = "cpu"
     cpu: CollectorProfile = Field(default_factory=CollectorProfile)
     gpu: GpuCollectorProfile = Field(default_factory=GpuCollectorProfile)
+    camera_rates: dict[str, CameraRateSettings] | None = None
     camera_buffers: dict[str, CameraBuffers] | None = None
 
 
 class ActiveCollectorProfile(CollectorProfile):
     detection_backend: Literal["cpu", "gpu"]
     speed_m_min: float
+    camera_rates: dict[str, CameraRateSettings] = Field(default_factory=dict)
 
     @property
     def effective_detect_threads(self):
@@ -481,6 +488,26 @@ def engine_command(args, timeout, group=None, **fields):
                 raise
 
 
+def local_engine_command(args, timeout):
+    """Run device enumeration in a short-lived local engine, independent of collectors."""
+    if not ENGINE.is_file():
+        raise HTTPException(503, "检测引擎不存在，请先编译")
+    try:
+        process = subprocess.run([str(ENGINE), *args], cwd=ROOT, timeout=timeout,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "设备枚举超时") from exc
+    except OSError as exc:
+        raise HTTPException(503, "无法启动本机检测引擎") from exc
+    if process.returncode:
+        diagnostic = process.stderr.strip().splitlines()
+        raise HTTPException(503, diagnostic[-1] if diagnostic else "设备枚举失败")
+    try:
+        return json.loads(process.stdout)
+    except ValueError as exc:
+        raise HTTPException(502, "设备枚举结果格式无效") from exc
+
+
 def validate_detection_backend(settings, group):
     if settings.detection_backend != "gpu":
         return
@@ -593,7 +620,8 @@ class CameraRun:
             path_index = 6
             if self.mvs_batch:
                 settings = self.collection or self.mvs_batch.settings
-                command += list(map(str, (settings.speed_mm_s if scan == "area" else 0, self.mvs_batch.epoch_ms,
+                speed_mm_s = settings.speed_mm_s if scan == "area" else (line_transport_speed(cfg) or 0) * 1000 / 60
+                command += list(map(str, (speed_mm_s, self.mvs_batch.epoch_ms,
                                           settings.effective_detect_threads, settings.writer_threads)))
         command.extend((str(cfg.recipe.stain_area_mm2), detection_options(cfg.recipe)))
         if self.demo and "sensor_mode" in self.demo[0]:
@@ -603,6 +631,8 @@ class CameraRun:
                "demo": demo_spec, "requested_threads": self.requested_threads,
                "camera_number": self.camera_number, "offset_mm": cfg.position_y_mm,
                "batch": self.mvs_batch.specification() if self.mvs_batch else None,
+               "transport_speed_m_min": line_transport_speed(cfg) if cfg.scan_type == "line" else
+               (self.collection or self.mvs_batch.settings).speed_m_min if self.mvs_batch else None,
                "cuda": int(self.mvs_batch.settings.detection_backend == "gpu") if self.mvs_batch else -1,
                "trigger": virtual and cfg.trigger_mode == "On"}
         if sample:
@@ -798,14 +828,18 @@ async def lifespan(app):
 
 
 app = FastAPI(title="ai-inspection", lifespan=lifespan)
-app.include_router(service_router(ROOT, DATA, read_group_status, service_metrics))
+app.include_router(service_router(ROOT, DATA, read_group_status, service_metrics,
+                                  lambda: local_engine_command(["interfaces"], 20)))
 
 
 @app.middleware("http")
 async def collector_state(request: Request, call_next):
     path = request.url.path
     if request.method == "GET" and path in ("/api/camera-layouts", "/api/collector-settings"):
-        return await call_next(request)
+        response = await call_next(request)
+        if path == "/api/collector-settings":
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return response
     prefixes = ("/api/cameras", "/api/camera-run", "/api/camera-layout", "/api/demo", "/api/collector-settings")
     if path.startswith(prefixes) and path != "/api/demo/plan":
         try:
@@ -1133,7 +1167,7 @@ def discover():
         "fov_width_mm": camera.get("fov_width_mm"), "fov_height_mm": camera["effective_height_mm"],
     } for camera in registered if camera["mode"] == "virtual_line"]
     try:
-        hardware = engine_command(["discover"], 20)
+        hardware = local_engine_command(["discover"], 20)
     except HTTPException:
         if not virtual:
             raise
@@ -1163,10 +1197,30 @@ def camera_list():
 
 def effective_fov(config):
     height = config.fov_height_mm
-    if (config.mode == "virtual_line" or config.scan_type == "line") and config.line_pitch_mm:
-        if config.fov_width_mm:
-            height = config.line_pitch_mm * config.line_height
+    if config.mode == "virtual_line" or config.scan_type == "line":
+        line_pitch = effective_line_pitch(config)
+        if line_pitch:
+            height = line_pitch * config.line_height
     return config.fov_width_mm, height
+
+
+def effective_line_pitch(config):
+    if config.fov_width_mm and config.line_width:
+        return config.fov_width_mm / config.line_width
+    if config.line_pitch_mm:
+        return config.line_pitch_mm
+    if config.fov_height_mm and config.line_height:
+        return config.fov_height_mm / config.line_height
+    return None
+
+
+def line_transport_speed(config):
+    if config.scan_type != "line" or config.line_rate <= 0 or config.line_height <= 0:
+        return None
+    line_pitch = effective_line_pitch(config)
+    if not line_pitch or line_pitch <= 0:
+        return None
+    return config.line_rate * line_pitch * 60 / 1000
 
 
 def validate_camera(config, *, check_reference=True):
@@ -1224,15 +1278,21 @@ def save_camera(config, camera_id=None, revision=None):
     with jobs_lock, closing(connect_db()) as db, db:
         config.recipe = config.recipe.copy(update=detection_thresholds(db).dict())
         run = runs.get(camera_id)
-        if run and run.is_active():
-            raise HTTPException(409, "请先停止采集，再修改相机配置")
         records = db.execute("SELECT * FROM cameras WHERE archived=0").fetchall()
         current = next((row for row in records if row["id"] == camera_id), None)
+        previous = None
         if current:
             previous = CameraConfig.parse_raw(current["config"])
             if (previous.mvs_demo_slot and config.mode == previous.mode and config.serial == previous.serial
                     and config.scan_type == previous.scan_type and config.sensor_mode == previous.sensor_mode):
                 config.mvs_demo_slot = previous.mvs_demo_slot
+        active = bool(run and run.is_active())
+        if active:
+            calibration_fields = {"fov_width_mm", "fov_height_mm", "line_pitch_mm", "recipe"}
+            previous_values = previous.dict(exclude=calibration_fields) if previous else None
+            updated_values = config.dict(exclude=calibration_fields)
+            if previous_values is None or previous_values != updated_values:
+                raise HTTPException(409, "采集运行中只能保存 FOV 标定；其他配置请先停止采集")
         validate_camera(config, check_reference=bool(config.recipe.reference))
         if config.recipe.reference and not uses_sample_image(config):
             validate_camera_reference(config, camera_id)
@@ -1259,7 +1319,6 @@ def save_camera(config, camera_id=None, revision=None):
                 require_layout_scan_compatibility(db, camera_id, config.scan_type)
             layout = load_layout(db)
             if layout and camera_id in layout["cameras"]:
-                require_online([camera_group(camera_id, layout, previous)])
                 camera_group(camera_id, layout, config)
                 role = next(row["sensor_mode"] for row in layout["rows"] if camera_id in row["cameras"])
                 if (config.mode == "virtual_line" or config.sensor_mode not in ("auto", role)
@@ -1271,7 +1330,10 @@ def save_camera(config, camera_id=None, revision=None):
                                 (config.json(), config.mode, camera_id, revision))
             if cursor.rowcount == 0:
                 raise HTTPException(409, "相机不存在或配置版本已更新，请刷新页面")
-        return public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
+        saved = public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
+        if active:
+            saved["fov_pending_restart"] = True
+        return saved
 
 
 @app.post("/api/cameras", status_code=201)
@@ -1340,7 +1402,18 @@ def hardware_rows(db):
 def load_layout(db, layout_id=None):
     row = (db.execute("SELECT * FROM camera_layouts WHERE selected=1").fetchone() if layout_id is None else
            db.execute("SELECT * FROM camera_layouts WHERE id=?", (layout_id,)).fetchone())
-    return layout_public(row) if row else None
+    if row is None:
+        return None
+    layout = layout_public(row)
+    ids = [camera_id for camera_id in layout["cameras"] if camera_id]
+    layout["camera_fov_widths"] = {}
+    if ids:
+        marks = ",".join("?" for _ in ids)
+        for camera in db.execute(f"SELECT id, config FROM cameras WHERE archived=0 AND id IN ({marks})", ids):
+            config = CameraConfig.parse_raw(camera["config"])
+            if config.fov_width_mm:
+                layout["camera_fov_widths"][camera["id"]] = config.fov_width_mm
+    return layout
 
 
 def layout_public(row):
@@ -1510,12 +1583,16 @@ def layout_position(layout, camera_id):
         if camera_id not in group["cameras"]:
             continue
         ordinal = group["cameras"].index(camera_id)
-        width = layout["web_width_mm"] / len(group["cameras"])
-        pad = layout["overlap_mm"] / 2
-        left = max(0.0, ordinal * width - pad)
-        right = min(layout["web_width_mm"], (ordinal + 1) * width + pad)
+        slot_width = layout["web_width_mm"] / len(group["cameras"])
+        widths = [layout.get("camera_fov_widths", {}).get(member) or slot_width
+                  for member in group["cameras"]]
+        overlap = layout["overlap_mm"]
+        left = 0.0
+        for prior_width in widths[:ordinal]:
+            left += prior_width - overlap
+        camera_width = widths[ordinal]
         return {"station_row": number, "position_x_mm": left, "position_y_mm": group["offset_mm"],
-                "fov_width_mm": right - left}
+                "fov_width_mm": camera_width}
 
 
 def legacy_mvs_settings(db):
@@ -1535,7 +1612,26 @@ def collector_settings(db, group):
         if not row:
             row = db.execute("SELECT config FROM collector_settings WHERE id=1").fetchone()
     if row:
-        return CollectorSettings.parse_raw(row["config"])
+        raw = json.loads(row["config"])
+        settings = CollectorSettings.parse_obj(raw)
+        # Carry forward the old CPU/GPU group policy to each camera once.
+        if "camera_rates" not in raw or raw.get("camera_rates") is None:
+            previous_camera_map = raw.get("camera_fps") or {}
+            if previous_camera_map:
+                settings.camera_rates = {
+                    camera_id: CameraRateSettings(**value)
+                    for camera_id, value in previous_camera_map.items()
+                }
+                return settings
+            backend = raw.get("detection_backend", "cpu")
+            previous = raw.get(backend, {})
+            mode = previous.get("area_fps_mode", "camera")
+            custom_fps = previous.get("custom_fps")
+            settings.camera_rates = {
+                camera["id"]: CameraRateSettings(area_fps_mode=mode, custom_fps=custom_fps)
+                for camera in layout_group_cameras(db, group)
+            }
+        return settings
     return legacy_collector_settings(db)
 
 
@@ -1551,14 +1647,19 @@ def legacy_collector_settings(db):
                                  "fast_blackhat": os.getenv("INSPECTION_FAST_BLACKHAT") == "1",
                                  "batch_ccl": os.getenv("INSPECTION_BATCH_CCL") == "1",
                                  "profile_ccl": os.getenv("INSPECTION_PROFILE_CCL") == "1",
-                             })))
+                             })), camera_rates={
+                                 row["id"]: CameraRateSettings(area_fps_mode=legacy.area_fps_mode,
+                                                               custom_fps=legacy.custom_fps)
+                                 for row in hardware_rows(db)
+                             })
 
 
 def mvs_settings(db, group=DEFAULT_GROUP):
     settings = collector_settings(db, group)
     active = getattr(settings, settings.detection_backend)
     return ActiveCollectorProfile(**active.dict(), detection_backend=settings.detection_backend,
-                                  speed_m_min=legacy_mvs_settings(db).speed_m_min)
+                                  speed_m_min=legacy_mvs_settings(db).speed_m_min,
+                                  camera_rates=settings.camera_rates or {})
 
 
 def layout_collector_groups(db):
@@ -1571,10 +1672,16 @@ def layout_group_cameras(db, group):
     if not layout:
         return []
     assigned = layout["capture_groups"]
-    return [
-        {"id": row["id"], "camera_number": row["camera_number"], "name": json.loads(row["config"])["name"]}
-        for row in hardware_rows(db) if assigned.get(row["id"]) == group
-    ]
+    cameras = []
+    for row in hardware_rows(db):
+        if assigned.get(row["id"]) != group:
+            continue
+        config = json.loads(row["config"])
+        cameras.append({"id": row["id"], "camera_number": row["camera_number"], "name": config["name"],
+                        "scan_type": config.get("scan_type", "area"),
+                        "line_clock": config.get("line_clock", "internal"),
+                        "fps": config.get("fps", 0), "line_rate": config.get("line_rate", 768)})
+    return cameras
 
 
 @app.get("/api/collector-settings")
@@ -1590,6 +1697,9 @@ def get_collector_settings(group: int | None = None):
         if settings is not None:
             saved = settings.camera_buffers or {}
             settings.camera_buffers = {camera["id"]: saved.get(camera["id"], CameraBuffers()) for camera in cameras}
+            saved_rates = settings.camera_rates or {}
+            settings.camera_rates = {camera["id"]: saved_rates.get(camera["id"], CameraRateSettings())
+                                     for camera in cameras}
         return {"group": group, "groups": groups, "layout_id": layout["id"] if layout else None,
                 "deployed_groups": [item for item in groups if item in deployments],
                 "cameras": cameras, "settings": settings}
@@ -1597,9 +1707,6 @@ def get_collector_settings(group: int | None = None):
 
 @app.put("/api/collector-settings")
 def save_collector_settings(settings: CollectorSettings, group: int = DEFAULT_GROUP, layout_id: str = ""):
-    for label, profile in (("CPU", settings.cpu), ("GPU", settings.gpu)):
-        if profile.area_fps_mode == "custom" and profile.custom_fps is None:
-            raise HTTPException(422, f"请输入 {label} 的自定义面阵帧率")
     settings.gpu.detect_threads = 1
     with camera_action_lock, jobs_lock, closing(connect_db()) as db, db:
         layout = selected_layout(db)
@@ -1610,12 +1717,23 @@ def save_collector_settings(settings: CollectorSettings, group: int = DEFAULT_GR
             require_online([group])
         if any(run.group == group and run.is_active() for run in runs.values()):
             raise HTTPException(409, f"请等待采集组 {group} 停止后再保存配置")
+        members = {camera["id"] for camera in layout_group_cameras(db, group)}
+        cameras = {camera["id"]: camera for camera in layout_group_cameras(db, group)}
         if settings.camera_buffers is None:
             settings.camera_buffers = collector_settings(db, group).camera_buffers
-        else:
-            members = {camera["id"] for camera in layout_group_cameras(db, group)}
-            if settings.camera_buffers.keys() - members:
-                raise HTTPException(422, "队列设置包含不属于当前采集组的相机，请刷新页面")
+        elif settings.camera_buffers.keys() - members:
+            raise HTTPException(422, "队列设置包含不属于当前采集组的相机，请刷新页面")
+        if settings.camera_rates is None:
+            settings.camera_rates = collector_settings(db, group).camera_rates
+        elif settings.camera_rates.keys() - members:
+            raise HTTPException(422, "采集速率设置包含不属于当前采集组的相机，请刷新页面")
+        for camera_id, rate in (settings.camera_rates or {}).items():
+            camera = cameras[camera_id]
+            if camera["scan_type"] == "area" and rate.area_fps_mode == "custom" and rate.custom_fps is None:
+                raise HTTPException(422, f"请为相机 {camera['name']} 输入自定义面阵帧率")
+            if (camera["scan_type"] == "line" and camera["line_clock"] == "internal"
+                    and rate.line_rate_mode == "custom" and rate.custom_line_rate is None):
+                raise HTTPException(422, f"请为相机 {camera['name']} 输入自定义行频")
         db.execute("INSERT OR REPLACE INTO layout_collector_settings VALUES(?,?,?)",
                    (layout_id, group, settings.json()))
     return settings
@@ -1638,10 +1756,16 @@ def prepare_camera(row, thresholds, settings=None, layout=None, *, check_referen
     if not ENGINE.is_file():
         raise HTTPException(503, "检测引擎不存在，请先编译")
     validate_camera(cfg, check_reference=check_reference)
-    if cfg.scan_type == "area" and settings and settings.area_fps_mode == "custom":
-        if settings.custom_fps is None:
-            raise HTTPException(422, "请输入自定义面阵帧率")
-        cfg.fps = settings.custom_fps
+    if settings:
+        rate = settings.camera_rates.get(row["id"], CameraRateSettings())
+        if cfg.scan_type == "area" and rate.area_fps_mode == "custom":
+            if rate.custom_fps is None:
+                raise HTTPException(422, f"请为相机 {cfg.name} 输入自定义面阵帧率")
+            cfg.fps = rate.custom_fps
+        elif cfg.scan_type == "line" and cfg.line_clock == "internal" and rate.line_rate_mode == "custom":
+            if rate.custom_line_rate is None:
+                raise HTTPException(422, f"请为相机 {cfg.name} 输入自定义行频")
+            cfg.line_rate = rate.custom_line_rate
     return cfg
 
 
@@ -1695,14 +1819,29 @@ def camera_run_status(map_length_m: int = 30):
             collector_groups.append({
                 "group": group, "gpu": deployment.gpu if deployment else None, "pid": group_pids.get(group),
                 "error": group_errors.get(group, "") if deployment else f"部署配置中没有采集组 {group}",
-                "area_fps_mode": profile.area_fps_mode, "custom_fps": profile.custom_fps,
                 "detection_backend": profile.detection_backend,
                 "detect_threads": profile.effective_detect_threads, "writer_threads": profile.writer_threads,
             })
         rows = [row for row in assigned if row["enabled"]]
         scan_types = sorted({json.loads(row["config"]).get("scan_type", "area")
                              for row in (assigned if layout else rows)})
+        line_speeds = []
+        for row in (assigned if layout else rows):
+            config = CameraConfig.parse_raw(row["config"])
+            speed = line_transport_speed(config)
+            if speed is not None:
+                line_speeds.append({"name": config.name, "speed_m_min": speed})
         cameras = [public_camera(row) for row in rows]
+        profile_cache = {}
+        for camera in cameras:
+            target = camera_group(camera["id"], layout, CameraConfig(**camera))
+            if target not in profile_cache:
+                profile_cache[target] = mvs_settings(db, target)
+            rate = profile_cache[target].camera_rates.get(camera["id"], CameraRateSettings())
+            camera["area_fps_mode"] = rate.area_fps_mode
+            camera["custom_fps"] = rate.custom_fps
+            camera["line_rate_mode"] = rate.line_rate_mode
+            camera["custom_line_rate"] = rate.custom_line_rate
         unavailable = [json.loads(row["config"])["name"] for row in assigned if not row["enabled"]]
         if layout and len(assigned) < len(layout["cameras"]):
             unavailable.append("有布局成员未配置或已改为仿真")
@@ -1763,6 +1902,7 @@ def camera_run_status(map_length_m: int = 30):
         roll_id = batch.current_roll if batch else None
     return {"settings": settings.dict(), "active": active, "batch": roll_id,
             "cameras": cameras, "layout": layout, "unavailable": unavailable, "scan_types": scan_types,
+            "line_speeds": line_speeds,
             "results": results, "recent_counts": counts,
             "collector_groups": collector_groups, "map_end_mm": map_end_mm,
             "paper_change": paper_settings.dict(), **mapped}
@@ -1976,7 +2116,12 @@ def apply_camera_run_action(action, group, *, gpu_checked=False):
         if stale:
             return {"count": 0, "recovery_required": stale}
         if pending:
-            batch = current_mvs_batch(pending[0][2])
+            batch_settings = pending[0][2]
+            if all(config.scan_type == "line" for _, config, _ in pending):
+                speed = line_transport_speed(pending[0][1])
+                if speed:
+                    batch_settings = batch_settings.copy(update={"speed_m_min": speed})
+            batch = current_mvs_batch(batch_settings)
             started = []
             try:
                 for row, config, settings in pending:

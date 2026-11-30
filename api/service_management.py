@@ -29,7 +29,7 @@ class DeploymentSettings(BaseModel):
     resume: bool = False
 
 
-def service_router(root: Path, data: Path, read_group_status, metrics) -> APIRouter:
+def service_router(root: Path, data: Path, read_group_status, metrics, list_interfaces) -> APIRouter:
     router = APIRouter(prefix="/api/services")
     web_lock = threading.Lock()
     web_action = None
@@ -84,6 +84,28 @@ def service_router(root: Path, data: Path, read_group_status, metrics) -> APIRou
             raise HTTPException(409, "当前布局已变化，请刷新服务管理页面")
         return metrics.history(collector_series(layout_id, group), period)
 
+    @router.get("/deployment-options")
+    def deployment_options(layout_id: str):
+        current, _, _, _ = current_deployment(data)
+        if current != layout_id:
+            raise HTTPException(409, "当前布局已变化，请刷新服务管理页面")
+        gpus = []
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=uuid,name", "--format=csv,noheader"],
+                capture_output=True, text=True, check=True, timeout=5)
+            for line in result.stdout.splitlines():
+                uuid, separator, name = line.partition(",")
+                if separator and uuid.strip().startswith("GPU-"):
+                    gpus.append({"uuid": uuid.strip(), "name": name.strip()})
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            interfaces = list_interfaces()
+        except HTTPException:
+            interfaces = []
+        return {"gpus": gpus, "interfaces": interfaces}
+
     @router.put("/collectors/{group}/deployment")
     def save_deployment(group: int, settings: DeploymentSettings, request: Request):
         require_control_header(request)
@@ -101,7 +123,8 @@ def service_router(root: Path, data: Path, read_group_status, metrics) -> APIRou
             other_groups = {str(number): {"gpu": config.gpu, "interfaces": list(config.interfaces),
                                           "resume": config.resume, "inherit_gpu": config.inherit_gpu}
                             for number, config in groups.items() if number != group}
-            other_groups[str(group)] = {"gpu": settings.gpu, "interfaces": settings.interfaces,
+            other_groups[str(group)] = {"gpu": None if settings.inherit_gpu else settings.gpu,
+                                        "interfaces": settings.interfaces,
                                         "resume": settings.resume, "inherit_gpu": settings.inherit_gpu}
             try:
                 config = parse_groups(other_groups)[group]
