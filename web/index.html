@@ -37,9 +37,12 @@ input, select, button { font: inherit; color: inherit; background: #233343; bord
 label[data-sdk-status="write"] { color: #a9f5e8 }
 label[data-sdk-status="write"] > input,
 label[data-sdk-status="write"] > select { background: #193d43; border-color: #57d2c3; color: #e8edf3 }
-.sdk-status { justify-self: start; border-radius: 4px; padding: 2px 6px; font-size: 12px; line-height: 1.35 }
+.field-title { display: inline-flex; align-items: center; gap: 6px }
+.sdk-status { display: inline-flex; align-items: center; gap: 4px; border-radius: 10px; padding: 2px 7px; font-size: 11px; line-height: 1.35; white-space: nowrap }
 label[data-sdk-status="write"] .sdk-status { color: #a9f5e8; background: #204746 }
+label[data-sdk-status="write"] .sdk-status::before { content: "↥"; font-size: 13px }
 label[data-sdk-status="keep"] .sdk-status { color: #b9c7d6; background: #2b3744 }
+label[data-sdk-status="keep"] .sdk-status::before { content: "○"; font-size: 12px }
 button { cursor: pointer }
 button:hover { background: #304b65 }
 button:disabled { opacity: .55; cursor: default }
@@ -114,8 +117,6 @@ a { color: #9bcfff }
     <a href="#recipe-page">缺陷检测配置</a>
     <a href="#results-page">检测结果</a>
     <a href="#service-management-page">服务管理</a>
-    <a href="#demo-page">300 mm 仿真工位</a>
-    <a href="#production-demo-page">3000 mm 压测工位</a>
   </nav>
 </aside>
 <main class="content">
@@ -142,12 +143,15 @@ a { color: #9bcfff }
         <option>BayerGR8</option><option>BayerGB8</option><option>RGB8</option><option>BGR8</option><option>RGB8Packed</option><option>BGR8Packed</option>
       </select></label>
       <label>标定 FOV 宽（mm）<input name="fov_width_mm" type="number" min="0.001" max="100000" step="any"></label>
-      <label>标定 FOV 高（mm）<input name="fov_height_mm" type="number" min="0.001" max="100000" step="any"></label>
+      <label>标定 FOV 高（mm，按相机像素间距自动计算）<input name="fov_height_mm" type="number" min="0.001" max="100000" step="any"></label>
       <label>工位排号<input name="station_row" type="number" min="0" max="99" value="0"></label>
       <label>横向原点 X（mm）<input name="position_x_mm" type="number" step="any" value="0"></label>
       <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" step="any" value="0"></label>
       <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required></label>
       <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required></label>
+      <label>单帧像素数（MP）<output id="camera-frame-pixels">未读取</output></label>
+      <label id="area-pitch-x-row" data-area>物方横向间距（mm/px）<input id="area-pitch-x" readonly></label>
+      <label id="area-pitch-y-row" data-area>物方纵向间距（mm/px）<input id="area-pitch-y" readonly></label>
       <label id="simulation-source-row" hidden>模拟帧来源
         <select id="simulation-source" required><option value="reference">相机参考图</option></select>
       </label>
@@ -162,7 +166,7 @@ a { color: #9bcfff }
       <label>行宽（px）<input name="line_width" type="number" min="128" max="16384" value="1024"></label>
       <label>帧高（行）<input name="line_height" type="number" min="128" max="8192" value="768" required></label>
       <label id="line-rate-row">行频（行/s）<input name="line_rate" type="number" min="10" max="100000" value="768" required></label>
-      <label>每行移动距离（mm）<input name="line_pitch_mm" type="number" min="0.000001" max="1000" step="any" placeholder="选填，优先用于计算视野高"></label>
+      <label>物方行距（mm/行，按 FOV 宽 ÷ 行宽计算）<input name="line_pitch_mm" type="number" min="0.000001" max="1000" step="any" readonly></label>
       <label data-virtual>仿真视角<select name="line_view">
         <option value="full">黑白 · 全幅</option><option value="left">黑白 · 左半幅</option>
         <option value="right">黑白 · 右半幅</option><option value="color">彩色 · 全幅</option>
@@ -214,12 +218,12 @@ a { color: #9bcfff }
   </form>
   </dialog>
   <p id="camera-config-empty" hidden>暂无相机配置。</p>
-  <div class="scroll" id="camera-config-list"><table><thead><tr><th>相机</th><th>绑定</th><th>帧分辨率 / FOV</th><th>检测项目</th><th>状态</th><th>启用</th><th>操作</th></tr></thead><tbody id="cameras"></tbody></table></div>
+  <div class="scroll" id="camera-config-list"><table><thead><tr><th>相机</th><th>绑定</th><th>帧分辨率 / FOV</th><th>单帧像素数</th><th>检测项目</th><th>状态</th><th>启用</th><th>操作</th></tr></thead><tbody id="cameras"></tbody></table></div>
   <div id="pipeline-status">
     <h3>采集与保存统计</h3>
     <p id="pipeline-empty">启动相机后显示本次连接的统计。</p>
     <div class="scroll" id="pipeline-grid" hidden>
-      <table><thead><tr><th>相机</th><th>传输</th><th>采集 → 检测</th><th>检测 → JPEG</th><th>落库</th></tr></thead>
+      <table><thead><tr><th>相机</th><th>传输</th><th>采集 → 检测</th><th>检测 → JPEG</th><th>落库</th><th>SDK 行频诊断</th></tr></thead>
       <tbody id="pipeline-rows"></tbody></table>
     </div>
   </div>
@@ -233,12 +237,13 @@ a { color: #9bcfff }
   <p id="mvs-layout-unavailable" hidden></p>
   <form id="mvs-workcell">
     <div class="grid">
-      <label id="mvs-speed-field">走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
+      <label id="mvs-speed-field">面阵走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
     </div>
     <div class="row">
       <button id="mvs-save-settings" type="submit">保存走纸速度</button>
     </div>
   </form>
+  <p id="mvs-derived-line-speed" hidden></p>
   <p id="mvs-settings-status"></p>
   <div id="mvs-group-actions"></div>
   <div class="row">
@@ -299,7 +304,7 @@ a { color: #9bcfff }
     </select></label>
   </div>
   <canvas id="mvs-map" width="720" height="170" style="display:block;width:100%;height:170px" role="img" aria-label="MVS 缺陷位置图，横轴为估算卷长，纵轴为幅宽。"></canvas>
-  <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
+  <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>检测计时</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
   <h3>估算纵向覆盖缺口</h3>
   <div class="scroll"><table><thead><tr><th>相机</th><th>卷长起点（mm）</th><th>卷长终点（mm）</th></tr></thead><tbody id="mvs-gaps"></tbody></table></div>
 </section>
@@ -310,8 +315,9 @@ a { color: #9bcfff }
     <form id="service-deployment-form">
       <h3 id="service-deployment-title"></h3>
       <label><input name="inherit_gpu" type="checkbox" checked>继承主进程 GPU（默认）</label>
-      <label>GPU UUID（不继承时指定 GPU，留空则用 CPU）<input name="gpu" placeholder="GPU-…"></label>
-      <label>采集卡接口（逗号分隔）<input name="interfaces"></label>
+      <label>GPU 设备<select name="gpu"><option value="">CPU（不使用 GPU）</option></select></label>
+      <label>采集卡接口<select name="interfaces" multiple size="5" aria-describedby="service-interface-hint"></select></label>
+      <small id="service-interface-hint">按住 Ctrl 或 Command 可多选接口。</small>
       <label><input name="resume" type="checkbox">异常退出后恢复采集</label>
       <div class="row">
         <button type="submit">保存部署</button>
@@ -356,40 +362,38 @@ a { color: #9bcfff }
     <fieldset id="collector-profile-cpu">
       <legend>CPU 配置</legend>
       <div class="grid">
-        <label>面阵帧率策略<select name="cpu_area_fps_mode"><option value="camera">相机配置</option><option value="custom">自定义</option></select></label>
-        <label>自定义帧率（FPS）<input name="cpu_custom_fps" type="number" min=".1" max="240" step="any"></label>
         <label>每路检测线程<input name="cpu_detect_threads" type="number" min="1" max="4" value="1" required></label>
         <label>每路写盘线程<input name="cpu_writer_threads" type="number" min="1" max="4" value="1" required></label>
       </div>
       <div class="row">
         <label><input name="cpu_cpu_fast_blackhat" type="checkbox">启用 CPU 快速黑帽</label>
         <label><input name="cpu_warmup" type="checkbox">启动前预热</label>
-        <label><input name="cpu_profile" type="checkbox">逐帧分段计时</label>
+        <label><input name="cpu_profile" type="checkbox">逐帧 profiling（分段计时）</label>
       </div>
     </fieldset>
     <fieldset id="collector-profile-gpu" hidden disabled>
       <legend>GPU 配置</legend>
       <div class="grid">
-        <label>面阵帧率策略<select name="gpu_area_fps_mode"><option value="camera">相机配置</option><option value="custom">自定义</option></select></label>
-        <label>自定义帧率（FPS）<input name="gpu_custom_fps" type="number" min=".1" max="240" step="any"></label>
         <label>每路检测线程<input name="gpu_detect_threads" type="number" min="1" max="4" value="1" disabled></label>
         <label>每路写盘线程<input name="gpu_writer_threads" type="number" min="1" max="4" value="1" required></label>
       </div>
       <div class="row">
         <label><input name="gpu_cpu_fast_blackhat" type="checkbox">CPU 回退时启用快速黑帽</label>
         <label><input name="gpu_warmup" type="checkbox" checked>启动前预热</label>
-        <label><input name="gpu_profile" type="checkbox">逐帧分段计时</label>
+        <label><input name="gpu_profile" type="checkbox">逐帧 profiling（分段计时）</label>
         <label><input name="gpu_fast_blackhat" type="checkbox">CUDA 快速黑帽（实验）</label>
         <label><input name="gpu_batch_ccl" type="checkbox">合并连通域同步（实验）</label>
         <label><input name="gpu_profile_ccl" type="checkbox">连通域细分计时</label>
       </div>
       <small>GPU 模式下，每路固定使用 1 个检测线程。</small>
     </fieldset>
+    <p class="recipe-note">关闭逐帧 profiling 可减少计时采样开销；GPU 阶段 P95/P99 需要开启该开关。配置在采集组下次启动时生效。</p>
     <fieldset id="collector-camera-buffers" hidden disabled>
-      <legend>每台相机的队列与帧池</legend>
-      <p>CPU 和 GPU 共用这些容量。图像帧池也供采集和检测线程使用。</p>
+      <legend>每台相机的采集速率与队列</legend>
+      <p>面阵相机按帧率配置，线阵相机按行频配置；队列容量按相机保存，CPU 和 GPU 共用。</p>
       <div class="scroll">
-        <table><thead><tr><th>相机</th><th>待检测队列（帧）</th><th>图像帧池（帧）</th>
+        <table><thead><tr><th>相机</th><th>采集速率策略</th><th>自定义速率（FPS / 行/s）</th>
+          <th>待检测队列（帧）</th><th>图像帧池（帧）</th>
           <th>待写盘队列（条）</th></tr></thead><tbody id="collector-buffer-rows"></tbody></table>
       </div>
     </fieldset>
@@ -512,7 +516,7 @@ a { color: #9bcfff }
     <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option>NG</option><option value="INCOMPLETE">未完成</option></select>
     <button id="refresh">刷新</button><button id="clear-results" class="danger">清除全部历史</button></div>
   <p class="stats" id="stats"></p>
-  <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
+  <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>检测计时</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
   <div class="row" aria-label="结果分页">
     <button id="previous-page">上一页</button>
     <span id="page-summary" aria-live="polite"></span>
@@ -580,6 +584,7 @@ const byId = id => document.getElementById(id);
 const cameraForm = byId('camera'), recipeForm = byId('recipe'), cameraDialog = byId('camera-dialog');
 let cameraDialogTarget = null;
 let selectedVirtualGigE = false;
+let discoveredFrameSize = null;
 let cameraDialogVersion = 0;
 let cameraSaving = false;
 let resumeNewCamera = false;
@@ -772,12 +777,23 @@ function updateSdkFields() {
   for (const key of sdkFields) {
     const field = fields[key];
     const label = field.closest('label');
-    let badge = label.querySelector('.sdk-status');
+    let title = label.querySelector('.field-title');
+    if (!title) {
+      title = document.createElement('span');
+      title.className = 'field-title';
+      const labelText = label.firstChild;
+      if (labelText?.nodeType === Node.TEXT_NODE) {
+        title.textContent = labelText.textContent.trim();
+        label.removeChild(labelText);
+      }
+      label.prepend(title);
+    }
+    let badge = title.querySelector('.sdk-status');
     if (!badge) {
       badge = document.createElement('span');
       badge.id = `sdk-${key}`;
       badge.className = 'sdk-status';
-      label.append(badge);
+      title.append(badge);
     }
     const applicable = hardware && (['line_width', 'line_height', 'line_clock', 'line_rate'].includes(key)
       ? line && (key !== 'line_rate' || internal) : !['fps', 'area_width', 'area_height'].includes(key) || !line);
@@ -810,6 +826,8 @@ function modeFields() {
   cameraForm.querySelectorAll('[data-hardware]').forEach(field => { field.hidden = simulated; });
   cameraForm.querySelectorAll('[data-virtual]').forEach(field => { field.hidden = !simulated; });
   byId('area-fps').hidden = line;
+  byId('area-pitch-x-row').hidden = line;
+  byId('area-pitch-y-row').hidden = line;
   const showSimulationSource = !line && mode === 'gige' &&
     (Boolean(cameraDialogTarget?.mvs_demo_slot) || selectedVirtualGigE);
   byId('simulation-source-row').hidden = !showSimulationSource;
@@ -839,7 +857,56 @@ function modeFields() {
   elements.line_clock.disabled = !line || simulated;
   elements.line_rate.disabled = !line || !internal;
   updateLinePeriod();
+  updateLineFov();
+  updateAreaPitch();
+  updateCameraFramePixels();
   updateSdkFields();
+}
+function updateAreaPitch() {
+  const fields = cameraForm.elements;
+  const width = Number(fields.fov_width_mm.value);
+  const pixelsX = Number(fields.area_width.value);
+  const pixelsY = Number(fields.area_height.value);
+  const pitch = width > 0 && pixelsX > 0 ? width / pixelsX : 0;
+  byId('area-pitch-x').value = pitch > 0 ? Number(pitch.toPrecision(8)) : '';
+  byId('area-pitch-y').value = pitch > 0 && pixelsY > 0 ? Number(pitch.toPrecision(8)) : '';
+}
+function updateCameraFramePixels() {
+  const fields = cameraForm.elements;
+  const line = fields.mode.value === 'virtual_line' || fields.scan_type.value === 'line';
+  const [actualWidth, actualHeight] = cameraDialogTarget?.frame_size ?? discoveredFrameSize ?? [0, 0];
+  const width = Number(fields[line ? 'line_width' : 'area_width'].value) || actualWidth;
+  const height = Number(fields[line ? 'line_height' : 'area_height'].value) || actualHeight;
+  byId('camera-frame-pixels').textContent = framePixelCount(width, height);
+}
+function updateLineFov() {
+  const fields = cameraForm.elements;
+  const line = fields.mode.value === 'virtual_line' || fields.scan_type.value === 'line';
+  const width = Number(fields.fov_width_mm.value);
+  const lineWidth = Number(fields.line_width.value);
+  const pitch = width > 0 && lineWidth > 0 ? width / lineWidth : 0;
+  const height = Number(fields.line_height.value);
+  const fovHeight = fields.fov_height_mm;
+  const linePitch = fields.line_pitch_mm;
+  linePitch.readOnly = line;
+  if (line && pitch > 0) {
+    linePitch.value = Number(pitch.toPrecision(8));
+    if (height > 0) fovHeight.value = Number((pitch * height).toPrecision(8));
+    fovHeight.readOnly = height > 0;
+  } else if (!line) {
+    linePitch.value = '';
+    const areaWidth = Number(fields.area_width.value);
+    const areaHeight = Number(fields.area_height.value);
+    if (width > 0 && areaWidth > 0 && areaHeight > 0) {
+      fovHeight.value = Number((width * areaHeight / areaWidth).toPrecision(8));
+      fovHeight.readOnly = true;
+    } else {
+      fovHeight.readOnly = false;
+    }
+  } else {
+    linePitch.value = '';
+    fovHeight.readOnly = false;
+  }
 }
 function updateLinePeriod() {
   const height = Number(cameraForm.elements.line_height.value);
@@ -930,6 +997,7 @@ function openCameraDialog(config = null) {
   resumeNewCamera = false;
   byId('camera-add').textContent = '新增';
   cameraDialogTarget = config;
+  discoveredFrameSize = null;
   selectedVirtualGigE = false;
   cameraDialogVersion++;
   devices = [];
@@ -955,6 +1023,10 @@ function cell(row, text) {
 function resolution(width, height) {
   return width && height ? `${width} × ${height} px` : '未读取';
 }
+function framePixelCount(width, height) {
+  const pixels = Math.round(Number(width) * Number(height));
+  return pixels > 0 ? `${(pixels / 1e6).toFixed(2)} MP (${pixels.toLocaleString()} px)` : '未读取';
+}
 function fov(camera) {
   const height = camera.effective_height_mm ?? camera.fov_height_mm;
   return camera.fov_width_mm && height ?
@@ -977,25 +1049,96 @@ function metricsCell(row, values) {
     line.textContent = `${label} ${value}`;
     item.append(line);
   }
+  return item;
+}
+const timingLabels = {
+  gpu_path_wall: 'GPU 路径总计（包含下列 GPU 阶段）',
+  host_input: '主机输入准备', host_silhouette: '轮廓提取',
+  host_component_readback: '组件回读', host_geometry: '几何后处理',
+  host_evidence_crop: '缺陷局部图裁剪', host_label_batch_wait: '标签批处理等待',
+  gpu_upload: 'GPU 上传', gpu_grayscale: 'GPU 灰度转换', gpu_blackhat: 'GPU Blackhat',
+  gpu_dark_mask: 'GPU 暗缺陷掩膜', gpu_dark_ccl: 'GPU 暗缺陷连通域',
+  gpu_damage_mask: 'GPU 破损掩膜', gpu_damage_ccl: 'GPU 破损连通域',
+  gpu_stain_mask: 'GPU 异色掩膜', gpu_stain_ccl: 'GPU 异色连通域',
+  gpu_hair_blackhat: 'GPU 毛发 Blackhat', gpu_hair_mask: 'GPU 毛发掩膜',
+  gpu_hair_ccl: 'GPU 毛发连通域'
+};
+function appendPercentileStages(parent, p95, p99, labels) {
+  const stages = [...new Set([...Object.keys(p95 ?? {}), ...Object.keys(p99 ?? {})])];
+  const line = document.createElement('span');
+  line.className = 'label';
+  if (!stages.length) {
+    line.textContent = '分段 P95/P99 暂无数据（请启用逐帧分段计时）';
+    parent.append(line);
+    return;
+  }
+  for (const stage of stages) {
+    const p95Value = p95?.[stage], p99Value = p99?.[stage];
+    const fmt = value => Number.isFinite(Number(value)) ? Number(value).toFixed(2) : '—';
+    const item = document.createElement('span');
+    item.className = 'label';
+    item.textContent = `${labels[stage] ?? stage} P95/P99 ${fmt(p95Value)} / ${fmt(p99Value)} ms`;
+    parent.append(item);
+  }
+}
+function appendDetectionTiming(parent, result) {
+  const total = Number(result.elapsed_ms), queue = Number(result.capture_queue_wait_ms);
+  const summary = document.createElement('div');
+  summary.textContent = `检测 ${Number.isFinite(total) ? total.toFixed(2) : '—'} ms` +
+    (Number.isFinite(queue) ? ` · 采集队列等待 ${queue.toFixed(2)} ms` : '');
+  parent.append(summary);
+  if (!result.timing_ms) return;
+  const details = document.createElement('details');
+  details.open = true;
+  const title = document.createElement('summary');
+  title.textContent = '分段计时（可收起）';
+  details.append(title);
+  const list = document.createElement('div');
+  list.className = 'defect-position';
+  for (const [key, value] of Object.entries(result.timing_ms)) {
+    if (key === 'first_frame' || !Number.isFinite(Number(value)) || Number(value) <= 0) continue;
+    const line = document.createElement('div');
+    line.textContent = `${timingLabels[key] ?? key} ${Number(value).toFixed(2)} ms`;
+    list.append(line);
+  }
+  details.append(list);
+  parent.append(details);
 }
 function renderPipeline(cameras) {
-  const seen = cameras.filter(c => c.metrics?.queue_limit);
+  const seen = cameras.filter(c => c.metrics?.queue_limit || c.line_rate_sdk);
   const rows = byId('pipeline-rows');
   rows.replaceChildren();
   byId('pipeline-grid').hidden = !seen.length;
   byId('pipeline-empty').hidden = !!seen.length;
   for (const c of seen) {
-    const m = c.metrics;
+    const m = c.metrics || {};
     const row = rows.insertRow();
     cell(row, c.name);
-    metricsCell(row, [['收到', m.received], ['帧号缺口', m.frame_gaps], ['残帧 / 丢包', `${m.incomplete} / ${m.lost_packets}`],
+    metricsCell(row, [['收到', m.received ?? '—'], ['帧号缺口', m.frame_gaps ?? '—'], ['残帧 / 丢包', `${m.incomplete ?? '—'} / ${m.lost_packets ?? '—'}`],
       ['SDK 取帧失败', m.sdk_errors]]);
-    metricsCell(row, [['队列 / 峰值', `${m.capture_depth}/${m.capture_queue_limit ?? m.queue_limit} / ${m.capture_peak}`],
+    const detectMetrics = metricsCell(row, [['队列 / 峰值', `${m.capture_depth}/${m.capture_queue_limit ?? m.queue_limit} / ${m.capture_peak}`],
       ['帧池容量 / 丢帧', `${m.frame_pool} / ${m.pool_drops}`], ['转换失败 / 队列丢帧', `${m.convert_errors} / ${m.capture_drops}`],
-      ['检测完成 / 失败', `${m.detected} / ${m.detection_errors}`]]);
-    metricsCell(row, [['队列 / 峰值', `${m.writer_depth}/${m.writer_queue_limit ?? m.queue_limit} / ${m.writer_peak}`],
-      ['已输出 / 队列丢弃', `${m.output} / ${m.writer_drops}`], ['JPEG 失败的记录', m.write_errors], ['超上限省略的局部图', m.evidence_omitted]]);
+      ['检测完成 / 失败', `${m.detected} / ${m.detection_errors}`],
+      ['检测 P95 / P99', `${m.detect_p95_ms ?? '—'} / ${m.detect_p99_ms ?? '—'} ms`]]);
+    appendPercentileStages(detectMetrics, m.detect_stage_p95_ms, m.detect_stage_p99_ms, timingLabels);
+    const writeMetrics = metricsCell(row, [['队列 / 峰值', `${m.writer_depth}/${m.writer_queue_limit ?? m.queue_limit} / ${m.writer_peak}`],
+      ['已输出 / 队列丢弃', `${m.output} / ${m.writer_drops}`], ['写盘 P95 / P99', `${m.write_p95_ms ?? '—'} / ${m.write_p99_ms ?? '—'} ms`],
+      ['JPEG 失败的记录', m.write_errors], ['超上限省略的局部图', m.evidence_omitted]]);
+    appendPercentileStages(writeMetrics, m.write_stage_p95_ms, m.write_stage_p99_ms,
+      {evidence_write: '证据图写入', result_publish: '结果发布'});
     metricsCell(row, [['结果已保存', c.db_saved], ['SQLite 写入失败', c.db_errors]]);
+    const sdkRate = c.line_rate_sdk;
+    const sdkRateText = !sdkRate ? '—' : [
+      '请求 ' + sdkRate.requested,
+      '写入 ' + sdkRate.write_rc,
+      '读回 ' + (sdkRate.configured == null ? '不可读' : sdkRate.configured) + ' (' + sdkRate.configured_rc + ')',
+      'SDK上限行频 ' + (sdkRate.resulting_line == null ? '不可读' : sdkRate.resulting_line) + ' 行/s (' + sdkRate.resulting_line_rc + ')',
+      'SDK上限帧率 ' + (sdkRate.resulting_fps == null ? '不可读' : Number(sdkRate.resulting_fps).toFixed(2)) + ' FPS (' + sdkRate.resulting_fps_rc + ')',
+      '读回行频/帧高 ' + (sdkRate.configured != null && c.line_height > 0
+        ? (sdkRate.configured / c.line_height).toFixed(2) + ' FPS' : '不可算')
+    ].join(' · ');
+    const sdkCell = cell(row, sdkRateText);
+    sdkCell.title = '启动采集时读取一次。MVS XML 将 ResultingLineRate / ResultingFrameRate 定义为当前参数下允许的最大值，不是实测输出速率。读回行频 ÷ 配置帧高为理论组帧 FPS。';
   }
 }
 function resetPage() {
@@ -1086,7 +1229,10 @@ function renderCameraConfigs(cameras) {
     const label = virtual ? `线阵仿真 · TriggerMode ${c.trigger_mode} · ${c.line_rate} 行/s`
       : line ? `线阵 · ${binding} · ${c.line_clock === 'internal' ? c.line_rate + ' 行/s' : '设备时钟'}` : binding;
     cell(row, label + (c.sensor_mode && c.sensor_mode !== 'auto' ? ' · ' + sensorLabels[c.sensor_mode] : ''));
-    cell(row, resolution(...(c.frame_size ?? (line ? [c.line_width, c.line_height] : [c.area_width || null, c.area_height || null]))) + ' / ' + fov(c));
+    const size = c.frame_size ?? (line ? [c.line_width, c.line_height] : [c.area_width || null, c.area_height || null]);
+    cell(row, resolution(...size) + ' / ' + fov(c));
+    const pixels = cell(row, framePixelCount(...size));
+    if (size[0] && size[1]) pixels.title = `${(Number(size[0]) * Number(size[1])).toLocaleString()} px`;
     cell(row, Object.entries(types).filter(([key]) => c.recipe[key]).map(([, label]) => label).join('、') || '—');
     cell(row, states[c.state] + (c.error ? ' · ' + c.error : ''));
     const enable = document.createElement('div');
@@ -1179,6 +1325,7 @@ async function refresh() {
         origin.append(session);
       }
       cell(row, r.verdict === 'INCOMPLETE' ? '未完成' : r.verdict);
+      appendDetectionTiming(cell(row, ''), r);
       const loss = r.losses && Object.entries(r.losses)
         .map(([key, count]) => `${lossLabels[key] ?? key} ${count}`).join(' · ');
       const detail = cell(row, loss || (r.reason === 'detection_failed' ? '检测失败' : r.reason) ||
@@ -1230,6 +1377,13 @@ async function refresh() {
 for (const field of ['mode', 'scan_type', 'line_clock', 'sensor_mode', 'line_view', 'pixel_format']) cameraForm.elements[field].addEventListener('change', modeFields);
 for (const field of ['pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateSdkFields);
 for (const field of ['line_rate', 'line_height', 'line_pitch_mm']) cameraForm.elements[field].addEventListener('input', updateLinePeriod);
+for (const field of ['line_height', 'line_width', 'area_width', 'area_height', 'fov_width_mm']) cameraForm.elements[field].addEventListener('input', () => {
+  updateLineFov();
+  updateLinePeriod();
+  updateAreaPitch();
+  updateCameraFramePixels();
+});
+for (const field of ['fov_height_mm', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateAreaPitch);
 on('discover', 'click', async () => {
   const version = cameraDialogVersion;
   const discover = byId('discover');
@@ -1265,6 +1419,7 @@ on('devices', 'change', () => {
   const key = byId('devices').value;
   if (key === '') return;
   const device = devices[Number(key)];
+  discoveredFrameSize = device.width && device.height ? [device.width, device.height] : null;
   selectedVirtualGigE = Boolean(device.mvs_virtual);
   if (device.camera_id && device.camera_id !== cameraDialogTarget?.id) {
     const registered = listedCameras.find(camera => camera.id === device.camera_id);
@@ -1344,7 +1499,9 @@ async function saveCamera() {
   }
   cameraDialog.close();
   loadCamera(saved);
-  notice('配置已保存');
+  notice(saved.fov_pending_restart
+    ? 'FOV 标定已保存到数据库；当前采集沿用旧参数，重启采集组后生效'
+    : '配置已保存');
   await refresh();
 }
 on('camera', 'submit', saveCamera);
@@ -1396,6 +1553,8 @@ function renderDetectionTrial(trial) {
     const backend = document.createElement('p');
     backend.textContent = '实际后端 ' + result.detection_backend.toUpperCase() +
       (result.cuda_fallback ? ' · CPU 回退原因 ' + result.cuda_fallback : '');
+    const timing = document.createElement('div');
+    appendDetectionTiming(timing, result);
     const preview = document.createElement('div');
     preview.style.position = 'relative';
     const image = document.createElement('img');
@@ -1427,7 +1586,7 @@ function renderDetectionTrial(trial) {
     values.style.whiteSpace = 'pre-wrap';
     values.textContent = JSON.stringify(result.recipe, null, 2);
     snapshot.append(summary, values);
-    panel.append(heading, backend, preview, detections, snapshot);
+    panel.append(heading, backend, timing, preview, detections, snapshot);
     results.append(panel);
   }
 }
@@ -2170,8 +2329,7 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
     if (collector?.detection_backend) {
       const info = document.createElement('span');
       const area = members.length === 0 || members.some(camera => camera.scan_type === 'area');
-      const rate = area && collector.area_fps_mode === 'custom' && collector.custom_fps != null
-        ? collector.custom_fps + ' FPS' : '按相机配置';
+      const rate = area ? '按各相机策略' : '线阵按相机配置';
       info.textContent = '帧率 ' + rate + ' · ' + collector.detection_backend.toUpperCase() +
         ' · 每路检测 ' + collector.detect_threads + ' 线程 · 写盘 ' + collector.writer_threads + ' 线程';
       controls.append(info);
@@ -2230,11 +2388,10 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
                    (size[1] && c.effective_height_mm) ? 1000 * c.effective_height_mm / size[1] : null];
     cell(row, pixel.map(mvsNumber).join(' / ') + ' µm/px').classList.add('mvs-detail');
     cell(row, mvsNumber(c.effective_height_mm) + ' / ' + mvsNumber(p.position_y_mm) + ' mm').classList.add('mvs-detail');
-    const collector = collectorGroups?.find(group => group.group === (c.capture_group ?? c.collector_group));
     const configuredFps = c.scan_type === 'area' ? c.fps || null : null;
-    const groupFps = c.scan_type === 'area' && collector?.area_fps_mode === 'custom' ? collector.custom_fps : null;
+    const cameraFps = c.scan_type === 'area' && c.area_fps_mode === 'custom' ? c.custom_fps : configuredFps;
     const targetFps = c.scan_type !== 'area' ? null : c.state !== 'stopped' && c.command_fps != null
-      ? c.command_fps || null : groupFps ?? configuredFps;
+      ? c.command_fps || null : cameraFps;
     const override = configuredFps != null && targetFps != null && configuredFps !== targetFps
       ? '（相机配置 ' + mvsNumber(configuredFps) + '）' : '';
     cell(row, mvsNumber(targetFps) + override).classList.add('mvs-detail');
@@ -2396,6 +2553,7 @@ function renderMvsResults(status) {
     cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
     cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
     const details = cell(row, result.reason || '');
+    appendDetectionTiming(cell(row, ''), result);
     const evidence = cell(row, '');
     for (const d of result.defects) {
       const item = document.createElement('div');
@@ -2494,14 +2652,15 @@ async function refreshMvsCell() {
     savedMvsSpeed = readMvsSpeed();
     loadedMvsSettings = true;
   }
-  const areaOnly = status.scan_types.includes('area') && !status.scan_types.includes('line');
-  byId('mvs-speed-field').hidden = areaOnly;
-  mvsForm.elements.speed_m_min.disabled = status.active || areaOnly;
-  byId('mvs-save-settings').hidden = areaOnly;
-  byId('mvs-save-settings').disabled = status.active || savingMvsSettings;
-  byId('mvs-settings-status').textContent = areaOnly ? '' : status.active
-    ? '停止全部采集后可修改走纸速度。'
-    : '走纸速度在下次启动时生效。';
+  const hasLine = status.scan_types.includes('line');
+  byId('mvs-workcell').hidden = true;
+  const lineSpeeds = [...new Set((status.line_speeds ?? []).map(camera =>
+    Number(camera.speed_m_min.toFixed(2))))];
+  byId('mvs-derived-line-speed').hidden = !hasLine || !lineSpeeds.length;
+  byId('mvs-derived-line-speed').textContent = lineSpeeds.length === 1
+    ? `线阵走纸速度按行频与行距计算 · ${lineSpeeds[0]} m/min`
+    : `线阵走纸速度按各相机行频与行距分别计算 · ${lineSpeeds.join(' / ')} m/min`;
+  byId('mvs-settings-status').textContent = '';
   renderMvsCameras(status.cameras, status.layout, status.unavailable, status.collector_groups);
   renderMvsResults(status);
 }
@@ -2704,16 +2863,39 @@ const deploymentDialog = byId('service-deployment-dialog');
 const deploymentForm = byId('service-deployment-form');
 let deploymentTarget = null;
 
-function editServiceDeployment(layoutId, group) {
+async function editServiceDeployment(layoutId, group) {
   deploymentTarget = {layoutId, group: group.group};
   byId('service-deployment-title').textContent = '采集组 ' + group.group + ' 部署';
-  deploymentForm.elements.gpu.value = group.deployment?.gpu ?? '';
+  byId('service-deployment-status').textContent = '正在读取可用 GPU 和采集卡…';
+  deploymentDialog.showModal();
+  const options = await api('/api/services/deployment-options?' + new URLSearchParams({layout_id:layoutId}));
+  const gpuSelect = deploymentForm.elements.gpu;
+  const interfaceSelect = deploymentForm.elements.interfaces;
+  gpuSelect.replaceChildren(new Option('CPU（不使用 GPU）', ''));
+  for (const gpu of options.gpus) gpuSelect.add(new Option(gpu.name + ' · ' + gpu.uuid, gpu.uuid));
+  interfaceSelect.replaceChildren();
+  for (const item of options.interfaces) {
+    const label = [item.name, item.model, item.serial, item.id].filter(Boolean).join(' · ');
+    interfaceSelect.add(new Option(label, item.id));
+  }
+  const savedGpu = group.deployment?.gpu ?? '';
+  if (savedGpu && ![...gpuSelect.options].some(option => option.value === savedGpu))
+    gpuSelect.add(new Option(savedGpu + '（当前不可用）', savedGpu));
+  const savedInterfaces = group.deployment?.interfaces ?? [];
+  for (const id of savedInterfaces) {
+    if (![...interfaceSelect.options].some(option => option.value === id))
+      interfaceSelect.add(new Option(id + '（当前不可用）', id));
+  }
+  gpuSelect.value = savedGpu;
   deploymentForm.elements.inherit_gpu.checked = group.deployment?.inherit_gpu ?? true;
-  deploymentForm.elements.interfaces.value = group.deployment?.interfaces.join(', ') ?? '';
+  gpuSelect.disabled = deploymentForm.elements.inherit_gpu.checked;
+  for (const option of interfaceSelect.options) option.selected = savedInterfaces.includes(option.value);
   deploymentForm.elements.resume.checked = group.deployment?.resume ?? false;
   byId('service-deployment-status').textContent = '';
-  deploymentDialog.showModal();
 }
+deploymentForm.elements.inherit_gpu.addEventListener('change', () => {
+  deploymentForm.elements.gpu.disabled = deploymentForm.elements.inherit_gpu.checked;
+});
 on('service-deployment-cancel', 'click', () => deploymentDialog.close());
 on('service-deployment-form', 'submit', async () => {
   if (!deploymentTarget || serviceBusy) return;
@@ -2724,7 +2906,7 @@ on('service-deployment-form', 'submit', async () => {
     const options = json('PUT', {
       layout_id: layoutId, gpu: deploymentForm.elements.gpu.value.trim() || null,
       inherit_gpu: deploymentForm.elements.inherit_gpu.checked,
-      interfaces: deploymentForm.elements.interfaces.value.split(/[,，]/).map(value => value.trim()).filter(Boolean),
+      interfaces: [...deploymentForm.elements.interfaces.selectedOptions].map(option => option.value),
       resume: deploymentForm.elements.resume.checked
     });
     options.headers['X-Inspection-Action'] = 'service';
@@ -2802,10 +2984,15 @@ function updateCollectorFields() {
     const panel = byId('collector-profile-' + mode);
     panel.hidden = collectorForm.elements.detection_backend.value !== mode;
     panel.disabled = panel.hidden || !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
-    const rate = collectorForm.elements[mode + '_custom_fps'];
-    rate.disabled = collectorForm.elements[mode + '_area_fps_mode'].value !== 'custom';
-    rate.required = !rate.disabled;
-    rate.closest('label').hidden = rate.disabled;
+  }
+  for (const row of byId('collector-buffer-rows').rows) {
+    const rateMode = row.querySelector('[data-rate-mode]');
+    const rate = row.querySelector('[data-custom-rate]');
+    const lineScan = row.dataset.scanType === 'line';
+    const deviceClock = lineScan && row.dataset.lineClock === 'device';
+    rateMode.disabled = deviceClock || !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
+    rate.disabled = deviceClock || rateMode.value !== 'custom' || !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
+    rate.required = !deviceClock && rateMode.value === 'custom';
   }
   collectorForm.elements.gpu_profile_ccl.disabled = !collectorForm.elements.gpu_profile.checked;
 }
@@ -2825,8 +3012,48 @@ function renderCollectorSettings(settings) {
   for (const camera of collectorBufferCameras) {
     const row = rows.insertRow();
     row.dataset.camera = camera.id;
+    row.dataset.scanType = camera.scan_type ?? 'area';
+    row.dataset.lineClock = camera.line_clock ?? 'internal';
     const label = '#' + camera.camera_number + ' · ' + camera.name;
     cell(row, label);
+    const rateSettings = settings.camera_rates?.[camera.id] ??
+      {area_fps_mode:'camera', custom_fps:null, line_rate_mode:'camera', custom_line_rate:null};
+    const lineScan = camera.scan_type === 'line';
+    const rateMode = document.createElement('select');
+    rateMode.dataset.rateMode = '';
+    rateMode.setAttribute('aria-label', label + (lineScan ? ' 行频策略' : ' 面阵帧率策略'));
+    rateMode.add(new Option(lineScan ? '相机配置行频' : '相机配置帧率', 'camera'));
+    rateMode.add(new Option(lineScan ? '自定义行频' : '自定义 FPS', 'custom'));
+    rateMode.value = lineScan ? rateSettings.line_rate_mode : rateSettings.area_fps_mode;
+    if (lineScan && camera.line_clock === 'device') {
+      rateMode.replaceChildren(new Option('设备时钟', 'camera'));
+      rateMode.value = 'camera';
+    }
+    cell(row, '').append(rateMode);
+    const customRate = document.createElement('input');
+    customRate.type = 'number';
+    customRate.min = lineScan ? '10' : '.1';
+    customRate.max = lineScan ? '100000' : '240';
+    customRate.step = lineScan ? '1' : 'any';
+    const savedCustomRate = lineScan ? rateSettings.custom_line_rate : rateSettings.custom_fps;
+    customRate.dataset.customValue = savedCustomRate ?? '';
+    customRate.dataset.configuredValue = lineScan ? (camera.line_rate || '') : (camera.fps || '');
+    customRate.dataset.customRate = '';
+    customRate.setAttribute('aria-label', label + (lineScan ? ' 自定义行频（行/s）' : ' 自定义帧率（FPS）'));
+    customRate.value = rateMode.value === 'custom' ? (savedCustomRate ?? '') : customRate.dataset.configuredValue;
+    customRate.disabled = rateMode.value !== 'custom' || (lineScan && camera.line_clock === 'device');
+    rateMode.addEventListener('change', () => {
+      if (rateMode.value === 'custom') {
+        customRate.value = customRate.dataset.customValue;
+      } else {
+        if (customRate.value !== customRate.dataset.configuredValue)
+          customRate.dataset.customValue = customRate.value;
+        customRate.value = customRate.dataset.configuredValue;
+      }
+      updateCollectorFields();
+    });
+    customRate.addEventListener('input', () => { customRate.dataset.customValue = customRate.value; });
+    cell(row, '').append(customRate);
     for (const [key, caption] of Object.entries(bufferLabels)) {
       const input = document.createElement('input');
       input.type = 'number';
@@ -2852,7 +3079,7 @@ async function loadCollectorSettings() {
   collectorStatus.textContent = '正在读取采集配置…';
   try {
     const query = collectorGroup.value ? '?group=' + encodeURIComponent(collectorGroup.value) : '';
-    const data = await api('/api/collector-settings' + query);
+    const data = await api('/api/collector-settings' + query, {cache:'no-store'});
     collectorGroup.replaceChildren(...data.groups.map(group => new Option(
       '采集组 ' + group + (data.deployed_groups.includes(group) ? '' : '（未部署）'), group)));
     loadedCollectorLayout = data.layout_id;
@@ -2896,6 +3123,17 @@ on('collector-settings', 'submit', async () => {
     Object.fromEntries([...row.querySelectorAll('input[data-buffer]')].map(input => [
       input.dataset.buffer, input.valueAsNumber
     ]))
+  ]));
+  settings.camera_rates = Object.fromEntries([...byId('collector-buffer-rows').rows].map(row => [
+    row.dataset.camera,
+    {area_fps_mode: row.dataset.scanType === 'area' ? row.querySelector('[data-rate-mode]').value : 'camera',
+      custom_fps: row.dataset.scanType === 'area' && row.querySelector('[data-rate-mode]').value === 'custom' &&
+        row.querySelector('[data-custom-rate]').dataset.customValue !== '' ?
+        Number(row.querySelector('[data-custom-rate]').dataset.customValue) : null,
+      line_rate_mode: row.dataset.scanType === 'line' ? row.querySelector('[data-rate-mode]').value : 'camera',
+      custom_line_rate: row.dataset.scanType === 'line' && row.querySelector('[data-rate-mode]').value === 'custom' &&
+        row.querySelector('[data-custom-rate]').dataset.customValue !== '' ?
+        Number(row.querySelector('[data-custom-rate]').dataset.customValue) : null}
   ]));
   const group = loadedCollectorGroup;
   collectorSettingsSaving = true;
@@ -3003,11 +3241,16 @@ function showLayoutGeometry() {
   const overlap = Number(layoutForm.elements.overlap_mm.value);
   for (const [rowIndex, row] of layoutRows.entries()) {
     const panel = width / row.cameras.length;
+    const widths = row.cameras.map(id => {
+      const camera = layoutCameras.find(item => item.id === id);
+      return Number(camera?.fov_width_mm) || panel;
+    });
+    let left = 0;
     row.cameras.forEach((_, ordinal) => {
-      const left = Math.max(0, ordinal * panel - overlap / 2);
-      const right = Math.min(width, (ordinal + 1) * panel + overlap / 2);
+      const right = left + widths[ordinal];
       byId('layout-span-' + rowIndex + '-' + ordinal).textContent =
         '横向 ' + mvsNumber(left) + '–' + mvsNumber(right) + ' mm';
+      left += widths[ordinal] - overlap;
     });
   }
 }
