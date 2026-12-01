@@ -90,6 +90,23 @@ static cv::Mat gray(const cv::Mat& image) {
     return output;
 }
 
+static cv::Mat bayer_rg8_input(const cv::Mat& bgr) {
+    if (bgr.empty() || bgr.depth() != CV_8U || bgr.channels() != 3)
+        throw std::runtime_error("BayerRG8 转换需要 8 位三通道彩色图");
+    cv::Mat mosaic(bgr.rows, bgr.cols, CV_8UC1);
+    for (int y = 0; y < bgr.rows; ++y) {
+        const auto* source = bgr.ptr<cv::Vec3b>(y);
+        auto* target = mosaic.ptr<uint8_t>(y);
+        for (int x = 0; x < bgr.cols; ++x) {
+            const int channel = (y & 1) ? ((x & 1) ? 0 : 1) : ((x & 1) ? 1 : 2);
+            target[x] = source[x][channel];
+        }
+    }
+    cv::Mat decoded;
+    cv::cvtColor(mosaic, decoded, cv::COLOR_BayerRGGB2BGR);
+    return decoded;
+}
+
 static cv::Mat load_reference_image(const char* path) {
     auto image = cv::imread(path, cv::IMREAD_UNCHANGED);
     if (image.empty() || (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) ||
@@ -2362,15 +2379,23 @@ static int engine_command(int argc, char** argv) {
                           argc >= 25 ? Placement{std::stod(argv[22]), std::stod(argv[23]), std::stoi(argv[24])}
                                      : Placement{});
         } else if ((command == "replay" && (argc == 10 || argc == 16 || argc == 17 || argc == 18)) ||
-                   (command == "trial-replay" && argc == 21)) {
+                   (command == "trial-replay" && argc == 22)) {
             const bool trial = command == "trial-replay";
-            const auto image = cv::imread(argv[2], cv::IMREAD_UNCHANGED);
+            auto image = cv::imread(argv[2], cv::IMREAD_UNCHANGED);
             if (trial) {
-                if (image.empty() || image.depth() != CV_8U || (image.channels() != 1 && image.channels() != 3))
-                    throw std::runtime_error("请上传 8 位灰度或三通道彩色待检图");
+                if (image.empty() || image.depth() != CV_8U ||
+                    (image.channels() != 1 && image.channels() != 3 && image.channels() != 4))
+                    throw std::runtime_error("请上传 8 位灰度、三通道或四通道彩色待检图");
                 const int width = std::stoi(argv[18]), height = std::stoi(argv[19]), channels = std::stoi(argv[20]);
+                const std::string pixel_format = argv[21];
                 if ((width && image.cols != width) || (height && image.rows != height))
                     throw std::runtime_error("待检图尺寸与相机配置不同，请使用相机原分辨率的图像");
+                if (channels == 1 && image.channels() > 1)
+                    image = gray(image);
+                else if (channels == 3) {
+                    if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2BGR);
+                    if (pixel_format == "BayerRG8") image = bayer_rg8_input(image);
+                }
                 if (channels && image.channels() != channels)
                     throw std::runtime_error("待检图的黑白或彩色通道与相机配置不同");
             }

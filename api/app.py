@@ -2565,7 +2565,7 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
                 result = await asyncio.to_thread(engine_command, [
                     "trial-replay", str(source), str(target), *args, *[str(value or 0) for value in fov],
                     *physical_args(recipe), str(recipe.stain_area_mm2), detection_options(recipe),
-                    str(width), str(height), str(channels),
+                    str(width), str(height), str(channels), config.pixel_format,
                 ], 60, group, gpu=profile.detection_backend == "gpu", detection_options=options)
             except HTTPException as exc:
                 if exc.status_code == 422 and exc.detail == "不支持该引擎命令":
