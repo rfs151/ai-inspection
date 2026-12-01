@@ -40,7 +40,7 @@ DATA = Path(os.getenv("INSPECTION_DATA", ROOT / "data")).resolve()
 DEFAULT_GROUP = 1
 ENGINE = Path(os.getenv("INSPECTION_ENGINE", ROOT / "build/inspection_engine")).resolve()
 MVS_VIRTUAL_CONFIG = Path("/var/tmp/VirtualCamera/VirtualCameraConfig.ini")
-os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "67108864")
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 LOG = logging.getLogger(__name__)
 TISSUE_SAMPLE = ROOT / "samples" / "white-tissue.png"

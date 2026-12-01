@@ -37,6 +37,7 @@
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+constexpr uint64_t max_image_pixels = uint64_t{16384} * 4096;
 volatile std::sig_atomic_t stopped = 0;
 FILE* protocol = nullptr;
 thread_local std::string result_route;
@@ -139,8 +140,8 @@ static void adapt_reference(const char* original, const char* output, int width,
     auto image = load_reference_image(original);
     if (!width) width = image.cols;
     if (!height) height = image.rows;
-    if (width < 1 || height < 1 || static_cast<int64_t>(width) * height > 40000000)
-        throw std::runtime_error("参考图目标尺寸无效或超过 4000 万像素");
+    if (width < 1 || height < 1 || uint64_t(width) * height > max_image_pixels)
+        throw std::runtime_error("参考图目标尺寸无效或超过 67108864 像素（16K × 4096）");
     if (image.depth() == CV_16U) image.convertTo(image, CV_8U, 255.0 / 65535);
     if (color == "mono") image = gray(image);
     else if (color == "color" && image.channels() == 1) cv::cvtColor(image, image, cv::COLOR_GRAY2BGR);
@@ -1745,7 +1746,8 @@ static cv::Mat camera_warmup_image(void* handle) {
     if (MV_CC_GetIntValueEx(handle, "Width", &width) != MV_OK ||
         MV_CC_GetIntValueEx(handle, "Height", &height) != MV_OK ||
         MV_CC_GetEnumValue(handle, "PixelFormat", &pixel) != MV_OK ||
-        !width.nCurValue || !height.nCurValue || width.nCurValue > 40000000 / height.nCurValue)
+        width.nCurValue <= 0 || height.nCurValue <= 0 ||
+        uint64_t(width.nCurValue) > max_image_pixels / uint64_t(height.nCurValue))
         return {};
     const int width_px = static_cast<int>(width.nCurValue);
     const int height_px = static_cast<int>(height.nCurValue);
@@ -1972,7 +1974,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         simulation.emplace(load_reference_image(reference_path), recipe, scan.fov, true);
       } else if (sample_mode) {
             const auto width = dimension("Width", scan.width), height = dimension("Height", scan.height);
-            if (width < 1 || height < 1 || width > 40000000 || height > 40000000 || width * height > 40000000)
+            if (width < 1 || height < 1 || uint64_t(width) > max_image_pixels / uint64_t(height))
                 throw std::runtime_error("无法获取内置样例所需的相机帧尺寸");
             const bool color = recipe.has('s');
             const Fov view = scan.fov.valid() ? scan.fov : Fov{300, 300.0 * height / width};
@@ -2116,7 +2118,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
             const uint64_t source_size = info.nFrameLenEx ? info.nFrameLenEx : info.nFrameLen;
             const auto size = uint64_t(info.nWidth) * info.nHeight;
             if (!size || !frame.pBufAddr || source_size > std::numeric_limits<unsigned int>::max() ||
-                size > 40000000) {
+                size > max_image_pixels) {
                 ++counters.convert_errors;
                 continue;
             }

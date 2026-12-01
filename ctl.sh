@@ -136,7 +136,7 @@ def manage_collector(root, interpreter, env, action, selected="", allow_partial=
         fcntl.flock(lock, fcntl.LOCK_EX)
         legacy, _ = find_service(root, socket=worker_socket(data))
         service_env = {**env, "INSPECTION_DATA": str(data)}
-        service_env.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "40000000")
+        service_env.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "67108864")
         if action in ("start", "restart"):
             subprocess.run([interpreter, "-c", "from api.app import initialize; initialize()"],
                            cwd=root, env=service_env, check=True)
@@ -285,6 +285,9 @@ with (runtime / f".ctl-{port}.lock").open("a") as lock:
             env = dict(entry.split("=", 1) for entry in entries if "=" in entry)
         except FileNotFoundError:
             pass
+        # Let the current app default replace the previous built-in limit.
+        if env.get("OPENCV_IO_MAX_IMAGE_PIXELS") == "40000000":
+            env.pop("OPENCV_IO_MAX_IMAGE_PIXELS")
     if command in ("start", "daemon", "restart"):
         env.update(os.environ)
         host = env["HOST"]
