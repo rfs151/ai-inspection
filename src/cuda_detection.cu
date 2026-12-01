@@ -81,7 +81,7 @@ __device__ int reflect101(int index, int size) {
     return index < 0 ? -index : index >= size ? 2 * size - index - 2 : index;
 }
 
-constexpr int blackhat_block_x = 32, blackhat_block_y = 8;
+constexpr int blackhat_block_x = 32, blackhat_block_y = 16;
 
 template<bool Erode>
 __device__ unsigned char extreme(unsigned char a, unsigned char b) {
