@@ -1265,6 +1265,26 @@ function renderCameraConfigs(cameras) {
   }
 }
 
+let pendingResultStats = null;
+function refreshResultStats(camera) {
+  if (pendingResultStats) return;
+  const status = byId('stats');
+  if (status.dataset.camera !== camera) status.textContent = '正在加载统计…';
+  pendingResultStats = api('/api/stats?' + new URLSearchParams({camera_id:camera}))
+    .then(stats => {
+      if (byId('camera-filter').value !== camera) return;
+      status.dataset.camera = camera;
+      status.textContent = `OK ${stats.counts.OK} · NG ${stats.counts.NG} · 未完成 ${stats.counts.INCOMPLETE} · NG率 ${(stats.ng_rate * 100).toFixed(1)}% · ` +
+        Object.entries(types).map(([kind,name]) => `${name} ${stats.defects[kind] || 0}`).join(' · ');
+    })
+    .catch(() => {
+      if (byId('camera-filter').value !== camera) return;
+      delete status.dataset.camera;
+      status.textContent = '统计加载失败';
+    })
+    .finally(() => { pendingResultStats = null; });
+}
+
 async function refresh() {
   const showResults = !byId('results-page').hidden;
   if (!showResults && byId('cameras-page').hidden) return;
@@ -1285,15 +1305,15 @@ async function refresh() {
     if (!draggingCameraSwitch) renderCameraConfigs(cameras);
   });
   if (!showResults) return refreshCameras;
-  const [, page, stats] = await Promise.all([
-    refreshCameras, api('/api/results/page?' + filter), api('/api/stats?' + new URLSearchParams({camera_id:camera}))
-  ]);
+  refreshCameras.catch(error => {
+    if (version === refreshVersion && !byId('results-page').hidden) notice(error.message);
+  });
+  refreshResultStats(camera);
+  const page = await api('/api/results/page?' + filter);
   if (version !== refreshVersion) return;
   pageInfo = page;
   resultPage = page.page;
   if (resultPage === 1) snapshot = null;
-  byId('stats').textContent = `OK ${stats.counts.OK} · NG ${stats.counts.NG} · 未完成 ${stats.counts.INCOMPLETE} · NG率 ${(stats.ng_rate * 100).toFixed(1)}% · ` +
-    Object.entries(types).map(([kind,name]) => `${name} ${stats.defects[kind] || 0}`).join(' · ');
   const displayKey = page.items.map(row => row.id).join(',');
   if (displayKey !== renderedResults) {
     renderedResults = displayKey;
@@ -1714,12 +1734,25 @@ on('next-page', 'click', () => {
   resultPage++;
   return refresh();
 });
+async function clearInspectionHistory(scope) {
+  let job = await api('/api/results?' + new URLSearchParams({confirm: 'true', scope}), {method:'DELETE'});
+  while (job.status === 'running') {
+    notice(`正在清除检测记录，已删除 ${job.deleted} 条…`);
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    job = await api(`/api/results/cleanup/${job.id}`, {cache:'no-store'});
+  }
+  if (job.status !== 'completed') {
+    throw new Error(`清理未完成，已删除 ${job.deleted} 条记录。请重试。`);
+  }
+  return job;
+}
+
 on('clear-results', 'click', async () => {
   if (!await confirmAction('清除全部历史', '将删除所有相机和图片回放的历史检测记录及关联证据图。此操作不可撤销。', '清除', true)) return;
   const button = byId('clear-results');
   button.disabled = true;
   try {
-    const result = await api('/api/results?confirm=true', {method:'DELETE'});
+    const result = await clearInspectionHistory('all');
     resetPage();
     notice(`已清除 ${result.deleted} 条记录`);
     await refresh();
@@ -2608,7 +2641,7 @@ on('mvs-change-paper', 'click', () => runMvsResultAction(async () => {
 on('mvs-clear-history', 'click', async () => {
   if (!await confirmAction('清空 MVS 检测历史', '将删除所有卷的检测记录及关联证据图。此操作不可撤销。', '清空', true)) return;
   return runMvsResultAction(async () => {
-    const result = await api('/api/results?confirm=true&scope=mvs', {method:'DELETE'});
+    const result = await clearInspectionHistory('mvs');
     resetPage();
     notice(`已清除 ${result.deleted} 条 MVS 检测记录`);
     await refresh();

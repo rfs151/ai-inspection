@@ -23,7 +23,7 @@ from typing import Literal
 from urllib.parse import unquote
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, conint
 from starlette.background import BackgroundTask
@@ -265,8 +265,8 @@ class DefectInjectionRequest(BaseModel):
     session: str
 
 
-def connect_db():
-    db = sqlite3.connect(DATA / "inspection.sqlite3", timeout=5)
+def connect_db(timeout=5):
+    db = sqlite3.connect(DATA / "inspection.sqlite3", timeout=timeout)
     db.row_factory = sqlite3.Row
     return db
 
@@ -817,14 +817,20 @@ async def lifespan(app):
     service_metrics.initialize()
     sampling = asyncio.create_task(sample_service_metrics())
     paper_monitor = asyncio.create_task(monitor_automatic_paper())
-    cleanup = asyncio.create_task(asyncio.to_thread(cleanup_evidence))
+    app.state.result_cleanup = None
+    app.state.result_cleanup_task = None
+    stop_cleanup = app.state.stop_cleanup = threading.Event()
+    cleanup = asyncio.create_task(asyncio.to_thread(cleanup_evidence, stop_cleanup))
     try:
         yield
     finally:
+        stop_cleanup.set()
         sampling.cancel()
         paper_monitor.cancel()
         await asyncio.gather(sampling, paper_monitor, return_exceptions=True)
         await cleanup
+        if app.state.result_cleanup_task is not None:
+            await app.state.result_cleanup_task
 
 
 app = FastAPI(title="ai-inspection", lifespan=lifespan)
@@ -2677,10 +2683,25 @@ def result_page(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLET
 cleanup_lock = threading.Lock()
 
 
-def cleanup_evidence():
+def cleanup_write_transaction(db, stop):
+    for attempt in range(12):
+        if stop.is_set():
+            return False
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            return True
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 11:
+                raise
+            if stop.wait(0.25):
+                return False
+
+
+def cleanup_evidence(stop):
     with cleanup_lock:
         after = 0
-        while True:
+        while not stop.is_set():
             with closing(connect_db()) as db:
                 batch = db.execute("""
                     SELECT rowid, run_id, name FROM evidence_cleanup WHERE rowid > ?
@@ -2699,37 +2720,80 @@ def cleanup_evidence():
                         LOG.exception("Cannot remove evidence %s/%s", run_id, name)
                         continue
                 done.append((after,))
-            with closing(connect_db()) as db, db:
+            with closing(connect_db(timeout=0.5)) as db, db:
+                if not cleanup_write_transaction(db, stop):
+                    return
                 db.executemany("DELETE FROM evidence_cleanup WHERE rowid=?", done)
 
 
-@app.delete("/api/results")
-def clear_results(background: BackgroundTasks, confirm: bool = False, scope: Literal["all", "mvs"] = "all"):
+def clear_result_batch(db, scope, after, through, stop):
+    with db:
+        if not cleanup_write_transaction(db, stop):
+            return None, 0
+        ids = db.execute("""
+            SELECT id FROM inspections WHERE id > ? AND id <= ? ORDER BY id LIMIT 250
+        """, (after, through)).fetchall()
+        if not ids:
+            return None, 0
+        end = ids[-1]["id"]
+        condition = "inspections.id > ? AND inspections.id <= ?"
+        if scope == "mvs":
+            condition += " AND json_extract(inspections.result, '$.mvs_batch') IS NOT NULL"
+        bounds = (after, end)
+        for source, image in (
+            ("inspections", "json_extract(result, '$.evidence')"),
+            ("inspections, json_each(inspections.result, '$.defects') AS defect",
+             "json_extract(defect.value, '$.image')"),
+            ("inspections, json_each(inspections.result, '$.defects') AS defect",
+             "json_extract(defect.value, '$.original_image')"),
+        ):
+            db.execute(f"""
+                INSERT OR IGNORE INTO evidence_cleanup
+                SELECT run_id, {image} FROM {source}
+                WHERE {condition} AND {image} <> ''
+            """, bounds)
+        deleted = db.execute(f"DELETE FROM inspections WHERE {condition}", bounds).rowcount
+        return end, deleted
+
+
+def run_result_cleanup(job, stop):
+    try:
+        with closing(connect_db(timeout=0.5)) as db:
+            through = db.execute("SELECT COALESCE(MAX(id), 0) FROM inspections").fetchone()[0]
+            after = 0
+            while not stop.is_set():
+                after, deleted = clear_result_batch(db, job["scope"], after, through, stop)
+                job["deleted"] += deleted
+                if after is None or stop.wait(0.05):
+                    break
+        cleanup_evidence(stop)
+        job["status"] = "interrupted" if stop.is_set() else "completed"
+    except Exception:
+        LOG.exception("Cannot clear inspection history")
+        job["status"] = "failed"
+
+
+@app.delete("/api/results", status_code=202)
+async def clear_results(request: Request, confirm: bool = False, scope: Literal["all", "mvs"] = "all"):
     if not confirm:
         raise HTTPException(400, "需要确认清除历史记录")
-    condition = "json_extract(inspections.result, '$.mvs_batch') IS NOT NULL" if scope == "mvs" else "1"
-    with closing(connect_db()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute(f"""
-            INSERT OR IGNORE INTO evidence_cleanup
-            SELECT run_id, json_extract(result, '$.evidence') FROM inspections
-            WHERE {condition} AND json_extract(result, '$.evidence') <> ''
-        """)
-        db.execute(f"""
-            INSERT OR IGNORE INTO evidence_cleanup
-            SELECT run_id, json_extract(defect.value, '$.image')
-            FROM inspections, json_each(inspections.result, '$.defects') AS defect
-            WHERE {condition} AND json_extract(defect.value, '$.image') <> ''
-        """)
-        db.execute(f"""
-            INSERT OR IGNORE INTO evidence_cleanup
-            SELECT run_id, json_extract(defect.value, '$.original_image')
-            FROM inspections, json_each(inspections.result, '$.defects') AS defect
-            WHERE {condition} AND json_extract(defect.value, '$.original_image') <> ''
-        """)
-        deleted = db.execute(f"DELETE FROM inspections WHERE {condition}").rowcount
-    background.add_task(cleanup_evidence)
-    return {"deleted": deleted}
+    state = request.app.state
+    if state.result_cleanup_task is not None and not state.result_cleanup_task.done():
+        if state.result_cleanup["scope"] != scope:
+            raise HTTPException(409, "正在清除另一范围的检测记录")
+        return dict(state.result_cleanup)
+    job = {"id": uuid4().hex, "scope": scope, "status": "running", "deleted": 0}
+    state.result_cleanup = job
+    state.result_cleanup_task = asyncio.create_task(asyncio.to_thread(run_result_cleanup, job, state.stop_cleanup))
+    return dict(job)
+
+
+@app.get("/api/results/cleanup/{job_id}")
+async def result_cleanup_status(request: Request, job_id: str):
+    job = request.app.state.result_cleanup
+    if job is None or job["id"] != job_id:
+        raise HTTPException(404, "清理任务已失效，请刷新检测历史")
+    return dict(job)
 
 
 @app.get("/api/stats")
