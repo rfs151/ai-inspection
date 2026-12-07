@@ -655,8 +655,11 @@ private:
                 }
             }
         }
+        const auto* crop = get(cJSON_GetArrayItem(defects, defect_index), "crop_mm");
+        const double crop_width = number(cJSON_GetArrayItem(crop, 0));
+        const double crop_height = number(cJSON_GetArrayItem(crop, 1));
         Record row{job->id, job->name, job->recipe, run, verdict, dump(result.get()), job->revision,
-                   [job, frame, evidence](long long id) {
+                   [job, frame, evidence, crop_width, crop_height](long long id) {
                        std::lock_guard lock(job->mutex);
                        --job->pending;
                        if (id) {
@@ -666,6 +669,12 @@ private:
                                put(ng.get(), "id", num(id));
                                put(ng.get(), "frame", num(frame));
                                put(ng.get(), "image", str("/api/results/" + std::to_string(id) + "/image/" + evidence));
+                               if (crop_width > 0 && crop_height > 0) {
+                                   auto dimensions = array();
+                                   push(dimensions.get(), num(crop_width));
+                                   push(dimensions.get(), num(crop_height));
+                                   put(ng.get(), "crop_mm", std::move(dimensions));
+                               }
                                job->latest_ng = std::move(ng);
                            }
                        } else {

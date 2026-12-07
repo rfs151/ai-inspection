@@ -65,7 +65,19 @@ button:disabled { opacity: .55; cursor: default }
 #image-preview-dialog::backdrop { background: #080e16b3 }
 #image-preview-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px }
 #image-preview-title { margin: 0 }
-#image-preview-content { display: block; max-width: 100%; max-height: 75vh; object-fit: contain; margin: 12px auto 0 }
+#image-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
+#image-preview-viewport { overflow: auto; max-height: 75vh; margin-top: 12px }
+#image-preview-stage { position: relative; width: fit-content; max-width: 100%; margin: auto }
+#image-preview-stage.calibrated { padding: 23px 0 0 48px }
+.image-ruler { position: absolute; color: inherit; font: 11px system-ui; pointer-events: none }
+.image-ruler span { position: absolute; white-space: nowrap }
+#image-ruler-x { left: 48px; top: 0; height: 23px; border-bottom: 1px solid }
+#image-ruler-y { left: 0; top: 23px; width: 48px; border-right: 1px solid }
+#image-ruler-x span { bottom: 0; border-left: 1px solid; padding: 0 2px 4px }
+#image-ruler-y span { right: 0; border-top: 1px solid; padding: 0 4px 0 0 }
+#image-preview-content { display: block; max-width: 100%; max-height: 75vh; object-fit: contain; margin: auto }
+#image-preview-content.zoomed { max-width: none; max-height: none }
+#image-preview-content[hidden] { display: none }
 #camera-dialog-status, #layout-dialog-status { color: #ffcf85 }
 .danger { color: #ffb9b9; border-color: #a45b66 }
 .defect-position { font-size: 13px; color: #bdc9d6 }
@@ -641,7 +653,19 @@ a { color: #9bcfff }
     <form method="dialog"><button autofocus>关闭</button></form>
   </header>
   <p id="image-preview-status" role="status" hidden></p>
-  <img id="image-preview-content" alt="" hidden>
+  <div id="image-preview-toolbar" aria-label="图片缩放" role="group">
+    <button id="image-preview-original" type="button" disabled>原始比例</button>
+    <button id="image-preview-enlarge" type="button" disabled>放大</button>
+    <button id="image-preview-reduce" type="button" disabled>缩小</button>
+    <output id="image-preview-scale"></output>
+  </div>
+  <div id="image-preview-viewport" tabindex="0" role="region" aria-label="图片查看区域">
+    <div id="image-preview-stage">
+      <div id="image-ruler-x" class="image-ruler" aria-label="横向标尺，毫米" hidden></div>
+      <div id="image-ruler-y" class="image-ruler" aria-label="纵向标尺，毫米" hidden></div>
+      <img id="image-preview-content" alt="" hidden>
+    </div>
+  </div>
 </dialog>
 <script type="module">
 const byId = id => document.getElementById(id);
@@ -1725,7 +1749,7 @@ async function refresh() {
         item.append(position);
         if (defect.image) {
           const evidence = document.createElement('div');
-          appendImageLink(evidence, defect.image, '查看缺陷局部图');
+          appendImageLink(evidence, defect.image, '查看缺陷局部图', true, defect.crop_mm);
           item.append(evidence);
         }
         detail.append(item);
@@ -1945,7 +1969,7 @@ function renderDetectionTrial(trial) {
         .map(([key, label]) => label + ' ' + Number(defect[key].toPrecision(4)));
       item.textContent = (types[defect.type] ?? defect.type) + ' · (' + defect.x + ', ' + defect.y + ') · ' +
         defect.width + '×' + defect.height + ' px' + (measure.length ? ' · ' + measure.join(' · ') : '') + ' ';
-      appendImageLink(item, defect.image, '局部图 ' + (index + 1));
+      appendImageLink(item, defect.image, '局部图 ' + (index + 1), true, defect.crop_mm);
       detections.append(item);
     });
     const snapshot = document.createElement('details');
@@ -2214,18 +2238,103 @@ async function calculateDemo(showGeometry = demoWorkcell === 300) {
   }
 }
 
-function openImagePreview(url, title) {
+function setImagePreviewScale(scale) {
+  const image = byId('image-preview-content');
+  const viewport = byId('image-preview-viewport');
+  const before = image.getBoundingClientRect();
+  const view = viewport.getBoundingClientRect();
+  const centerX = (view.left + viewport.clientWidth / 2 - before.left) / before.width;
+  const centerY = (view.top + viewport.clientHeight / 2 - before.top) / before.height;
+  image.classList.add('zoomed');
+  image.style.width = image.naturalWidth * scale + 'px';
+  const after = image.getBoundingClientRect();
+  const newView = viewport.getBoundingClientRect();
+  viewport.scrollLeft += after.left + centerX * after.width - newView.left - viewport.clientWidth / 2;
+  viewport.scrollTop += after.top + centerY * after.height - newView.top - viewport.clientHeight / 2;
+  updateImagePreviewScale();
+}
+
+function drawImageRulers(cropMm, bounds) {
+  for (const [index, axis] of ['x', 'y'].entries()) {
+    const ruler = byId('image-ruler-' + axis);
+    ruler.hidden = !cropMm;
+    ruler.replaceChildren();
+    if (!cropMm) continue;
+    const horizontal = axis === 'x';
+    const pixels = horizontal ? bounds.width : bounds.height;
+    const mm = cropMm[index];
+    ruler.style[horizontal ? 'width' : 'height'] = pixels + 'px';
+    const tickSpacing = pixels / mm;
+    // Repeat the short ticks without creating an element for every millimeter.
+    const direction = horizontal ? 'right' : 'bottom';
+    const tickWidth = Math.min(1, tickSpacing / 2);
+    ruler.style.backgroundImage = pixels > 0
+      ? `repeating-linear-gradient(to ${direction}, currentColor 0 ${tickWidth}px, transparent ${tickWidth}px ${tickSpacing}px)`
+      : 'none';
+    ruler.style.backgroundSize = horizontal ? '100% 4px' : '4px 100%';
+    ruler.style.backgroundPosition = horizontal ? 'left bottom' : 'right top';
+    ruler.style.backgroundRepeat = 'no-repeat';
+    const target = mm * 65 / Math.max(1, pixels);
+    const magnitude = 10 ** Math.floor(Math.log10(target));
+    const step = ([1, 2, 5, 10].find(value => value * magnitude >= target) ?? 10) * magnitude;
+    for (let value = 0; value === 0 || value / mm * pixels <= pixels - 40; value += step) {
+      const tick = document.createElement('span');
+      tick.style[horizontal ? 'left' : 'top'] = value / mm * pixels + 'px';
+      tick.textContent = value === 0 ? '0 mm' : Number(value.toPrecision(6));
+      ruler.append(tick);
+    }
+  }
+}
+
+let imagePreviewCropMm;
+
+function updateImagePreviewScale() {
+  const image = byId('image-preview-content');
+  const calibrated = !image.hidden && imagePreviewCropMm?.length === 2 &&
+    imagePreviewCropMm.every(value => Number.isFinite(value) && value > 0);
+  const cropMm = calibrated ? imagePreviewCropMm : null;
+  byId('image-preview-stage').classList.toggle('calibrated', calibrated);
+  const bounds = image.getBoundingClientRect();
+  drawImageRulers(cropMm, bounds);
+  const scale = bounds.width / image.naturalWidth;
+  const percentage = (scale * 100).toFixed(1).replace(/\.0$/, '') + '%';
+  const dimensions = cropMm ? ' · ' + cropMm.map(value => Number(value.toPrecision(4))).join(' × ') + ' mm' : '';
+  byId('image-preview-scale').textContent = image.hidden ? '' : percentage + dimensions;
+  byId('image-preview-original').disabled = image.hidden;
+  byId('image-preview-enlarge').disabled = image.hidden || scale >= 8;
+  byId('image-preview-reduce').disabled = image.hidden || scale <= 0.01;
+}
+
+on('image-preview-original', 'click', () => setImagePreviewScale(1));
+on('image-preview-enlarge', 'click', () => zoomImagePreview(1.25));
+on('image-preview-reduce', 'click', () => zoomImagePreview(0.8));
+window.addEventListener('resize', () => {
+  if (byId('image-preview-dialog').open) updateImagePreviewScale();
+});
+
+function zoomImagePreview(factor) {
+  const image = byId('image-preview-content');
+  const scale = image.getBoundingClientRect().width / image.naturalWidth;
+  setImagePreviewScale(Math.max(0.01, Math.min(8, scale * factor)));
+}
+
+function openImagePreview(url, title, cropMm) {
   const dialog = byId('image-preview-dialog');
   const image = byId('image-preview-content');
   const status = byId('image-preview-status');
   byId('image-preview-title').textContent = title;
   image.hidden = true;
+  imagePreviewCropMm = cropMm;
+  image.classList.remove('zoomed');
+  image.style.removeProperty('width');
+  updateImagePreviewScale();
   image.alt = title;
   status.textContent = '正在加载图片…';
   status.hidden = false;
   image.onload = () => {
     image.hidden = false;
     status.hidden = true;
+    updateImagePreviewScale();
   };
   image.onerror = () => { status.textContent = '图片加载失败'; };
   image.src = url;
@@ -2237,7 +2346,7 @@ byId('image-preview-dialog').addEventListener('close', () => {
   image.removeAttribute('src');
 });
 
-function appendImageLink(cell, url, label, modal = false) {
+function appendImageLink(cell, url, label, modal = false, cropMm) {
   if (!url) return;
   if (cell.childElementCount) cell.append(' · ');
   const link = document.createElement('a');
@@ -2245,7 +2354,7 @@ function appendImageLink(cell, url, label, modal = false) {
   if (modal) {
     link.addEventListener('click', event => {
       event.preventDefault();
-      openImagePreview(url, label);
+      openImagePreview(url, label, cropMm);
     });
   } else {
     link.target = '_blank';
@@ -2295,7 +2404,7 @@ function renderDemoGeometry(cameras, webWidth = cameras[0]?.web_width_mm ?? demo
     cell(row, [m.detect_p95_ms, m.detect_p99_ms].map(num).join(' / ') + ' ms');
     cell(row, [m.write_p95_ms, m.write_p99_ms].map(num).join(' / ') + ' ms');
     const preview = row.insertCell();
-    if (c.latest_ng) appendImageLink(preview, c.latest_ng.image, '查看局部图 · 帧 ' + c.latest_ng.frame, true);
+    if (c.latest_ng) appendImageLink(preview, c.latest_ng.image, '查看局部图 · 帧 ' + c.latest_ng.frame, true, c.latest_ng.crop_mm);
     else preview.textContent = c.state ? '暂无 NG 图' : '—';
   }
   const bandwidth = cameras.reduce((sum, c) => sum + c.mb_s, 0);
@@ -2375,7 +2484,7 @@ async function refreshDemo() {
     cell(row, d.y.toFixed(2));
     cell(row, d.sources.map(source => '#' + source.camera_number + ' / ' + source.frame).join('，'));
     const evidence = row.insertCell();
-    appendImageLink(evidence, d.image, '查看 NG 局部图');
+    appendImageLink(evidence, d.image, '查看 NG 局部图', true, d.crop_mm);
   }
   const gaps = byId('demo-gaps');
   gaps.replaceChildren();
@@ -2890,7 +2999,7 @@ function renderMvsResults(status) {
       item.textContent = (types[d.type] ?? d.type) + (d.cross_mm == null ? '' : ' · X ' + mvsNumber(d.cross_mm) +
         (d.longitudinal_mm == null ? '' : ' / 估算 Y ' + mvsNumber(d.longitudinal_mm)) + ' mm');
       details.append(item);
-      appendImageLink(evidence, d.image, '查看局部图', true);
+      appendImageLink(evidence, d.image, '查看局部图', true, d.crop_mm);
     }
   }
 }

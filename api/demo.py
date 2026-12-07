@@ -100,6 +100,7 @@ def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=(),
                     continue
                 events.append(dict(type=defect["type"], x=defect["cross_mm"], y=defect["longitudinal_mm"],
                                    camera_number=result["camera_number"], frame=result["frame"], id=result_id,
+                                   crop_mm=defect.get("crop_mm"),
                                    image=f"/api/results/{result_id}/image/{index}" if defect.get("image") else None))
     merged = []
     for item in sorted(events, key=lambda event: event["y"]):
@@ -111,8 +112,9 @@ def roll_map(rows, cameras, merge=True, balance_defects=False, evidence_only=(),
                 break
             if item["type"] == candidate["type"] and abs(item["x"] - candidate["x"]) <= 1:
                 candidate["sources"].append(item)
-                if balance_defects and candidate["image"] is None:
+                if balance_defects and candidate["image"] is None and item["image"] is not None:
                     candidate["image"] = item["image"]
+                    candidate["crop_mm"] = item["crop_mm"]
                 matched = True
                 break
         if not matched:
