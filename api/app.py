@@ -18,6 +18,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -133,6 +134,7 @@ class CameraLayout(LayoutGeometry):
 
 class CameraLayoutSelection(BaseModel):
     layout_id: str | None = None
+    switch_from: str | None = None
 
 
 class MvsWorkcellSettings(BaseModel):
@@ -1489,12 +1491,18 @@ def collector_control_lock():
         yield
 
 
-def require_collectors_stopped():
-    require_idle_mvs()
+def collectors_running():
     for socket in [worker_socket(DATA), *collector_artifacts(DATA)]:
         proc, _ = find_service(ROOT, socket=socket)
         if proc or socket.with_suffix(".systemd").exists():
-            raise HTTPException(409, "请在「服务管理」停止当前布局的采集进程后再切换布局")
+            return True
+    return False
+
+
+def require_collectors_stopped():
+    require_idle_mvs()
+    if collectors_running():
+        raise HTTPException(409, "请在「服务管理」停止当前布局的采集进程后再切换布局")
 
 
 def require_layout_scan_compatibility(db, camera_id, scan_type):
@@ -1609,24 +1617,77 @@ def delete_camera_layout(layout_id: str):
 
 @app.put("/api/camera-layout-selection")
 def select_camera_layout(selection: CameraLayoutSelection):
-    global mvs_batch
-    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
-        if selection.layout_id:
-            layout = load_layout(db, selection.layout_id)
-            if layout is None:
+    with camera_action_lock:
+        with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
+            current = load_layout(db)
+            current_id = current["id"] if current else ""
+            if selection.switch_from is not None and selection.switch_from != current_id:
+                raise HTTPException(409, "当前布局已变化，请重新选择")
+            if current_id == (selection.layout_id or ""):
+                return {"layout": current}
+            layout = load_layout(db, selection.layout_id) if selection.layout_id else None
+            rows = hardware_rows(db)
+            if selection.layout_id and not layout:
                 raise HTTPException(404, "布局不存在")
-            validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
-        else:
-            layout = None
-        current = load_layout(db)
-        if (current and current["id"]) != selection.layout_id:
-            require_collectors_stopped()
-            db.execute("UPDATE camera_layouts SET selected=0 WHERE selected=1")
             if layout:
-                db.execute("UPDATE camera_layouts SET selected=1 WHERE id=?", (layout["id"],))
-            migrate_layout_collectors(db, DATA, legacy_collector_settings(db).json())
-            reset_mvs_batch(db)
-        return {"layout": load_layout(db)}
+                validate_layout(CameraLayout(**layout), rows, require_complete=True)
+            running = (collectors_running() or any(run.is_active() for run in runs.values())
+                       or any(run.is_active() for run in demo_workers))
+            if running and selection.switch_from is None:
+                if not layout:
+                    require_collectors_stopped()
+                    raise HTTPException(409, "请先停止采集")
+                return {"confirmation_required": True, "current_layout_id": current_id, "layout": layout}
+            if selection.switch_from is None:
+                return {"layout": save_layout_selection(db, layout)}
+            if not layout:
+                raise HTTPException(422, "请选择要启动的目标布局")
+            deployed = {row[0] for row in db.execute(
+                "SELECT group_id FROM layout_collector_deployments WHERE layout_id=?", (layout["id"],))}
+            assigned_groups = layout["capture_groups"]
+            if set(layout["cameras"]) - assigned_groups.keys():
+                raise HTTPException(409, "请先为目标布局的所有相机指定采集组")
+            if set(assigned_groups.values()) - deployed:
+                raise HTTPException(409, "请先部署目标布局的所有采集组")
+
+        # ctl acquires the same process lock itself.
+        run_layout_collector_command("stop", current_id)
+        refresh_engine_state()
+        with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
+            require_collectors_stopped()
+            layout = save_layout_selection(db, layout)
+        try:
+            run_layout_collector_command("start", layout["id"])
+            refresh_engine_state()
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, f"已切换到「{layout['name']}」，采集组进程启动失败：{exc.detail}") from exc
+        return {"layout": layout}
+
+
+def save_layout_selection(db, layout):
+    with db:
+        db.execute("UPDATE camera_layouts SET selected=0 WHERE selected=1")
+        if layout:
+            db.execute("UPDATE camera_layouts SET selected=1 WHERE id=?", (layout["id"],))
+        migrate_layout_collectors(db, DATA, legacy_collector_settings(db).json())
+        reset_mvs_batch(db)
+    return load_layout(db)
+
+
+def run_layout_collector_command(action, layout_id):
+    env = {**os.environ, "INSPECTION_DATA": str(DATA), "INSPECTION_ENGINE": str(ENGINE),
+           "PYTHON": sys.executable, "INSPECTION_EXPECT_LAYOUT": layout_id}
+    if action == "start":
+        env["INSPECTION_CLEAR_SAVED_JOBS"] = "1"
+    try:
+        result = subprocess.run([str(ROOT / "ctl.sh"), f"collector-{action}"], cwd=ROOT,
+                                env=env, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "采集进程操作超时，请查看服务状态") from exc
+    except OSError as exc:
+        raise HTTPException(503, f"无法调用服务控制脚本：{exc}") from exc
+    if result.returncode:
+        raise HTTPException(409, (result.stderr or result.stdout).strip()[-1500:])
 
 
 def layout_position(layout, camera_id):

@@ -213,6 +213,8 @@ def control_group(root, env, data, group, config, action, socket, scope):
         raise RuntimeError(f"现有进程未响应（PID {proc.name}）")
     if managed and action == "start":
         raise RuntimeError(f"systemd 已管理该组，恢复中或已退出，可查看日志或执行 ./ctl.sh collector-restart {group}")
+    if action == "start" and env.get("INSPECTION_CLEAR_SAVED_JOBS") == "1":
+        socket.with_suffix(".jobs.json").unlink(missing_ok=True)
     log = data / f"collector-{socket.stem}.log"
     child_env = {**env, "INSPECTION_COLLECTOR_GROUP": str(group),
                  "INSPECTION_RESUME_GROUP": str(int(config.resume))}

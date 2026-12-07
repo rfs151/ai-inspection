@@ -2580,8 +2580,8 @@ let mvsActive = true;
 let selectedMvsLayoutId = '';
 
 function updateLayoutSelectionControls() {
-  layoutSelection.disabled = !mvsLayoutsLoaded || mvsLayoutApplying || mvsActive || !layoutSelection.options.length;
-  layoutSelection.title = mvsActive ? '停止采集后可切换布局' : '';
+  layoutSelection.disabled = !mvsLayoutsLoaded || mvsLayoutApplying || !layoutSelection.options.length;
+  layoutSelection.title = mvsActive ? '切换布局前会提示确认停止当前采集' : '';
 }
 
 async function refreshMvsLayouts() {
@@ -2622,12 +2622,12 @@ function updateMvsActionLabels() {
     control.textContent = pending
       ? (mvsPendingAction.action === 'start' ? '启动中' : '停止中')
       : mvsActionLabel;
-    control.disabled = Boolean(mvsPendingAction) || control.dataset.mvsActionDisabled === 'true';
+    control.disabled = mvsLayoutApplying || Boolean(mvsPendingAction) || control.dataset.mvsActionDisabled === 'true';
   }
 }
 
 async function runMvsAction(path, action, blockedCameras = [], layoutId = undefined) {
-  if (mvsPendingAction) return;
+  if (mvsPendingAction || mvsLayoutApplying) return;
   const blockedSerials = blockedCameras.map(camera => camera.serial).filter(serial => /^Vir\d+$/.test(serial));
   if (action === 'start') {
     if (savingMvsSettings) {
@@ -3624,7 +3624,7 @@ for (const action of ['start', 'stop']) {
 const mvsTimeoutMessage = '相机状态查询超时，页面将自动重试';
 let mvsPolling = false;
 async function pollMvsCell() {
-  if (mvsPendingAction || mvsPolling || byId('camera-run-page').hidden) return;
+  if (mvsPendingAction || mvsLayoutApplying || mvsPolling || byId('camera-run-page').hidden) return;
   mvsPolling = true;
   const version = mvsActionVersion;
   try {
@@ -3642,17 +3642,32 @@ pollMvsCell();
 setInterval(() => { if (!document.hidden) pollMvsCell(); }, 2000);
 on('layout-selection', 'change', async () => {
   const requestedLayoutId = layoutSelection.value;
-  if (layoutSelection.disabled || !requestedLayoutId || requestedLayoutId === selectedMvsLayoutId) return;
+  if (layoutSelection.disabled || mvsPendingAction || !requestedLayoutId || requestedLayoutId === selectedMvsLayoutId) {
+    layoutSelection.value = selectedMvsLayoutId;
+    return;
+  }
   mvsLayoutApplying = true;
+  ++mvsActionVersion;
   updateLayoutSelectionControls();
+  updateMvsActionLabels();
   try {
-    const {layout} = await api('/api/camera-layout-selection', json('PUT', {layout_id:requestedLayoutId}));
-    selectedMvsLayoutId = layout?.id ?? '';
-    await refreshMvsCell();
+    const path = '/api/camera-layout-selection';
+    const request = {layout_id: requestedLayoutId};
+    let result = await api(path, json('PUT', request));
+    if (result.confirmation_required) {
+      if (!await confirmAction('切换采集布局',
+        '将停止当前采集和采集组进程，然后启动目标布局「' + result.layout.name + '」的采集组进程。相机检测需手动启动。确定切换？')) return;
+      notice('正在停止当前采集并启动目标布局的采集组进程…');
+      result = await api(path, json('PUT', {...request, switch_from: result.current_layout_id}));
+      notice('目标布局的采集组进程已启动，可手动启动检测。');
+    }
+    selectedMvsLayoutId = result.layout?.id ?? '';
   } finally {
     layoutSelection.value = selectedMvsLayoutId;
     mvsLayoutApplying = false;
     updateLayoutSelectionControls();
+    updateMvsActionLabels();
+    refreshMvsLayouts().then(refreshMvsCell).catch(() => {});
   }
 });
 function openMvsLayouts() { refreshMvsLayouts().catch(error => notice(error.message)); }
