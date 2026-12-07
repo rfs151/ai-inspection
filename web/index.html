@@ -24,6 +24,11 @@ h2 { font-size: 18px }
 .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0 }
 .row-end { justify-content: flex-end }
+.reference-samples-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px }
+.reference-samples-heading h2 { margin: 0 }
+.reference-samples-heading-actions { display: flex; gap: 8px; flex-wrap: wrap }
+.reference-source-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+.reference-source-toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer }
 .injection-options { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: wrap }
 .injection-options > .row { margin: 0 }
 .injection-options #mvs-injection-rates { margin-inline-start: auto }
@@ -203,10 +208,14 @@ a { color: #9bcfff }
       <label><input type="checkbox" name="color_stain">异色脏污</label>
     </div>
     <div id="camera-reference-panel">
-      <label><input id="use-captured-mean" type="checkbox" name="use_captured_mean">使用采集均值图（mean/current.png）</label>
-      <div class="row">
+      <div class="reference-source-row">
+        <input id="use-captured-mean" type="checkbox" name="use_captured_mean" hidden>
+        <button id="use-captured-mean-switch" type="button" class="camera-switch" role="switch" aria-label="使用采集均值图" aria-checked="false"></button>
+        <span class="reference-source-toggle">使用采集均值图（mean/current.png）</span>
         <input type="file" id="reference-file" accept="image/*" hidden>
         <button type="button" id="upload-reference">上传参考图</button>
+      </div>
+      <div class="row">
         <span id="reference-status">未设置参考图</span>
         <a id="edit-reference-preview" hidden>预览</a>
         <a id="edit-reference-download" download hidden>下载</a>
@@ -464,22 +473,26 @@ a { color: #9bcfff }
   </dialog>
 </section>
 <section class="panel" id="reference-samples-page" aria-labelledby="reference-samples-title" hidden>
-  <h2 id="reference-samples-title" tabindex="-1">参考图管理</h2>
+  <div class="reference-samples-heading">
+    <h2 id="reference-samples-title" tabindex="-1">参考图管理</h2>
+    <div class="reference-samples-heading-actions">
+      <button id="reference-samples-selection-toggle" type="button">选择</button>
+      <button id="reference-samples-toggle-view" type="button">列表显示</button>
+    </div>
+  </div>
   <p>按相机编号保存采集样图。均值处理的结果保存在均值子目录中，并作为当前生效参考图；更换时旧结果会加上 # 前缀保留。</p>
   <div class="row">
     <label>相机<select id="reference-samples-camera"></select></label>
     <input type="file" id="reference-samples-upload-file" accept="image/*" hidden>
     <button id="reference-samples-upload" type="button">上传参考图</button>
-    <button id="reference-samples-mean" type="button">均值处理</button>
+    <button id="reference-samples-mean" type="button" hidden disabled>均值处理</button>
     <button id="reference-samples-refresh" type="button">刷新</button>
   </div>
   <div class="row">
     <label><input type="radio" name="reference-samples-view" value="capture" checked>采集样图</label>
     <label><input type="radio" name="reference-samples-view" value="mean">均值图</label>
-    <button id="reference-samples-selection-toggle" type="button">选择</button>
     <button id="reference-samples-select-all" type="button" hidden>全选</button>
     <button id="reference-samples-delete-selected" type="button" class="danger" disabled hidden>删除选中</button>
-    <button id="reference-samples-toggle-view" type="button">列表显示</button>
   </div>
   <p id="reference-samples-status" role="status"></p>
   <div id="reference-samples-list" class="grid"></div>
@@ -703,6 +716,11 @@ function updateReferenceSampleSelection() {
   selectAll.textContent = selectable.length > 0 && selected.length === selectable.length ? '取消全选' : '全选';
   byId('reference-samples-delete-selected').disabled = selected.length === 0;
   byId('reference-samples-delete-selected').textContent = selected.length ? `删除选中（${selected.length}）` : '删除选中';
+  byId('reference-samples-mean').disabled = selected.length === 0;
+}
+function updateReferenceSampleActions() {
+  const captureView = document.querySelector('[name="reference-samples-view"]:checked')?.value === 'capture';
+  byId('reference-samples-mean').hidden = !(captureView && referenceSamplesSelectionMode);
 }
 async function loadReferenceSampleCameras() {
   const result = await api('/api/reference-samples/cameras');
@@ -767,12 +785,13 @@ async function refreshReferenceSamples() {
 on('reference-samples-camera', 'change', refreshReferenceSamples);
 on('reference-samples-refresh', 'click', loadReferenceSampleCameras);
 for (const radio of document.querySelectorAll('[name="reference-samples-view"]'))
-  radio.addEventListener('change', refreshReferenceSamples);
+  radio.addEventListener('change', () => { updateReferenceSampleActions(); refreshReferenceSamples(); });
 on('reference-samples-selection-toggle', 'click', () => {
   referenceSamplesSelectionMode = !referenceSamplesSelectionMode;
   byId('reference-samples-selection-toggle').textContent = referenceSamplesSelectionMode ? '取消' : '选择';
   byId('reference-samples-select-all').hidden = !referenceSamplesSelectionMode;
   byId('reference-samples-delete-selected').hidden = !referenceSamplesSelectionMode;
+  updateReferenceSampleActions();
   refreshReferenceSamples();
 });
 on('reference-samples-select-all', 'click', () => {
@@ -801,11 +820,14 @@ on('reference-samples-toggle-view', 'click', () => {
 on('reference-samples-mean', 'click', async () => {
   const number = referenceSamplesCamera.value;
   if (!number) throw new Error('请先选择相机');
+  const paths = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox:checked')]
+    .map(checkbox => checkbox.value);
+  if (!paths.length) throw new Error('请先选择要参与均值处理的采集样图');
   const button = byId('reference-samples-mean'); button.disabled = true;
   try {
-    await api('/api/reference-samples/' + encodeURIComponent(number) + '/mean', json('POST', {}));
+    await api('/api/reference-samples/' + encodeURIComponent(number) + '/mean', json('POST', {paths}));
     await refreshReferenceSamples();
-  } finally { button.disabled = false; }
+  } finally { updateReferenceSampleSelection(); }
 });
 on('reference-samples-upload', 'click', () => { byId('reference-samples-upload-file').value = ''; byId('reference-samples-upload-file').click(); });
 on('reference-samples-upload-file', 'change', async event => {
@@ -1107,6 +1129,7 @@ function fillCameraFields(config) {
   }
   for (const key of Object.keys(types)) cameraForm.elements[key].checked = config.recipe[key];
   cameraForm.elements.use_captured_mean.checked = Boolean(config.use_captured_mean);
+  syncCapturedMeanSwitch();
   byId('upload-reference').disabled = cameraForm.elements.use_captured_mean.checked;
   modeFields();
 }
@@ -1158,11 +1181,60 @@ async function loadCapturedMeanInfo() {
 }
 function updateCameraReferenceSource() {
   const useMean = cameraForm.elements.use_captured_mean.checked;
+  syncCapturedMeanSwitch();
   if (!referenceUploadInProgress) byId('upload-reference').disabled = useMean;
   if (useMean) loadCapturedMeanInfo();
   else if (reference) loadSavedReferenceInfo();
   else setReference('');
 }
+function syncCapturedMeanSwitch() {
+  const toggle = byId('use-captured-mean-switch');
+  const enabled = cameraForm.elements.use_captured_mean.checked;
+  toggle.setAttribute('aria-checked', String(enabled));
+  if (!toggle.dataset.dragging) toggle.style.removeProperty('--switch-offset');
+}
+function setCapturedMeanSwitch(enabled) {
+  const checkbox = cameraForm.elements.use_captured_mean;
+  if (checkbox.checked === enabled) return;
+  checkbox.checked = enabled;
+  checkbox.dispatchEvent(new Event('change', {bubbles:true}));
+}
+let capturedMeanSwitchStartX = null;
+let skipCapturedMeanSwitchClick = false;
+const capturedMeanSwitch = byId('use-captured-mean-switch');
+capturedMeanSwitch.addEventListener('pointerdown', event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  skipCapturedMeanSwitchClick = false;
+  capturedMeanSwitchStartX = event.clientX;
+  capturedMeanSwitch.dataset.dragging = '';
+  capturedMeanSwitch.setPointerCapture(event.pointerId);
+});
+capturedMeanSwitch.addEventListener('pointermove', event => {
+  if (capturedMeanSwitchStartX == null) return;
+  const offset = (cameraForm.elements.use_captured_mean.checked ? 20 : 0) + event.clientX - capturedMeanSwitchStartX;
+  capturedMeanSwitch.style.setProperty('--switch-offset', Math.max(0, Math.min(20, offset)) + 'px');
+});
+capturedMeanSwitch.addEventListener('pointerup', event => {
+  if (capturedMeanSwitchStartX == null) return;
+  const distance = event.clientX - capturedMeanSwitchStartX;
+  capturedMeanSwitchStartX = null;
+  if (Math.abs(distance) >= 8) {
+    skipCapturedMeanSwitchClick = true;
+    setCapturedMeanSwitch(distance > 0);
+  }
+});
+capturedMeanSwitch.addEventListener('lostpointercapture', () => {
+  delete capturedMeanSwitch.dataset.dragging;
+  capturedMeanSwitch.style.removeProperty('--switch-offset');
+  capturedMeanSwitchStartX = null;
+});
+capturedMeanSwitch.addEventListener('click', event => {
+  if (skipCapturedMeanSwitchClick && event.detail > 0) {
+    skipCapturedMeanSwitchClick = false;
+    return;
+  }
+  setCapturedMeanSwitch(!cameraForm.elements.use_captured_mean.checked);
+});
 async function loadCameraSampleImage() {
   const select = byId('simulation-source');
   const selected = select.value;

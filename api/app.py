@@ -89,6 +89,10 @@ class ReferenceSampleCapture(BaseModel):
     count: conint(strict=True, ge=1, le=500) = 15
 
 
+class ReferenceSampleMeanRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=500)
+
+
 class LayoutGeometry(BaseModel):
     web_width_mm: float = Field(default=300, gt=0, le=100000)
     overlap_mm: float = Field(default=2, ge=0, le=1000)
@@ -2650,15 +2654,40 @@ def delete_reference_sample(camera_number: int, relative_path: str):
 
 
 @app.post("/api/reference-samples/{camera_number}/mean")
-def make_reference_sample_mean(camera_number: int):
+def make_reference_sample_mean(camera_number: int, request: ReferenceSampleMeanRequest):
     require_reference_sample_camera(camera_number)
     directory = reference_sample_directory(camera_number)
+    root = directory.resolve()
+    selected = []
+    seen = set()
+    for relative_path in request.paths:
+        relative = Path(relative_path)
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise HTTPException(422, "参考样图路径无效")
+        candidate = directory / relative
+        try:
+            source = candidate.resolve(strict=True)
+        except OSError:
+            raise HTTPException(404, "部分选中的参考样图已不存在")
+        resolved_parts = source.relative_to(root).parts if root in source.parents else ()
+        if (root not in source.parents or source == root or candidate.is_symlink() or
+                not resolved_parts or resolved_parts[0] == "mean" or source.name.startswith("#") or
+                source.suffix.lower() not in SAMPLE_IMAGE_SUFFIXES or not source.is_file()):
+            raise HTTPException(422, "均值处理仅支持未归档的采集样图")
+        if source in seen:
+            raise HTTPException(422, "选中的参考样图不能重复")
+        seen.add(source)
+        selected.append(source)
     directory.mkdir(parents=True, exist_ok=True)
     mean_dir = directory / "mean"
     mean_dir.mkdir(exist_ok=True)
     temporary = mean_dir / (".mean-" + uuid4().hex + ".png")
     try:
-        reference_image_command(["mean-reference-samples", str(directory), str(temporary)], 90)
+        with tempfile.TemporaryDirectory(prefix="reference-mean-") as staging:
+            staging_dir = Path(staging)
+            for index, source in enumerate(selected):
+                shutil.copyfile(source, staging_dir / f"{index:05d}{source.suffix.lower()}")
+            reference_image_command(["mean-reference-samples", str(staging_dir), str(temporary)], 90)
         current = mean_dir / "current.png"
         if current.exists():
             backup = mean_dir / ("#current-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6] + ".png")
