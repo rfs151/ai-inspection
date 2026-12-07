@@ -84,7 +84,6 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #reference-samples-list.list-view .reference-sample-info { flex: 1; min-width: 0 }
 #reference-samples-list.list-view .reference-sample-info p { overflow-wrap: anywhere }
 .reference-sample-select { display: flex; align-items: center; gap: 6px; margin: 0 0 8px }
-.reference-sample-actions { display: flex; flex-wrap: wrap; gap: 8px }
 .reference-hash { overflow-wrap: anywhere; font-size: 12px }
 #edit-reference-details { overflow-wrap: anywhere }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
@@ -757,20 +756,7 @@ async function refreshReferenceSamples() {
     hash.className = 'reference-hash';
     hash.textContent = 'SHA-256 ' + image.sha256;
     info.append(selectLabel, title);
-    const actions = document.createElement('div');
-    actions.className = 'reference-sample-actions';
-    if (!image.current) {
-      const remove = document.createElement('button');
-      remove.type = 'button'; remove.className = 'danger'; remove.textContent = '删除';
-      remove.addEventListener('click', async () => {
-        if (!await confirmAction('删除参考样图', `确定删除 ${image.path}？`, '删除', true)) return;
-        await api('/api/reference-samples/' + encodeURIComponent(number) + '/image/' +
-          image.path.split('/').map(encodeURIComponent).join('/'), {method:'DELETE'});
-        await refreshReferenceSamples();
-      });
-      actions.append(remove);
-    }
-    info.append(hash, actions);
+    info.append(hash);
     card.append(preview, info);
     list.append(card);
   }
