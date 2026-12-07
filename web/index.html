@@ -84,11 +84,14 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #camera-reference-preview { display: block; max-width: 100%; max-height: 60vh; object-fit: contain }
 #reference-samples-list.list-view { grid-template-columns: 1fr }
 #reference-samples-list.list-view .reference-sample-card { display: flex; align-items: center; gap: 14px }
+#reference-samples-list.list-view .reference-sample-select { position: static; order: 0; flex: 0 0 auto; margin: 0 }
 #reference-samples-list.list-view .reference-sample-preview { flex: 0 0 min(180px, 30%); margin: 0 }
 #reference-samples-list.list-view .reference-sample-preview img { height: 96px !important }
 #reference-samples-list.list-view .reference-sample-info { flex: 1; min-width: 0 }
 #reference-samples-list.list-view .reference-sample-info p { overflow-wrap: anywhere }
-.reference-sample-select { display: flex; align-items: center; gap: 6px; margin: 0 0 8px }
+.reference-sample-card { position: relative }
+.reference-sample-select { position: absolute; top: 20px; right: 20px; z-index: 1; display: flex; align-items: center; gap: 6px;
+  margin: 0; padding: 4px 7px; border-radius: 5px; background: #18232fdf }
 .reference-hash { overflow-wrap: anywhere; font-size: 12px }
 #edit-reference-details { overflow-wrap: anywhere }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
@@ -485,13 +488,13 @@ a { color: #9bcfff }
     <label>相机<select id="reference-samples-camera"></select></label>
     <input type="file" id="reference-samples-upload-file" accept="image/*" hidden>
     <button id="reference-samples-upload" type="button">上传参考图</button>
-    <button id="reference-samples-mean" type="button" hidden disabled>均值处理</button>
     <button id="reference-samples-refresh" type="button">刷新</button>
   </div>
   <div class="row">
     <label><input type="radio" name="reference-samples-view" value="capture" checked>采集样图</label>
     <label><input type="radio" name="reference-samples-view" value="mean">均值图</label>
     <button id="reference-samples-select-all" type="button" hidden>全选</button>
+    <button id="reference-samples-mean" type="button" hidden disabled>均值处理</button>
     <button id="reference-samples-delete-selected" type="button" class="danger" disabled hidden>删除选中</button>
   </div>
   <p id="reference-samples-status" role="status"></p>
@@ -773,9 +776,9 @@ async function refreshReferenceSamples() {
     const hash = document.createElement('p');
     hash.className = 'reference-hash';
     hash.textContent = 'SHA-256 ' + image.sha256;
-    info.append(selectLabel, title);
+    info.append(title);
     info.append(hash);
-    card.append(preview, info);
+    card.append(selectLabel, preview, info);
     list.append(card);
   }
   updateReferenceSampleSelection();
