@@ -282,6 +282,17 @@ struct LocalImage {
     cv::Rect region;
 };
 
+constexpr double defect_frame_margin_mm = 5.0;
+
+static cv::Rect expand_defect_box(cv::Rect box, cv::Size size, Fov fov, double margin_mm) {
+    const cv::Rect frame({}, size);
+    box &= frame;
+    if (!fov.valid() || box.empty()) return box;
+    const int x = cvCeil(std::min(double(size.width), margin_mm * size.width / fov.width));
+    const int y = cvCeil(std::min(double(size.height), margin_mm * size.height / fov.height));
+    return cv::Rect(box.x - x, box.y - y, box.width + 2 * x, box.height + 2 * y) & frame;
+}
+
 static cv::Rect defect_crop_region(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
     const cv::Rect defect = box & cv::Rect(0, 0, image.cols, image.rows);
     if (image.empty() || defect.empty()) throw std::runtime_error("Invalid defect region");
@@ -295,7 +306,8 @@ static cv::Rect defect_crop_region(const cv::Mat& image, const cv::Rect& box, Fo
     const cv::Rect region(
         std::clamp(defect.x + defect.width / 2 - width / 2, 0, image.cols - width),
         std::clamp(defect.y + defect.height / 2 - height / 2, 0, image.rows - height), width, height);
-    return region;
+    // Keep some image outside the annotation so the stroke fits in the crop.
+    return region | expand_defect_box(defect, image.size(), fov, defect_frame_margin_mm + 1.0);
 }
 
 static cv::Mat crop_defect_pixels(const cv::Mat& image, const cv::Rect& region) {
@@ -947,26 +959,35 @@ static void write_inspection(Inspection& result, const fs::path& output) {
         auto& defect = result.defects[i];
         if (defect.crop.empty()) continue;
         const std::string stem = std::to_string(result.index) + "-" + std::to_string(i);
+        cv::Mat crop = defect.crop;
         if (result.sample_evidence) {
             try {
-                const auto crop = render_sample_evidence(*result.sample_evidence, defect.region, defect.crop.size());
-                defect.filename = write(crop, stem);
+                crop = render_sample_evidence(*result.sample_evidence, defect.region, crop.size());
             } catch (const cv::Exception& error) {
                 result.evidence_error = true;
                 std::cerr << error.what() << '\n';
+                continue;
             }
-            continue;
         }
         cv::Mat marked;
-        if (defect.crop.channels() == 1) cv::cvtColor(defect.crop, marked, cv::COLOR_GRAY2BGR);
-        else if (defect.crop.channels() == 4) cv::cvtColor(defect.crop, marked, cv::COLOR_BGRA2BGR);
-        else marked = defect.crop.clone();
-        const auto overlap = defect.box & defect.region;
+        if (crop.channels() == 1) cv::cvtColor(crop, marked, cv::COLOR_GRAY2BGR);
+        else if (crop.channels() == 4) cv::cvtColor(crop, marked, cv::COLOR_BGRA2BGR);
+        else marked = crop.clone();
+        const auto overlap = expand_defect_box(defect.box, result.size, result.fov, defect_frame_margin_mm) & defect.region;
         const double sx = double(marked.cols) / defect.region.width;
         const double sy = double(marked.rows) / defect.region.height;
-        const cv::Rect box(cvRound((overlap.x - defect.region.x) * sx), cvRound((overlap.y - defect.region.y) * sy),
-                           std::max(1, cvRound(overlap.width * sx)), std::max(1, cvRound(overlap.height * sy)));
-        cv::rectangle(marked, box, cv::Scalar(35, 35, 235), 2);
+        const double x0 = (overlap.x - defect.region.x) * sx;
+        const double y0 = (overlap.y - defect.region.y) * sy;
+        const double x1 = (overlap.br().x - defect.region.x) * sx;
+        const double y1 = (overlap.br().y - defect.region.y) * sy;
+        // OpenCV centers the two-pixel stroke on the rectangle. Draw it outside
+        // the measured clearance and round outward when mapping to the JPEG.
+        const bool calibrated = result.fov.valid();
+        const int left = std::clamp(calibrated ? cvFloor(x0) - 2 : cvRound(x0), 0, marked.cols - 1);
+        const int top = std::clamp(calibrated ? cvFloor(y0) - 2 : cvRound(y0), 0, marked.rows - 1);
+        const int right = std::clamp(calibrated ? cvCeil(x1) + 1 : cvRound(x1) - 1, left, marked.cols - 1);
+        const int bottom = std::clamp(calibrated ? cvCeil(y1) + 1 : cvRound(y1) - 1, top, marked.rows - 1);
+        cv::rectangle(marked, cv::Point(left, top), cv::Point(right, bottom), cv::Scalar(35, 35, 235), 2);
         defect.filename = write(marked, stem);
     }
     if (!result.full_frame_result.empty())
