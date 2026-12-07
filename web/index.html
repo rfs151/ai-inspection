@@ -77,6 +77,14 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #mvs-toggle-view { margin-inline-start: auto }
 #camera-run-grid.compact .mvs-detail { display: none }
 #camera-reference-preview { display: block; max-width: 100%; max-height: 60vh; object-fit: contain }
+#reference-samples-list.list-view { grid-template-columns: 1fr }
+#reference-samples-list.list-view .reference-sample-card { display: flex; align-items: center; gap: 14px }
+#reference-samples-list.list-view .reference-sample-preview { flex: 0 0 min(180px, 30%); margin: 0 }
+#reference-samples-list.list-view .reference-sample-preview img { height: 96px !important }
+#reference-samples-list.list-view .reference-sample-info { flex: 1; min-width: 0 }
+#reference-samples-list.list-view .reference-sample-info p { overflow-wrap: anywhere }
+.reference-sample-select { display: flex; align-items: center; gap: 6px; margin: 0 0 8px }
+.reference-sample-actions { display: flex; flex-wrap: wrap; gap: 8px }
 #edit-reference-details { overflow-wrap: anywhere }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
 #service-history-dialog canvas { display: block; width: 100%; height: auto; margin: 6px 0 12px }
@@ -463,6 +471,13 @@ a { color: #9bcfff }
     <button id="reference-samples-mean" type="button">均值处理</button>
     <button id="reference-samples-refresh" type="button">刷新</button>
   </div>
+  <div class="row">
+    <label><input id="reference-samples-show-mean" type="checkbox">显示均值图</label>
+    <label><input id="reference-samples-selection-mode" type="checkbox">选择模式</label>
+    <button id="reference-samples-select-all" type="button" hidden>全选</button>
+    <button id="reference-samples-delete-selected" type="button" class="danger" disabled hidden>删除选中</button>
+    <button id="reference-samples-toggle-view" type="button">列表显示</button>
+  </div>
   <p id="reference-samples-status" role="status"></p>
   <div id="reference-samples-list" class="grid"></div>
 </section>
@@ -675,6 +690,16 @@ async function api(path, options) {
 const json = (method, data) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
 const referenceSamplesCamera = byId('reference-samples-camera');
 let referenceSampleCameras = [];
+let referenceSamplesListMode = false;
+function updateReferenceSampleSelection() {
+  const selected = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox:checked')];
+  const selectable = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox')];
+  const selectAll = byId('reference-samples-select-all');
+  selectAll.disabled = selectable.length === 0;
+  selectAll.textContent = selectable.length > 0 && selected.length === selectable.length ? '取消全选' : '全选';
+  byId('reference-samples-delete-selected').disabled = selected.length === 0;
+  byId('reference-samples-delete-selected').textContent = selected.length ? `删除选中（${selected.length}）` : '删除选中';
+}
 async function loadReferenceSampleCameras() {
   const result = await api('/api/reference-samples/cameras');
   referenceSampleCameras = result.cameras;
@@ -688,13 +713,30 @@ async function loadReferenceSampleCameras() {
 async function refreshReferenceSamples() {
   const number = referenceSamplesCamera.value;
   const list = byId('reference-samples-list');
+  list.classList.toggle('list-view', referenceSamplesListMode);
   list.replaceChildren();
   if (!number) return;
   const result = await api('/api/reference-samples/' + encodeURIComponent(number));
-  for (const image of result.images) {
+  const images = result.images.filter(image => byId('reference-samples-show-mean').checked || !image.path.startsWith('mean/'));
+  const selectionMode = byId('reference-samples-selection-mode').checked;
+  for (const image of images) {
     const card = document.createElement('div');
-    card.className = 'panel';
+    card.className = 'panel reference-sample-card';
+    const info = document.createElement('div');
+    info.className = 'reference-sample-info';
+    const selectLabel = document.createElement('label');
+    selectLabel.className = 'reference-sample-select';
+    selectLabel.hidden = !selectionMode || image.current;
+    if (!image.current) {
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'reference-sample-checkbox';
+      checkbox.value = image.path;
+      checkbox.addEventListener('change', updateReferenceSampleSelection);
+      selectLabel.append(checkbox, document.createTextNode('选择'));
+    }
     const preview = document.createElement('a');
+    preview.className = 'reference-sample-preview';
     preview.href = image.image;
     preview.addEventListener('click', event => { event.preventDefault(); openImagePreview(image.image, image.name); });
     const img = document.createElement('img');
@@ -704,7 +746,9 @@ async function refreshReferenceSamples() {
     preview.append(img);
     const title = document.createElement('p');
     title.textContent = image.path + (image.current ? ' · 当前生效' : '');
-    card.append(preview, title);
+    info.append(selectLabel, title);
+    const actions = document.createElement('div');
+    actions.className = 'reference-sample-actions';
     if (!image.current) {
       const remove = document.createElement('button');
       remove.type = 'button'; remove.className = 'danger'; remove.textContent = '删除';
@@ -714,15 +758,48 @@ async function refreshReferenceSamples() {
           image.path.split('/').map(encodeURIComponent).join('/'), {method:'DELETE'});
         await refreshReferenceSamples();
       });
-      card.append(remove);
+      actions.append(remove);
     }
+    info.append(actions);
+    card.append(preview, info);
     list.append(card);
   }
+  updateReferenceSampleSelection();
   byId('reference-samples-status').textContent = result.images.length
-    ? `共 ${result.images.length} 张样图；current.png 是设备检测当前使用的参考图。` : '此相机暂无参考样图。';
+    ? `共 ${result.images.length} 张样图，当前显示 ${images.length} 张；current.png 是设备检测当前使用的参考图。` : '此相机暂无参考样图。';
 }
 on('reference-samples-camera', 'change', refreshReferenceSamples);
 on('reference-samples-refresh', 'click', loadReferenceSampleCameras);
+on('reference-samples-show-mean', 'change', refreshReferenceSamples);
+on('reference-samples-selection-mode', 'change', () => {
+  const enabled = byId('reference-samples-selection-mode').checked;
+  byId('reference-samples-select-all').hidden = !enabled;
+  byId('reference-samples-delete-selected').hidden = !enabled;
+  refreshReferenceSamples();
+});
+on('reference-samples-select-all', 'click', () => {
+  const checkboxes = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox')];
+  const select = checkboxes.some(checkbox => !checkbox.checked);
+  for (const checkbox of checkboxes) checkbox.checked = select;
+  updateReferenceSampleSelection();
+});
+on('reference-samples-delete-selected', 'click', async () => {
+  const number = referenceSamplesCamera.value;
+  const paths = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox:checked')]
+    .map(checkbox => checkbox.value);
+  if (!paths.length) return;
+  if (!await confirmAction('批量删除参考样图', `确定删除选中的 ${paths.length} 张参考样图？`, '全部删除', true)) return;
+  const results = await Promise.allSettled(paths.map(path => api('/api/reference-samples/' + encodeURIComponent(number) +
+    '/image/' + path.split('/').map(encodeURIComponent).join('/'), {method:'DELETE'})));
+  await refreshReferenceSamples();
+  const failed = results.filter(result => result.status === 'rejected').length;
+  if (failed) throw new Error(`${paths.length - failed} 张已删除，${failed} 张删除失败`);
+});
+on('reference-samples-toggle-view', 'click', () => {
+  referenceSamplesListMode = !referenceSamplesListMode;
+  byId('reference-samples-toggle-view').textContent = referenceSamplesListMode ? '卡片显示' : '列表显示';
+  byId('reference-samples-list').classList.toggle('list-view', referenceSamplesListMode);
+});
 on('reference-samples-mean', 'click', async () => {
   const number = referenceSamplesCamera.value;
   if (!number) throw new Error('请先选择相机');
