@@ -92,6 +92,9 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 .reference-sample-card { position: relative }
 .reference-sample-select { position: absolute; top: 20px; right: 20px; z-index: 1; display: flex; align-items: center; gap: 6px;
   margin: 0; padding: 4px 7px; border-radius: 5px; background: #18232fdf }
+.reference-sample-title { display: flex; align-items: center; gap: 5px; min-width: 0 }
+.reference-sample-copy { flex: 0 0 auto; padding: 2px 5px; line-height: 1 }
+.reference-sample-name, .reference-sample-hash-value { overflow-wrap: anywhere; font-variant-ligatures: none }
 .reference-hash { overflow-wrap: anywhere; font-size: 12px }
 #edit-reference-details { overflow-wrap: anywhere }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
@@ -725,6 +728,26 @@ function updateReferenceSampleActions() {
   const captureView = document.querySelector('[name="reference-samples-view"]:checked')?.value === 'capture';
   byId('reference-samples-mean').hidden = !(captureView && referenceSamplesSelectionMode);
 }
+function middleEllipsis(value, keep = 12) {
+  if (value.length <= keep * 2 + 3) return value;
+  return value.slice(0, keep) + '...' + value.slice(-keep);
+}
+async function copyReferenceSampleMeta(image) {
+  const value = `${image.path} ${image.sha256}`;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    const input = document.createElement('textarea');
+    input.value = value;
+    input.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    document.body.append(input);
+    input.select();
+    const copied = document.execCommand('copy');
+    input.remove();
+    if (!copied) throw new Error('无法复制到剪贴板');
+  }
+  notice('已复制文件名和 SHA-256');
+}
 async function loadReferenceSampleCameras() {
   const result = await api('/api/reference-samples/cameras');
   referenceSampleCameras = result.cameras;
@@ -772,10 +795,30 @@ async function refreshReferenceSamples() {
     img.style.cssText = 'display:block;width:100%;height:180px;object-fit:contain';
     preview.append(img);
     const title = document.createElement('p');
-    title.textContent = image.path + (image.current ? ' · 当前生效' : '');
+    title.className = 'reference-sample-title';
+    const name = document.createElement('span');
+    name.className = 'reference-sample-name';
+    name.textContent = middleEllipsis(image.path, 14) + (image.current ? ' · 当前生效' : '');
+    name.title = image.path + (image.current ? ' · 当前生效' : '');
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'reference-sample-copy';
+    copy.textContent = '⧉';
+    copy.title = '复制文件名和 SHA-256';
+    copy.setAttribute('aria-label', copy.title);
+    copy.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      copyReferenceSampleMeta(image).catch(error => notice(error.message));
+    });
+    title.append(name, copy);
     const hash = document.createElement('p');
     hash.className = 'reference-hash';
-    hash.textContent = 'SHA-256 ' + image.sha256;
+    const hashValue = document.createElement('span');
+    hashValue.className = 'reference-sample-hash-value';
+    hashValue.textContent = middleEllipsis(image.sha256, 12);
+    hashValue.title = image.sha256;
+    hash.append(document.createTextNode('SHA-256 '), hashValue);
     info.append(title);
     info.append(hash);
     card.append(selectLabel, preview, info);
