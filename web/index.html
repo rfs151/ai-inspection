@@ -4,23 +4,108 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>相机缺陷检测</title>
+<script>
+try {
+  if (localStorage.getItem('inspection-theme') === 'light') document.documentElement.dataset.theme = 'light';
+} catch {
+  // The default theme also works when browser storage is unavailable.
+}
+</script>
 <style>
-:root { font: 15px system-ui, sans-serif; color: #e8edf3; background: #111821; color-scheme: dark }
+:root { font: 15px system-ui, sans-serif; color: var(--text); background: var(--page); color-scheme: dark;
+  --text: #e8edf3;
+  --page: #111821;
+  --surface: #18232f;
+  --border: #354555;
+  --nav-text: #d6e1eb;
+  --control: #233343;
+  --selected: #293d54;
+  --selected-border: #537295;
+  --selected-text: #fff;
+  --muted: #bdc9d6;
+  --success: #a9f5e8;
+  --success-bg: #204746;
+  --write-bg: #193d43;
+  --write-border: #57d2c3;
+  --warning: #ffcf85;
+  --reference: #ffd997;
+  --reference-bg: #4b3c28;
+  --badge-text: #d0dae4;
+  --badge-bg: #344453;
+  --sdk-keep: #b9c7d6;
+  --sdk-keep-bg: #2b3744;
+  --control-border: #4a6177;
+  --hover: #304b65;
+  --danger: #ffb9b9;
+  --danger-border: #a45b66;
+  --sample-select: #18232fdf;
+  --link: #9bcfff;
+  --coverage: #252b34;
+  --focus: #80ddfc;
+  --defect-map-background: #111e2b;
+  --defect-black-spot: #90cbff;
+  --defect-hair: #fbcf75;
+  --defect-damage: #ff8080;
+  --defect-color-stain: #a6e8a7;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --text: #202c39;
+  --page: #eef3f8;
+  --surface: #fff;
+  --border: #c7d3df;
+  --nav-text: #35495f;
+  --control: #f4f7fb;
+  --selected: #deecff;
+  --selected-border: #779fcf;
+  --selected-text: #17487f;
+  --muted: #526477;
+  --success: #12695e;
+  --success-bg: #e1f5ee;
+  --write-bg: #edf9f6;
+  --write-border: #529f91;
+  --warning: #805118;
+  --reference: #785019;
+  --reference-bg: #fff1d9;
+  --badge-text: #41556a;
+  --badge-bg: #e9eff5;
+  --sdk-keep: #455c72;
+  --sdk-keep-bg: #eaf0f6;
+  --control-border: #91a6ba;
+  --hover: #e2ebf5;
+  --danger: #a32936;
+  --danger-border: #cb8790;
+  --sample-select: #fffffff2;
+  --link: #155ca5;
+  --coverage: #e3ebf3;
+  --focus: #1367a2;
+  --defect-map-background: #edf3f9;
+  --defect-black-spot: #1b60a5;
+  --defect-hair: #8c4d00;
+  --defect-damage: #bb3347;
+  --defect-color-stain: #21733e;
+}
 * { box-sizing: border-box }
 body { margin: 0 }
 .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh }
-.sidebar { position: sticky; top: 0; align-self: start; min-height: 100vh; padding: 24px 16px; background: #18232f; border-right: 1px solid #354555 }
+.sidebar { position: sticky; top: 0; align-self: start; min-height: 100vh; padding: 24px 16px; background: var(--surface); border-right: 1px solid var(--border) }
 .sidebar h1 { padding: 0 8px }
 .sidebar nav { display: grid; gap: 6px }
-.sidebar nav a { padding: 9px 11px; border: 1px solid transparent; border-radius: 5px; color: #d6e1eb; text-decoration: none }
-.sidebar nav a:hover { background: #233343 }
-.sidebar nav a[aria-current="page"] { background: #293d54; border-color: #537295; color: #fff }
-.content { width: 100%; min-width: 0; padding: 24px 28px }
+.sidebar nav a { padding: 9px 11px; border: 1px solid transparent; border-radius: 5px; color: var(--nav-text); text-decoration: none }
+.sidebar nav a:hover { background: var(--control) }
+.sidebar nav a[aria-current="page"] { background: var(--selected); border-color: var(--selected-border); color: var(--selected-text) }
+.content { width: 100%; min-width: 0; padding: 10px 28px 24px }
+.page-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px }
+.theme-switch { display: flex; flex: none; gap: 4px }
+.theme-switch button { width: 26px; height: 26px; padding: 0; font-size: 15px; line-height: 1 }
+.theme-switch button[aria-pressed="true"] {
+  color: var(--selected-text); background: var(--selected); border-color: var(--selected-border)
+}
 
 h1, h2 { margin: 0 0 14px }
 h1 { font-size: 21px }
 h2 { font-size: 18px }
-.panel { background: #18232f; border: 1px solid #354555; border-radius: 8px; padding: 16px; margin-bottom: 14px }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 14px }
 .content > section[data-page-loading] { display: none }
 .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0 }
@@ -37,29 +122,29 @@ h2 { font-size: 18px }
 .injection-options #mvs-injection-rates { margin-inline-start: auto }
 label { display: grid; gap: 4px }
 .row label { display: flex; align-items: center; gap: 6px }
-#recipe fieldset { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid #354555; border-radius: 6px }
+#recipe fieldset { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 6px }
 #recipe legend { padding: 0 6px; font-weight: 600 }
-#recipe .recipe-note { color: #bdc9d6; font-size: 13px; line-height: 1.5 }
+.recipe-note { color: var(--muted); font-size: 13px; line-height: 1.5 }
 .recipe-source { display: inline-block; margin-inline-start: 6px; padding: 1px 5px; border-radius: 4px;
   font-size: 11px; white-space: nowrap; vertical-align: .1em }
-.recipe-source[data-source="preset"] { color: #a9f5e8; background: #204746 }
-.recipe-source[data-source="reference"] { color: #ffd997; background: #4b3c28 }
-.recipe-source[data-source="program"] { color: #d0dae4; background: #344453 }
-input, select, button { font: inherit; color: inherit; background: #233343; border: 1px solid #4a6177; border-radius: 5px; padding: 6px 8px; min-width: 0 }
-label[data-sdk-status="write"] { color: #a9f5e8 }
+.recipe-source[data-source="preset"] { color: var(--success); background: var(--success-bg) }
+.recipe-source[data-source="reference"] { color: var(--reference); background: var(--reference-bg) }
+.recipe-source[data-source="program"] { color: var(--badge-text); background: var(--badge-bg) }
+input, select, button { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--control-border); border-radius: 5px; padding: 6px 8px; min-width: 0 }
+label[data-sdk-status="write"] { color: var(--success) }
 label[data-sdk-status="write"] > input,
-label[data-sdk-status="write"] > select { background: #193d43; border-color: #57d2c3; color: #e8edf3 }
+label[data-sdk-status="write"] > select { background: var(--write-bg); border-color: var(--write-border); color: var(--text) }
 .field-title { display: inline-flex; align-items: center; gap: 6px }
 .sdk-status { display: inline-flex; align-items: center; gap: 4px; border-radius: 10px; padding: 2px 7px; font-size: 11px; line-height: 1.35; white-space: nowrap }
-label[data-sdk-status="write"] .sdk-status { color: #a9f5e8; background: #204746 }
+label[data-sdk-status="write"] .sdk-status { color: var(--success); background: var(--success-bg) }
 label[data-sdk-status="write"] .sdk-status::before { content: "↥"; font-size: 13px }
-label[data-sdk-status="keep"] .sdk-status { color: #b9c7d6; background: #2b3744 }
+label[data-sdk-status="keep"] .sdk-status { color: var(--sdk-keep); background: var(--sdk-keep-bg) }
 label[data-sdk-status="keep"] .sdk-status::before { content: "○"; font-size: 12px }
 button { cursor: pointer }
-button:hover { background: #304b65 }
+button:hover { background: var(--hover) }
 button:disabled { opacity: .55; cursor: default }
 #camera-dialog, #layout-dialog, #confirm-dialog { width: min(960px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto;
-  padding: 18px; color: inherit; background: #18232f; border: 1px solid #4a6177; border-radius: 8px }
+  padding: 18px; color: inherit; background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px }
 #camera-dialog::backdrop, #layout-dialog::backdrop, #confirm-dialog::backdrop { background: #080e16b3 }
 #confirm-dialog { width: min(480px, calc(100% - 28px)); padding: 20px }
 #confirm-message { line-height: 1.55; overflow-wrap: anywhere }
@@ -86,15 +171,15 @@ button:disabled { opacity: .55; cursor: default }
 #image-preview-viewport.dragging, #image-preview-viewport.dragging #image-preview-content { cursor: grabbing }
 #image-preview-content.zoomed { max-width: none; max-height: none }
 #image-preview-content[hidden] { display: none }
-#camera-dialog-status, #layout-dialog-status { color: #ffcf85 }
-.danger { color: #ffb9b9; border-color: #a45b66 }
-.defect-position { font-size: 13px; color: #bdc9d6 }
+#camera-dialog-status, #layout-dialog-status { color: var(--warning) }
+.danger { color: var(--danger); border-color: var(--danger-border) }
+.defect-position { font-size: 13px; color: var(--muted) }
 #pipeline-status { margin-top: 20px }
 #pipeline-status h3 { margin: 0 0 8px; font-size: 16px }
 #pipeline-status td { font-variant-numeric: tabular-nums }
-#pipeline-status .label { display: block; color: #bdc9d6 }
+#pipeline-status .label { display: block; color: var(--muted) }
 table { width: 100%; border-collapse: collapse }
-td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; vertical-align: top }
+td, th { padding: 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top }
 #camera-config-list td, #camera-run-grid td { vertical-align: middle }
 #camera-config-list .row, #camera-run-grid .row { margin: 0 }
 #camera-config-list .row button,
@@ -114,7 +199,7 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #reference-samples-list.list-view .reference-sample-hash-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .reference-sample-card { position: relative }
 .reference-sample-select { position: absolute; top: 20px; right: 20px; z-index: 1; display: flex; align-items: center; gap: 6px;
-  margin: 0; padding: 4px 7px; border-radius: 5px; background: #18232fdf }
+  margin: 0; padding: 4px 7px; border-radius: 5px; background: var(--sample-select) }
 #reference-samples-list:not(.selection-mode) .reference-sample-select { visibility: hidden }
 .reference-sample-title { display: flex; align-items: center; gap: 5px; min-width: 0 }
 .reference-sample-copy { flex: 0 0 auto; padding: 2px 5px; line-height: 1 }
@@ -125,18 +210,18 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #service-history-dialog canvas { display: block; width: 100%; height: auto; margin: 6px 0 12px }
 .scroll { overflow-x: auto }
 p { margin: 8px 0 }
-#notice { color: #ffcf85; min-height: 1.3em }
-a { color: #9bcfff }
+#notice { color: var(--warning); margin: 0; min-height: 1.3em }
+a { color: var(--link) }
 .stats { font-variant-numeric: tabular-nums; line-height: 1.7 }
 [hidden] { display: none !important }
 @media(max-width: 760px) {
   .shell { display: block }
-  .sidebar { position: static; min-height: auto; padding: 16px; border-right: 0; border-bottom: 1px solid #354555 }
+  .sidebar { position: static; min-height: auto; padding: 16px; border-right: 0; border-bottom: 1px solid var(--border) }
   .sidebar nav { display: flex; flex-wrap: wrap }
-  .content { padding: 14px }
+  .content { padding: 8px 14px 14px }
   .injection-options #mvs-injection-rates { margin-inline-start: 0 }
 }
-.coverage-band { position: relative; height: 2em; margin: 6px 0; background: #252b34 }
+.coverage-band { position: relative; height: 2em; margin: 6px 0; background: var(--coverage) }
 .coverage-band span { position: absolute; text-align: center; line-height: 2em; overflow: hidden; border: 1px solid #949dae; color: white }
 .camera-switch {
   position: relative; display: inline-block; flex: none; width: 44px; height: 24px;
@@ -150,7 +235,7 @@ a { color: #9bcfff }
 .camera-switch[aria-checked="true"] { background: #237b64 }
 .camera-switch[aria-checked="true"]::after { transform: translateX(var(--switch-offset, 20px)) }
 .camera-switch[data-dragging]::after { transition: none }
-.camera-switch:focus-visible { outline: 2px solid #80ddfc; outline-offset: 2px }
+.camera-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
 </style>
 </head>
 <body>
@@ -164,13 +249,20 @@ a { color: #9bcfff }
     <a href="#reference-samples-page">参考图管理</a>
     <a href="#collector-settings-page">采集配置</a>
     <a href="#recipe-page">缺陷检测配置</a>
+    <a href="#detection-trial-page">单图试检</a>
     <a href="#results-page">检测结果</a>
     <a href="#service-management-page">服务管理</a>
     <a href="#data-migration-page">数据迁移</a>
   </nav>
 </aside>
 <main class="content">
-<p id="notice" role="status"></p>
+<div class="page-toolbar">
+  <p id="notice" role="status"></p>
+  <div class="theme-switch" role="group" aria-label="主题">
+    <button id="theme-light" type="button" aria-label="浅色主题" title="浅色主题" aria-pressed="false">☀︎</button>
+    <button id="theme-dark" type="button" aria-label="深色主题" title="深色主题" aria-pressed="true">☾</button>
+  </div>
+</div>
 <div class="panel" id="page-loading">
   <p id="page-loading-message" role="status">正在加载页面…</p>
   <button id="page-loading-retry" type="button" hidden>重新加载</button>
@@ -608,19 +700,20 @@ a { color: #9bcfff }
       <p class="recipe-note">色度差用于排除只有亮度变化的候选。降低 ΔE76 可检出更轻微的颜色变化。面积设为 0 时，只按色差和色度筛选。</p>
     </fieldset>
   </form>
-  <fieldset>
-    <legend>单图试检</legend>
-    <form id="detection-trial" class="row">
-      <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
-      <label>待检图<input type="file" id="trial-file" accept="image/*" required></label>
-      <label><input id="trial-compare" type="checkbox" checked>与已保存参数对照</label>
-      <button id="trial-submit" type="submit" disabled>试检当前参数</button>
-    </form>
-    <p class="recipe-note">使用当前表单参数、所选相机的标定和参考图，以及所属采集组的 CPU/GPU 模式。新保存的参数在相机下次启动检测时生效。</p>
-    <label>最近 50 次试检<select id="trial-history"><option value="">选择记录</option></select></label>
-    <p id="trial-status" role="status"></p>
-    <div id="trial-results" class="grid"></div>
-  </fieldset>
+</section>
+<section class="panel" id="detection-trial-page" aria-labelledby="detection-trial-title" data-page-loading hidden>
+  <h2 id="detection-trial-title" tabindex="-1">单图试检</h2>
+  <p class="recipe-note">使用<a href="#recipe-page">缺陷检测配置</a>中的当前参数（含未保存的修改）、所选相机的标定和参考图，以及所属采集组的 CPU/GPU 模式。</p>
+  <p id="trial-threshold-status" role="status">正在读取全局检测参数…</p>
+  <form id="detection-trial" class="row">
+    <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
+    <label>待检图<input type="file" id="trial-file" accept="image/*" required></label>
+    <label><input id="trial-compare" type="checkbox" checked>与已保存参数对照</label>
+    <button id="trial-submit" type="submit" disabled>试检当前参数</button>
+  </form>
+  <label>最近 50 次试检<select id="trial-history"><option value="">选择记录</option></select></label>
+  <p id="trial-status" role="status"></p>
+  <div id="trial-results" class="grid"></div>
 </section>
 <section class="panel" id="results-page" aria-labelledby="results-title" data-page-loading hidden>
   <h2 id="results-title" tabindex="-1">检测结果</h2>
@@ -708,6 +801,25 @@ a { color: #9bcfff }
 </dialog>
 <script type="module">
 const byId = id => document.getElementById(id);
+const themeButtons = ['light', 'dark'].map(theme => [theme, byId('theme-' + theme)]);
+function updateThemeButtons(theme) {
+  for (const [value, button] of themeButtons)
+    button.setAttribute('aria-pressed', String(value === theme));
+}
+updateThemeButtons(document.documentElement.dataset.theme ?? 'dark');
+for (const [theme, button] of themeButtons) {
+  button.addEventListener('click', () => {
+    if (button.getAttribute('aria-pressed') === 'true') return;
+    document.documentElement.dataset.theme = theme;
+    updateThemeButtons(theme);
+    try {
+      localStorage.setItem('inspection-theme', theme);
+    } catch {
+      // Keep the selected theme for this page when storage is unavailable.
+    }
+    drawMvsMap();
+  });
+}
 const cameraForm = byId('camera'), recipeForm = byId('recipe'), cameraDialog = byId('camera-dialog');
 let cameraDialogTarget = null;
 let selectedVirtualGigE = false;
@@ -726,7 +838,6 @@ const lossLabels = {frame_gaps:'SDK 帧号缺口', incomplete:'残帧', convert_
   pool_drops:'帧池已满', capture_drops:'检测队列已满', writer_drops:'写盘队列已满'};
 let refreshVersion = 0;
 let renderedCameraVersion = 0;
-let recipeThresholdsReady = false, recipeTrialChoicesReady = false;
 const menu = [...byId('main-nav').querySelectorAll('a')];
 
 function menuPanel(link) {
@@ -767,7 +878,6 @@ function showPage(focus = false) {
   }
   renderPageLoading();
   if (panel.id !== 'cameras-page' && cameraDialog.open && !cameraSaving) cameraDialog.close();
-  if (focus && panel.id === 'recipe-page') loadRecipeTrialChoices();
   if (focus) {
     if (!panel.hasAttribute('data-page-loading')) panel.querySelector('h2').focus();
     window.scrollTo(0, 0);
@@ -2045,19 +2155,21 @@ async function loadDetectionThresholds() {
     byId('save-recipe').disabled = false;
     byId('recipe-doc').disabled = false;
     byId('trial-submit').disabled = false;
+    byId('trial-threshold-status').hidden = true;
   } catch (error) {
     status.textContent = error.status === 404 || error.status === 405
       ? '采集服务尚未加载全局参数接口。请在停采后重启采集服务，再重新读取。'
       : '无法读取全局检测参数，请确认采集服务正常运行后重试。';
     retry.hidden = false;
+    byId('trial-threshold-status').textContent = '无法读取全局检测参数，请到「缺陷检测配置」重新读取。';
   } finally {
-    recipeThresholdsReady = true;
-    if (recipeTrialChoicesReady) finishPageLoad('recipe-page');
+    finishPageLoad('recipe-page');
   }
 }
 on('recipe-retry', 'click', loadDetectionThresholds);
 async function refreshTrialChoices() {
-  const [cameras, history] = await Promise.all([api('/api/cameras'), api('/api/detection-trials')]);
+  const options = {signal: AbortSignal.timeout(10000)};
+  const [cameras, history] = await Promise.all([api('/api/cameras', options), api('/api/detection-trials', options)]);
   const camera = byId('trial-camera');
   const historySelect = byId('trial-history');
   const selected = camera.value, record = historySelect.value;
@@ -2126,7 +2238,12 @@ function renderDetectionTrial(trial) {
 }
 on('detection-trial', 'submit', async () => {
   const button = byId('trial-submit');
-  if (button.disabled || !recipeForm.reportValidity()) return;
+  if (button.disabled) return;
+  if (!recipeForm.checkValidity()) {
+    navigate('recipe-page');
+    recipeForm.reportValidity();
+    return;
+  }
   button.disabled = true;
   byId('trial-history').disabled = true;
   byId('trial-status').textContent = '试检中…';
@@ -2150,13 +2267,16 @@ on('trial-history', 'change', async event => {
   const result = await api('/api/detection-trials/' + encodeURIComponent(id));
   if (event.target.value === id && !event.target.disabled) renderDetectionTrial(result);
 });
-function loadRecipeTrialChoices() {
-  refreshTrialChoices().catch(error => notice(error.message)).finally(() => {
-    recipeTrialChoicesReady = true;
-    if (recipeThresholdsReady) finishPageLoad('recipe-page');
+function openDetectionTrial() {
+  const id = 'detection-trial-page';
+  if (byId(id).hidden) return;
+  refreshTrialChoices().then(() => finishPageLoad(id)).catch(error => {
+    reportPageLoadError(id, error);
+    notice(error.message);
   });
 }
-if (!byId('recipe-page').hidden) loadRecipeTrialChoices();
+window.addEventListener('hashchange', openDetectionTrial);
+openDetectionTrial();
 on('recipe', 'submit', async () => {
   const button = byId('save-recipe');
   if (button.disabled) return;
@@ -2620,12 +2740,13 @@ function drawDemoMap(defects, canvasId = 'demo-map', webWidth = demoWorkcell, ra
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
   }
   const ctx = canvas.getContext('2d');
+  const theme = getComputedStyle(canvas);
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = '#111e2b';
+  ctx.fillStyle = theme.getPropertyValue('--defect-map-background').trim();
   ctx.fillRect(48, 8, width - 70, height - 32);
   ctx.font = '13px sans-serif';
-  ctx.fillStyle = '#d8e6f5';
+  ctx.fillStyle = theme.color;
   ctx.fillText('0 mm', 4, 18);
   ctx.fillText(String(webWidth), 9, height - 24);
   const axisLabel = value => range ? (value / 1000).toFixed(2) + ' m' : value.toFixed(0) + ' mm';
@@ -2633,7 +2754,12 @@ function drawDemoMap(defects, canvasId = 'demo-map', webWidth = demoWorkcell, ra
   ctx.textAlign = 'right';
   ctx.fillText(axisLabel(end), width - 20, height - 5);
   ctx.textAlign = 'left';
-  const colors = {black_spot:'#90cbff', hair:'#fbcf75', damage:'#ff8080', color_stain:'#a6e8a7'};
+  const colors = {
+    black_spot: theme.getPropertyValue('--defect-black-spot').trim(),
+    hair: theme.getPropertyValue('--defect-hair').trim(),
+    damage: theme.getPropertyValue('--defect-damage').trim(),
+    color_stain: theme.getPropertyValue('--defect-color-stain').trim(),
+  };
   for (const d of defects) {
     if (d.y < start || d.y > end) continue;
     ctx.fillStyle = colors[d.type];
@@ -3351,8 +3477,9 @@ function drawServiceChart(canvas, series, column, scale, color) {
   const max = Math.max(1, ...plotted.map(point => point[column] / scale));
   ctx.clearRect(0, 0, width, height);
   ctx.font = '12px sans-serif';
-  ctx.strokeStyle = '#354555';
-  ctx.fillStyle = '#c4d2df';
+  const theme = getComputedStyle(canvas);
+  ctx.strokeStyle = theme.getPropertyValue('--border').trim();
+  ctx.fillStyle = theme.getPropertyValue('--muted').trim();
   for (let tick = 0; tick <= 4; tick++) {
     const y = bottom - (bottom - top) * tick / 4;
     ctx.beginPath();
@@ -3400,8 +3527,8 @@ async function loadServiceHistory() {
     if (version !== historyRequest || !serviceHistory.open) return;
     status.textContent = series.points.length ? '' : '该时间范围没有采样记录。';
     if (!series.points.length) return;
-    drawServiceChart(byId('service-cpu-chart'), series, 1, 1, '#68bfef');
-    drawServiceChart(byId('service-rss-chart'), series, 2, 1048576, '#71d9ab');
+    drawServiceChart(byId('service-cpu-chart'), series, 1, 1, getComputedStyle(charts).getPropertyValue('--link').trim());
+    drawServiceChart(byId('service-rss-chart'), series, 2, 1048576, getComputedStyle(charts).getPropertyValue('--success').trim());
     charts.hidden = false;
   } catch (error) {
     if (version === historyRequest && serviceHistory.open) status.textContent = error.message;
