@@ -28,10 +28,10 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field, conint
+from pydantic import BaseModel, Field, conint, constr
 from starlette.background import BackgroundTask
 
-from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, selected_layout
+from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, parse_groups, selected_layout
 from .demo import DemoConfig, DemoThreads, mvs_color_height, plan, roll_map
 from .service_management import service_router
 from .service_metrics import SAMPLE_INTERVAL, ServiceMetrics
@@ -286,6 +286,56 @@ class DefectInjectionRequest(BaseModel):
     kinds: list[Literal["black_spot", "hair", "damage", "color_stain"]] = Field(default_factory=list, max_items=4)
     rates: tuple[float, float, float, float] | None = None
     session: str
+
+
+MigrationId = constr(pattern=r"^[0-9a-f]{32}$")
+
+
+class MigratedCamera(BaseModel):
+    id: MigrationId
+    camera_number: int = Field(gt=0, le=2147483647)
+    enabled: bool
+    config: CameraConfig
+
+
+class MigratedLayout(CameraLayout):
+    id: MigrationId
+    selected: bool
+
+
+class MigratedCollectorGroup(BaseModel):
+    layout_id: MigrationId | None = None
+    group_id: int = Field(ge=1, le=99)
+    config: CollectorSettings
+
+
+class MigratedDeployment(BaseModel):
+    layout_id: MigrationId
+    group_id: int = Field(ge=1, le=99)
+    config: dict
+
+
+class MigratedCollection(BaseModel):
+    defaults: CollectorSettings | None = None
+    workcell: MvsWorkcellSettings | None = None
+    paper_change: PaperChangeSettings | None = None
+    groups: list[MigratedCollectorGroup] = Field(default_factory=list)
+    deployments: list[MigratedDeployment] = Field(default_factory=list)
+
+
+MigrationSection = Literal["devices", "layouts", "collection", "detection"]
+
+
+class ConfigurationMigration(BaseModel):
+    format: Literal["ai-inspection-config"]
+    version: Literal[1]
+    devices: list[MigratedCamera] | None = None
+    layouts: list[MigratedLayout] | None = None
+    collection: MigratedCollection | None = None
+    detection: DetectionThresholds | None = None
+
+    class Config:
+        extra = "forbid"
 
 
 def connect_db(timeout=5):
@@ -897,6 +947,158 @@ def save_detection_thresholds(thresholds: DetectionThresholds):
         db.execute("""INSERT INTO detection_thresholds VALUES(1, ?)
                       ON CONFLICT(id) DO UPDATE SET config=excluded.config""", (thresholds.json(),))
     return thresholds
+
+
+@app.get("/api/data-migration/export")
+def export_configuration(section: MigrationSection | Literal["all"] = "all"):
+    snapshot = {"format": "ai-inspection-config", "version": 1}
+    with closing(connect_db()) as db:
+        db.execute("BEGIN")
+        if section in ("all", "devices"):
+            snapshot["devices"] = [
+                {"id": row["id"], "camera_number": row["camera_number"], "enabled": bool(row["enabled"]),
+                 "config": json.loads(row["config"])}
+                for row in db.execute("SELECT * FROM cameras WHERE archived=0 ORDER BY camera_number")]
+        if section in ("all", "layouts"):
+            snapshot["layouts"] = [layout_public(row) for row in db.execute(
+                "SELECT * FROM camera_layouts ORDER BY name, id")]
+        if section in ("all", "collection"):
+            groups = [{"layout_id": row["layout_id"], "group_id": row["group_id"],
+                       "config": json.loads(row["config"])}
+                      for row in db.execute("""
+                          SELECT NULL AS layout_id, group_id, config FROM collector_group_settings
+                          UNION ALL SELECT layout_id, group_id, config FROM layout_collector_settings
+                          WHERE layout_id IN (SELECT id FROM camera_layouts)
+                          ORDER BY layout_id, group_id""")]
+            defaults = db.execute("SELECT config FROM collector_settings WHERE id=1").fetchone()
+            layout_groups = {row["id"]: set(layout_public(row)["capture_groups"].values())
+                             for row in db.execute("SELECT * FROM camera_layouts")}
+            snapshot["collection"] = {
+                "defaults": json.loads(defaults["config"]) if defaults else legacy_collector_settings(db),
+                "workcell": legacy_mvs_settings(db),
+                "paper_change": read_paper_change_settings(db),
+                "groups": groups,
+                "deployments": [{"layout_id": row["layout_id"], "group_id": row["group_id"],
+                                 "config": json.loads(row["config"])}
+                                for row in db.execute("SELECT * FROM layout_collector_deployments ORDER BY layout_id, group_id")
+                                if row["group_id"] in layout_groups.get(row["layout_id"], ())],
+            }
+        if section in ("all", "detection"):
+            snapshot["detection"] = detection_thresholds(db)
+    return snapshot
+
+
+def import_migration_devices(db, devices):
+    warnings = []
+    ids = {device.id for device in devices}
+    if len(ids) != len(devices):
+        raise HTTPException(422, "设备配置存在重复 ID")
+    bindings = [CameraConfig.parse_raw(row["config"]) for row in db.execute(
+        "SELECT id, config FROM cameras WHERE archived=0") if row["id"] not in ids]
+    for device in devices:
+        config = device.config
+        validate_camera(config, check_reference=False)
+        if config.recipe.reference:
+            reference = config.recipe.reference
+            if not re.fullmatch(r"[0-9a-f]{32}", reference):
+                raise HTTPException(422, f"「{config.name}」的参考图 ID 无效")
+            if not (DATA / "references" / reference).is_file():
+                warnings.append(f"「{config.name}」的参考图未随配置迁移，请重新绑定参考图。")
+        for other in bindings:
+            if config.mode != other.mode or config.mode == "virtual_line":
+                continue
+            same_serial = config.serial and config.serial == other.serial
+            same_ip = config.ip and config.ip == other.ip
+            same_binding = ((same_serial or same_ip) if config.mode == "gige"
+                            else (same_serial and config.interface == other.interface))
+            if same_binding:
+                raise HTTPException(409, f"「{config.name}」与「{other.name}」的设备绑定冲突")
+        bindings.append(config)
+        old = db.execute("SELECT camera_number FROM cameras WHERE id=?", (device.id,)).fetchone()
+        number = old["camera_number"] if old else device.camera_number
+        if not old and db.execute("SELECT 1 FROM cameras WHERE camera_number=?", (number,)).fetchone():
+            number = db.execute("SELECT COALESCE(MAX(camera_number), 0) + 1 FROM cameras").fetchone()[0]
+            warnings.append(f"「{config.name}」的相机编号已调整为 {number}。")
+        db.execute("""INSERT INTO cameras(id, config, revision, camera_number, enabled, archived)
+                      VALUES (?, ?, 1, ?, ?, 0)
+                      ON CONFLICT(id) DO UPDATE SET config=excluded.config, enabled=excluded.enabled,
+                      revision=cameras.revision+1, archived=0""",
+                   (device.id, config.json(), number, device.enabled))
+    return warnings
+
+
+def import_migration_layouts(db, layouts):
+    if len({layout.id for layout in layouts}) != len(layouts) or sum(layout.selected for layout in layouts) > 1:
+        raise HTTPException(422, "布局 ID 重复，或文件选中了多个布局")
+    if any(layout.selected for layout in layouts):
+        db.execute("UPDATE camera_layouts SET selected=0 WHERE selected=1")
+    for layout in layouts:
+        existing = db.execute("SELECT selected FROM camera_layouts WHERE id=?", (layout.id,)).fetchone()
+        keep_selected = bool(existing and existing["selected"])
+        db.execute("""INSERT INTO camera_layouts(id, name, profile, cameras, selected, parameters)
+                      VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT(id) DO UPDATE SET name=excluded.name, profile=excluded.profile,
+                      cameras=excluded.cameras, selected=excluded.selected, parameters=excluded.parameters""",
+                   (layout.id, layout.name, layout.profile, json.dumps(layout.cameras), layout.selected or keep_selected,
+                    layout.json(exclude={"id", "selected", "name", "profile"})))
+
+
+def import_migration_collection(db, collection):
+    for table, config in (("collector_settings", collection.defaults), ("mvs_workcell", collection.workcell),
+                          ("paper_change_settings", collection.paper_change)):
+        if config is not None:
+            db.execute(f"INSERT OR REPLACE INTO {table}(id, config) VALUES(1, ?)", (config.json(),))
+    available = {row["id"]: set(layout_public(row)["capture_groups"].values())
+                 for row in db.execute("SELECT * FROM camera_layouts")}
+    for group in collection.groups:
+        if group.layout_id is None:
+            db.execute("INSERT OR REPLACE INTO collector_group_settings VALUES(?, ?)",
+                       (group.group_id, group.config.json()))
+        else:
+            if group.layout_id not in available:
+                raise HTTPException(422, "采集配置引用了不存在的布局，请先导入相机布局")
+            db.execute("INSERT OR REPLACE INTO layout_collector_settings VALUES(?, ?, ?)",
+                       (group.layout_id, group.group_id, group.config.json()))
+    for deployment in collection.deployments:
+        if deployment.group_id not in available.get(deployment.layout_id, ()):
+            raise HTTPException(422, "采集组部署引用了不存在的布局或采集组，请先导入对应布局")
+        db.execute("INSERT OR REPLACE INTO layout_collector_deployments VALUES(?, ?, ?)",
+                   (deployment.layout_id, deployment.group_id, json.dumps(deployment.config)))
+    for layout_id in {item.layout_id for item in collection.deployments}:
+        try:
+            parse_groups({str(row["group_id"]): json.loads(row["config"]) for row in db.execute(
+                "SELECT group_id, config FROM layout_collector_deployments WHERE layout_id=?", (layout_id,))
+                if row["group_id"] in available[layout_id]})
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/data-migration/import")
+def import_configuration(snapshot: ConfigurationMigration):
+    sections = [key for key in ("devices", "layouts", "collection", "detection") if getattr(snapshot, key) is not None]
+    if not sections:
+        raise HTTPException(422, "导入文件未包含可迁移配置")
+    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
+        if any(key in sections for key in ("devices", "layouts", "collection")):
+            require_collectors_stopped()
+        warnings = import_migration_devices(db, snapshot.devices) if snapshot.devices is not None else []
+        if snapshot.layouts is not None:
+            import_migration_layouts(db, snapshot.layouts)
+        if snapshot.devices is not None or snapshot.layouts is not None:
+            rows = hardware_rows(db)
+            for row in db.execute("SELECT * FROM camera_layouts"):
+                layout = layout_public(row)
+                validate_layout(CameraLayout(**layout), rows, require_complete=layout["selected"])
+        if snapshot.collection is not None:
+            import_migration_collection(db, snapshot.collection)
+            if snapshot.collection.deployments:
+                db.execute("INSERT OR IGNORE INTO collector_layout_migration VALUES(1, ?)",
+                           (snapshot.collection.deployments[0].layout_id,))
+        if snapshot.detection is not None:
+            db.execute("INSERT OR REPLACE INTO detection_thresholds VALUES(1, ?)", (snapshot.detection.json(),))
+        if snapshot.devices is not None or snapshot.layouts is not None:
+            reset_mvs_batch(db)
+    return {"sections": sections, "warnings": warnings}
 
 
 @app.post("/api/demo/plan")

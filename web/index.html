@@ -154,6 +154,7 @@ a { color: #9bcfff }
     <a href="#recipe-page">缺陷检测配置</a>
     <a href="#results-page">检测结果</a>
     <a href="#service-management-page">服务管理</a>
+    <a href="#data-migration-page">数据迁移</a>
   </nav>
 </aside>
 <main class="content">
@@ -395,6 +396,25 @@ a { color: #9bcfff }
       <tbody id="service-rows"></tbody>
     </table>
   </div>
+</section>
+<section class="panel" id="data-migration-page" aria-labelledby="data-migration-title" hidden>
+  <h2 id="data-migration-title" tabindex="-1">数据迁移</h2>
+  <p>迁移设备、相机布局、采集和缺陷检测配置。JSON 文件不包含参考图、缺陷图或历史记录。</p>
+  <form id="migration-export" class="row">
+    <label>导出范围<select name="section">
+      <option value="all">全部配置</option>
+      <option value="devices">设备配置</option>
+      <option value="layouts">相机布局</option>
+      <option value="collection">采集配置</option>
+      <option value="detection">缺陷检测配置</option>
+    </select></label>
+    <button type="submit">导出 JSON</button>
+  </form>
+  <form id="migration-import" class="row">
+    <label>配置文件<input type="file" name="file" accept=".json,application/json" required></label>
+    <button type="submit">导入 JSON</button>
+  </form>
+  <p id="migration-status" role="status"></p>
 </section>
 <section class="panel" id="collector-settings-page" aria-labelledby="collector-settings-title" hidden>
   <h2 id="collector-settings-title" tabindex="-1">采集配置</h2>
@@ -933,6 +953,56 @@ function on(id, event, callback) {
     try { notice(); await callback(e); } catch (error) { notice(error.message); }
   });
 }
+const migrationSections = {
+  devices: '设备配置', layouts: '相机布局', collection: '采集配置', detection: '缺陷检测配置'
+};
+on('migration-export', 'submit', async event => {
+  const section = event.currentTarget.elements.section.value;
+  const snapshot = await api('/api/data-migration/export?section=' + encodeURIComponent(section));
+  const blob = new Blob([JSON.stringify(snapshot, null, 2) + '\n'], {type: 'application/json'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'inspection-config-' + section + '-' + new Date().toISOString().slice(0, 10) + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+on('migration-import', 'submit', async event => {
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const status = byId('migration-status');
+  status.textContent = '';
+  button.disabled = true;
+  try {
+    let snapshot;
+    try {
+      snapshot = JSON.parse(await form.elements.file.files[0].text());
+    } catch {
+      throw new Error('无法读取配置文件，请选择有效的 JSON。');
+    }
+    const names = Object.entries(migrationSections)
+      .filter(([key]) => snapshot?.[key] != null).map(([, name]) => name);
+    if (snapshot?.format !== 'ai-inspection-config' || snapshot.version !== 1 || !names.length)
+      throw new Error('配置文件格式或版本不受支持。');
+    const requiresStop = names.some(name => name !== migrationSections.detection);
+    const stopNote = requiresStop ? ' 请先停止所有采集进程。' : '';
+    if (!await confirmAction('导入配置',
+      '将导入' + names.join('、') + '，覆盖对应的现有配置。' + stopNote, '导入')) return;
+    status.textContent = '正在导入配置…';
+    const result = await api('/api/data-migration/import', json('POST', snapshot));
+    status.textContent = '已导入' + result.sections.map(key => migrationSections[key]).join('、') + '。 ' +
+      result.warnings.join(' ');
+    form.reset();
+    loadedMvsSettings = false;
+    if (result.sections.includes('detection')) loadDetectionThresholds().catch(error => notice(error.message));
+    if (result.sections.includes('devices')) refresh().catch(error => notice(error.message));
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 function showReferenceInfo(info, pending = false) {
   byId('reference-status').textContent = '参考图 · ' + info.width + ' × ' + info.height + ' · ' +
     info.format + ' · ' + info.bits + ' 位' + (info.channels === 1 ? '灰度' : '彩色') +
