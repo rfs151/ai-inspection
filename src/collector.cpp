@@ -872,7 +872,7 @@ private:
             if (cJSON_IsNumber(value)) return static_cast<int>(cJSON_GetNumberValue(value));
             return std::nullopt;
         };
-        return {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("batch_ccl"),
+        return {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("fused_fast_blackhat"), flag("batch_ccl"),
                 flag("batch_component_masks"), flag("gpu_evidence_crop"), flag("gpu_geometry"),
                 flag("profile"), flag("profile_ccl"), flag("warmup"), integer("max_evidence_images"),
                 flag("save_full_frame_on_evidence_limit"), flag("skip_on_fallback")};

@@ -11,7 +11,7 @@
 namespace cv { class Mat; }
 
 struct DetectionOptions {
-    std::optional<bool> cpu_fast_blackhat, fast_blackhat, batch_ccl, batch_component_masks;
+    std::optional<bool> cpu_fast_blackhat, fast_blackhat, fused_fast_blackhat, batch_ccl, batch_component_masks;
     std::optional<bool> gpu_evidence_crop, gpu_geometry, profile, profile_ccl;
     std::optional<bool> warmup;
     std::optional<int> max_evidence_images;

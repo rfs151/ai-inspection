@@ -406,6 +406,7 @@ struct Inspection {
     bool gpu_fallback_skipped = false;
     bool used_cuda = false;
     bool used_fast_blackhat = false;
+    bool used_fused_fast_blackhat = false;
     bool used_fast_cpu_blackhat = false;
     bool used_batched_ccl = false;
     const char* cuda_fallback = nullptr;
@@ -884,6 +885,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
                     timing.host_label_batch_wait = gpu.batch_wait_ms();
                 }
                 result.used_fast_blackhat = gpu.used_fast_blackhat();
+                result.used_fused_fast_blackhat = gpu.used_fused_fast_blackhat();
             } catch (...) {
                 gpu.drain();
                 throw;
@@ -1003,6 +1005,7 @@ static void publish_inspection(const Inspection& result) {
     const char* backend = result.gpu_fallback_skipped ? "gpu_skipped" : result.used_cuda ? "gpu" : "cpu";
     json << ",\"detection_backend\":\"" << backend << '"';
     if (result.used_fast_blackhat) json << ",\"fast_blackhat\":true";
+    if (result.used_fused_fast_blackhat) json << ",\"fused_fast_blackhat\":true";
     if (result.used_fast_cpu_blackhat) json << ",\"fast_cpu_blackhat\":true";
     if (result.used_cuda && result.used_batched_ccl) json << ",\"batched_ccl\":true";
     if (result.cuda_fallback) json << ",\"cuda_fallback\":\"" << result.cuda_fallback << '"';
@@ -2536,9 +2539,11 @@ static int engine_command(int argc, char** argv) {
                 const auto image = gray(cv::imread(argv[index], cv::IMREAD_UNCHANGED));
                 const int size = std::stoi(argv[index + 1]), contrast = std::stoi(argv[index + 2]);
                 const int differences = blackhat_mask_differences(image, size, contrast);
+                const int fused_differences = blackhat_mask_differences(image, size, contrast, true);
                 send_result("{\"differences\":" + std::to_string(differences) +
+                            ",\"fused_differences\":" + std::to_string(fused_differences) +
                             ",\"pixels\":" + std::to_string(image.total()) + "}");
-                if (differences != 0) status = 1;
+                if (differences != 0 || fused_differences != 0) status = 1;
             }
             return status;
         } else if (command == "verify-gpu-postprocess" && argc == 2) {

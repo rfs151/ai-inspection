@@ -395,6 +395,7 @@ a { color: #9bcfff }
         <label><input name="gpu_warmup" type="checkbox" checked>启动前预热</label>
         <label><input name="gpu_profile" type="checkbox">逐帧 profiling（分段计时）</label>
         <label><input name="gpu_fast_blackhat" type="checkbox">CUDA 快速黑帽（实验）</label>
+        <label><input name="gpu_fused_fast_blackhat" type="checkbox">CUDA 快速黑帽膨胀/腐蚀融合（试验）</label>
         <label><input name="gpu_batch_ccl" type="checkbox">合并连通域同步（实验）</label>
         <label><input name="gpu_batch_component_masks" type="checkbox">组件掩膜批量回读（实验）</label>
         <label><input name="gpu_evidence_crop" type="checkbox">GPU 缺陷局部图裁剪（实验）</label>
@@ -403,6 +404,7 @@ a { color: #9bcfff }
       </div>
       <small>GPU 模式下，每路固定使用 1 个检测线程。</small>
       <p class="recipe-note">GPU 局部图裁剪只影响证据图，面积缩放与 CPU 结果最多相差 1 个灰度级；组件点集压缩保持原始像素坐标，最小外接旋转矩形仍由 CPU 精确计算。两项默认关闭。</p>
+      <p class="recipe-note">融合试验仅在同时启用 CUDA 快速黑帽且使用支持的椭圆核尺寸时生效；关闭融合开关即可回到原有两 kernel 路径。</p>
     </fieldset>
     <p class="recipe-note">关闭逐帧 profiling 可减少计时采样开销；GPU 阶段 P95/P99 需要开启该开关。配置在采集组下次启动时生效。</p>
     <fieldset id="collector-camera-buffers" hidden disabled>

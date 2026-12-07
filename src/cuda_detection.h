@@ -49,6 +49,7 @@ public:
     void read_profile(CudaTimings& timings, CudaLabelTimings* label_timings) const;
     double batch_wait_ms() const { return batch_wait_ms_; }
     bool used_fast_blackhat() const { return used_fast_blackhat_; }
+    bool used_fused_fast_blackhat() const { return used_fused_fast_blackhat_; }
     const cv::cuda::GpuMat& dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                  const cv::Mat& search_area, const cv::Mat& observed, int contrast, int close_radius,
                                  bool separate_hair);
@@ -95,6 +96,7 @@ private:
     bool profiling_ = false;
     bool profiling_labels_ = false;
     bool used_fast_blackhat_ = false;
+    bool used_fused_fast_blackhat_ = false;
     double batch_wait_ms_ = 0;
 
     // Owned by the detector thread. Buffers remain valid until its stream drains.
@@ -122,7 +124,7 @@ private:
     cv::Ptr<cv::cuda::Filter> close_;
 };
 
-int blackhat_mask_differences(const cv::Mat& image, int size, int contrast);
+int blackhat_mask_differences(const cv::Mat& image, int size, int contrast, bool fused = false);
 #else
 class CudaDetection;
 #endif

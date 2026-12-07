@@ -76,6 +76,7 @@ GPU 路径处理黑帽形态学、破损掩膜、色斑 Lab 和色差、连通�
 `INSPECTION_FAST_BLACKHAT=1` 可试用 7×7、11×11、15×15 和 21×21 椭圆核的专用 CUDA 黑帽，分别对应半径 3、5、7 和 10。
 启用前可用 `./build/inspection_engine verify-blackhat 灰度图片 7 35 灰度图片 11 35 灰度图片 15 35 灰度图片 21 35` 与 OpenCV CUDA 的阈值掩膜逐像素比较。
 采集结果中的 `fast_blackhat=true` 表示该帧使用了专用路径。其他核尺寸沿用 OpenCV。
+「采集配置」中另有默认关闭的「CUDA 快速黑帽膨胀/腐蚀融合（试验）」开关。它要求同时启用「CUDA 快速黑帽」，只影响 7×7、11×11、15×15 和 21×21 核；逐帧结果会附带 `fused_fast_blackhat=true`。`verify-blackhat` 会同时验证两 kernel 快速路径和融合路径，两者均须与 OpenCV 阈值掩膜逐像素一致。性能需在相同图像、时钟和采集负载下对照 `gpu_blackhat` 计时后再决定是否使用。
 
 CPU 的 7×7、21×21 黑帽默认使用分块实现，沿用 OpenCV CPU 的边界规则。
 `INSPECTION_CPU_FAST_BLACKHAT=0` 可切回 OpenCV。`data/mono-ab/compare.py --cpu-blackhat` 可用同一配方做性能和逐帧判定对照。

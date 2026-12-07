@@ -67,6 +67,10 @@ bool fast_blackhat_enabled() {
     return engine_context ? engine_context->options.fast_blackhat.value_or(enabled) : enabled;
 }
 
+bool fused_fast_blackhat_enabled() {
+    return engine_context && engine_context->options.fused_fast_blackhat.value_or(false);
+}
+
 struct RowSpan {
     int radius, level;
 };
@@ -151,6 +155,86 @@ __global__ void ellipse_extrema(cv::cuda::PtrStepSz<unsigned char> source,
         destination(y, x) = value;
 }
 
+// Exact two-stage blackhat in one CTA launch. Each block loads the source halo
+// for both morphology stages, forms the dilated halo in shared memory, then
+// reuses the extrema tile to erode it and threshold against the original.
+template<int Radius, int Levels>
+__global__ void fused_ellipse_blackhat(cv::cuda::PtrStepSz<unsigned char> source,
+                                       cv::cuda::PtrStepSz<unsigned char> destination,
+                                       EllipseSpans<Radius> spans, int contrast) {
+    constexpr int source_width = blackhat_block_x + 4 * Radius;
+    constexpr int source_height = blackhat_block_y + 4 * Radius;
+    constexpr int max_intermediate_width = blackhat_block_x + 2 * Radius;
+    constexpr int max_intermediate_height = blackhat_block_y + 2 * Radius;
+    __shared__ unsigned char tile[Levels][source_height][source_width];
+    __shared__ unsigned char dilated[max_intermediate_height][max_intermediate_width];
+    const int origin_x = blockIdx.x * blackhat_block_x;
+    const int origin_y = blockIdx.y * blackhat_block_y;
+    const int lane = threadIdx.y * blackhat_block_x + threadIdx.x;
+    const int output_width = min(blackhat_block_x, source.cols - origin_x);
+    const int output_height = min(blackhat_block_y, source.rows - origin_y);
+    const int intermediate_width = output_width + 2 * Radius;
+    const int intermediate_height = output_height + 2 * Radius;
+    const int load_width = output_width + 4 * Radius;
+    const int load_height = output_height + 4 * Radius;
+    for (int i = lane; i < load_width * load_height; i += blackhat_block_x * blackhat_block_y) {
+        const int y = i / load_width, x = i % load_width;
+        tile[0][y][x] = source(reflect101(origin_y + y - 2 * Radius, source.rows),
+                               reflect101(origin_x + x - 2 * Radius, source.cols));
+    }
+    __syncthreads();
+    for (int level = 1; level < Levels; ++level) {
+        const int half = 1 << (level - 1);
+        const int keep_width = load_width - 2 * half + 1;
+        for (int i = lane; i < keep_width * load_height; i += blackhat_block_x * blackhat_block_y) {
+            const int y = i / keep_width, x = i % keep_width;
+            tile[level][y][x] = extreme<false>(tile[level - 1][y][x], tile[level - 1][y][x + half]);
+        }
+        __syncthreads();
+    }
+    for (int i = lane; i < intermediate_width * intermediate_height; i += blackhat_block_x * blackhat_block_y) {
+        const int x = i % intermediate_width, y = i / intermediate_width;
+        const int center_x = reflect101(origin_x + x - Radius, source.cols) - (origin_x - 2 * Radius);
+        const int center_y = reflect101(origin_y + y - Radius, source.rows) - (origin_y - 2 * Radius);
+        unsigned char value = 0;
+        for (int row = 0; row < 2 * Radius + 1; ++row) {
+            const auto span = spans.rows[row];
+            const int left = center_x - span.radius;
+            const int right = center_x + span.radius + 1 - (1 << span.level);
+            const int tile_y = center_y - Radius + row;
+            value = extreme<false>(value, extreme<false>(tile[span.level][tile_y][left],
+                                                         tile[span.level][tile_y][right]));
+        }
+        dilated[y][x] = value;
+    }
+    __syncthreads();
+    for (int i = lane; i < intermediate_width * intermediate_height; i += blackhat_block_x * blackhat_block_y) {
+        const int y = i / intermediate_width, x = i % intermediate_width;
+        tile[0][y][x] = dilated[y][x];
+    }
+    __syncthreads();
+    for (int level = 1; level < Levels; ++level) {
+        const int half = 1 << (level - 1);
+        const int keep_width = intermediate_width - 2 * half + 1;
+        for (int i = lane; i < keep_width * intermediate_height; i += blackhat_block_x * blackhat_block_y) {
+            const int y = i / keep_width, x = i % keep_width;
+            tile[level][y][x] = extreme<true>(tile[level - 1][y][x], tile[level - 1][y][x + half]);
+        }
+        __syncthreads();
+    }
+    const int x = origin_x + threadIdx.x, y = origin_y + threadIdx.y;
+    if (threadIdx.x >= output_width || threadIdx.y >= output_height) return;
+    unsigned char value = 255;
+    for (int row = 0; row < 2 * Radius + 1; ++row) {
+        const auto span = spans.rows[row];
+        const int left = threadIdx.x + Radius - span.radius;
+        const int right = threadIdx.x + Radius + span.radius + 1 - (1 << span.level);
+        value = extreme<true>(value, extreme<true>(tile[span.level][threadIdx.y + row][left],
+                                                   tile[span.level][threadIdx.y + row][right]));
+    }
+    destination(y, x) = int(value) - source(y, x) > contrast ? 255 : 0;
+}
+
 template<int Radius, int Levels>
 void fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& dilated,
                         cv::cuda::GpuMat& mask, int contrast, cv::cuda::Stream& stream) {
@@ -164,6 +248,29 @@ void fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& dilated,
     check_cuda(cudaGetLastError());
     ellipse_extrema<Radius, Levels, true><<<grid, block, 0, raw>>>(dilated, luma, mask, spans, contrast);
     check_cuda(cudaGetLastError());
+}
+
+template<int Radius, int Levels>
+void fused_fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& mask,
+                              int contrast, cv::cuda::Stream& stream) {
+    static const auto spans = ellipse_spans<Radius>();
+    mask.create(luma.size(), CV_8UC1);
+    const dim3 block(blackhat_block_x, blackhat_block_y);
+    const dim3 grid((luma.cols + block.x - 1) / block.x, (luma.rows + block.y - 1) / block.y);
+    const auto raw = cv::cuda::StreamAccessor::getStream(stream);
+    fused_ellipse_blackhat<Radius, Levels><<<grid, block, 0, raw>>>(luma, mask, spans, contrast);
+    check_cuda(cudaGetLastError());
+}
+
+void fused_fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& mask,
+                              int size, int contrast, cv::cuda::Stream& stream) {
+    switch (size) {
+        case 7: fused_fast_blackhat_mask<3, 3>(luma, mask, contrast, stream); break;
+        case 11: fused_fast_blackhat_mask<5, 4>(luma, mask, contrast, stream); break;
+        case 15: fused_fast_blackhat_mask<7, 4>(luma, mask, contrast, stream); break;
+        case 21: fused_fast_blackhat_mask<10, 5>(luma, mask, contrast, stream); break;
+        default: CV_Error(cv::Error::StsBadArg, "Unsupported fused fast blackhat kernel size");
+    }
 }
 
 void fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& dilated, cv::cuda::GpuMat& mask,
@@ -302,6 +409,7 @@ void CudaDetection::begin_profile(bool enabled, bool detailed_labels) {
     profiling_ = enabled;
     profiling_labels_ = enabled && detailed_labels;
     used_fast_blackhat_ = false;
+    used_fused_fast_blackhat_ = false;
     batch_wait_ms_ = 0;
     if (enabled) {
         for (auto& events : events_) events.recorded = false;
@@ -395,7 +503,12 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
     const auto mask_phase = separate_hair ? CudaPhase::hair_mask : CudaPhase::dark_mask;
     start_phase(blackhat_phase);
     if (fast) {
-        fast_blackhat_mask(luma, blackhat_dilated_, mask_, kernel.cols, contrast, stream_);
+        if (fused_fast_blackhat_enabled()) {
+            fused_fast_blackhat_mask(luma, mask_, kernel.cols, contrast, stream_);
+            used_fused_fast_blackhat_ = true;
+        } else {
+            fast_blackhat_mask(luma, blackhat_dilated_, mask_, kernel.cols, contrast, stream_);
+        }
         used_fast_blackhat_ = true;
     } else {
         filters.blackhat->apply(luma, residual_, stream_);
@@ -415,7 +528,7 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
     return close_radius ? residual_ : mask_;
 }
 
-int blackhat_mask_differences(const cv::Mat& image, int size, int contrast) {
+int blackhat_mask_differences(const cv::Mat& image, int size, int contrast, bool fused) {
     if ((size != 7 && size != 11 && size != 15 && size != 21) || image.type() != CV_8UC1 ||
         image.cols < size || image.rows < size ||
         contrast < 0 || contrast > 255)
@@ -426,7 +539,8 @@ int blackhat_mask_differences(const cv::Mat& image, int size, int contrast) {
     auto filter = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
     filter->apply(luma, residual, stream);
     cv::cuda::threshold(residual, expected, contrast, 255, cv::THRESH_BINARY, stream);
-    fast_blackhat_mask(luma, dilated, actual, size, contrast, stream);
+    if (fused) fused_fast_blackhat_mask(luma, actual, size, contrast, stream);
+    else fast_blackhat_mask(luma, dilated, actual, size, contrast, stream);
     stream.waitForCompletion();
     cv::Mat expected_mask, actual_mask;
     expected.download(expected_mask);

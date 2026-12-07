@@ -151,6 +151,7 @@ class CollectorProfile(BaseModel):
     writer_threads: int = Field(default=1, ge=1, le=4)
     cpu_fast_blackhat: bool = True
     fast_blackhat: bool = False
+    fused_fast_blackhat: bool = False
     batch_ccl: bool = False
     batch_component_masks: bool = False
     gpu_evidence_crop: bool = False
@@ -661,7 +662,7 @@ class CameraRun:
             job["cuda"] = int(self.collection.detection_backend == "gpu")
             job["detection_options"] = {
                 name: getattr(self.collection, name) for name in (
-                    "cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "batch_component_masks",
+                    "cpu_fast_blackhat", "fast_blackhat", "fused_fast_blackhat", "batch_ccl", "batch_component_masks",
                     "gpu_evidence_crop", "gpu_geometry",
                     "profile", "profile_ccl", "warmup", "max_evidence_images",
                     "save_full_frame_on_evidence_limit", "skip_on_fallback")
@@ -1669,6 +1670,7 @@ def legacy_collector_settings(db):
                                  "detect_threads": 1,
                                  "warmup": True,
                                  "fast_blackhat": os.getenv("INSPECTION_FAST_BLACKHAT") == "1",
+                                 "fused_fast_blackhat": False,
                                  "batch_ccl": os.getenv("INSPECTION_BATCH_CCL") == "1",
                                  "batch_component_masks": os.getenv("INSPECTION_BATCH_COMPONENT_MASKS") == "1",
                                  "gpu_evidence_crop": False,
@@ -2738,7 +2740,7 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
         color = {"Mono8": "mono", "Auto": "auto"}.get(config.pixel_format, "color")
     channels = {"mono": 1, "color": 3}.get(color, 0)
     options = {key: getattr(profile, key) for key in
-               ("cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "batch_component_masks",
+               ("cpu_fast_blackhat", "fast_blackhat", "fused_fast_blackhat", "batch_ccl", "batch_component_masks",
                 "gpu_evidence_crop", "gpu_geometry", "profile",
                 "profile_ccl", "max_evidence_images", "save_full_frame_on_evidence_limit", "skip_on_fallback")}
     commands = {}
