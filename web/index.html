@@ -85,6 +85,7 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #reference-samples-list.list-view .reference-sample-info p { overflow-wrap: anywhere }
 .reference-sample-select { display: flex; align-items: center; gap: 6px; margin: 0 0 8px }
 .reference-sample-actions { display: flex; flex-wrap: wrap; gap: 8px }
+.reference-hash { overflow-wrap: anywhere; font-size: 12px }
 #edit-reference-details { overflow-wrap: anywhere }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
 #service-history-dialog canvas { display: block; width: 100%; height: auto; margin: 6px 0 12px }
@@ -203,6 +204,7 @@ a { color: #9bcfff }
       <label><input type="checkbox" name="color_stain">异色脏污</label>
     </div>
     <div id="camera-reference-panel">
+      <label><input id="use-captured-mean" type="checkbox" name="use_captured_mean">使用采集均值图（mean/current.png）</label>
       <div class="row">
         <input type="file" id="reference-file" accept="image/*" hidden>
         <button type="button" id="upload-reference">上传参考图</button>
@@ -214,6 +216,7 @@ a { color: #9bcfff }
       <div id="edit-reference-details" hidden>
         <div>文件名 <span id="edit-reference-name"></span></div>
         <div>保存路径 <code id="edit-reference-path"></code></div>
+        <div>SHA-256 <code id="edit-reference-hash" class="reference-hash"></code></div>
       </div>
     </div>
     <div id="camera-sample-panel" hidden>
@@ -472,8 +475,9 @@ a { color: #9bcfff }
     <button id="reference-samples-refresh" type="button">刷新</button>
   </div>
   <div class="row">
-    <label><input id="reference-samples-show-mean" type="checkbox">显示均值图</label>
-    <label><input id="reference-samples-selection-mode" type="checkbox">选择模式</label>
+    <label><input type="radio" name="reference-samples-view" value="capture" checked>采集样图</label>
+    <label><input type="radio" name="reference-samples-view" value="mean">均值图</label>
+    <button id="reference-samples-selection-toggle" type="button">选择</button>
     <button id="reference-samples-select-all" type="button" hidden>全选</button>
     <button id="reference-samples-delete-selected" type="button" class="danger" disabled hidden>删除选中</button>
     <button id="reference-samples-toggle-view" type="button">列表显示</button>
@@ -628,7 +632,7 @@ let cameraDialogTarget = null;
 let selectedVirtualGigE = false;
 let discoveredFrameSize = null;
 let cameraDialogVersion = 0;
-let cameraSaving = false;
+let cameraSaving = false, referenceUploadInProgress = false;
 let resumeNewCamera = false;
 const deletingCameras = new Set();
 const types = {black_spot:'黑点', hair:'头发丝', damage:'破损', color_stain:'异色脏污'};
@@ -691,6 +695,7 @@ const json = (method, data) => ({method, headers:{'Content-Type':'application/js
 const referenceSamplesCamera = byId('reference-samples-camera');
 let referenceSampleCameras = [];
 let referenceSamplesListMode = false;
+let referenceSamplesSelectionMode = false;
 function updateReferenceSampleSelection() {
   const selected = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox:checked')];
   const selectable = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox')];
@@ -717,8 +722,10 @@ async function refreshReferenceSamples() {
   list.replaceChildren();
   if (!number) return;
   const result = await api('/api/reference-samples/' + encodeURIComponent(number));
-  const images = result.images.filter(image => byId('reference-samples-show-mean').checked || !image.path.startsWith('mean/'));
-  const selectionMode = byId('reference-samples-selection-mode').checked;
+  const view = document.querySelector('[name="reference-samples-view"]:checked')?.value ?? 'capture';
+  const images = result.images.filter(image => view === 'mean'
+    ? image.path.startsWith('mean/') : !image.path.startsWith('mean/'));
+  const selectionMode = referenceSamplesSelectionMode;
   for (const image of images) {
     const card = document.createElement('div');
     card.className = 'panel reference-sample-card';
@@ -746,6 +753,9 @@ async function refreshReferenceSamples() {
     preview.append(img);
     const title = document.createElement('p');
     title.textContent = image.path + (image.current ? ' · 当前生效' : '');
+    const hash = document.createElement('p');
+    hash.className = 'reference-hash';
+    hash.textContent = 'SHA-256 ' + image.sha256;
     info.append(selectLabel, title);
     const actions = document.createElement('div');
     actions.className = 'reference-sample-actions';
@@ -760,7 +770,7 @@ async function refreshReferenceSamples() {
       });
       actions.append(remove);
     }
-    info.append(actions);
+    info.append(hash, actions);
     card.append(preview, info);
     list.append(card);
   }
@@ -770,11 +780,13 @@ async function refreshReferenceSamples() {
 }
 on('reference-samples-camera', 'change', refreshReferenceSamples);
 on('reference-samples-refresh', 'click', loadReferenceSampleCameras);
-on('reference-samples-show-mean', 'change', refreshReferenceSamples);
-on('reference-samples-selection-mode', 'change', () => {
-  const enabled = byId('reference-samples-selection-mode').checked;
-  byId('reference-samples-select-all').hidden = !enabled;
-  byId('reference-samples-delete-selected').hidden = !enabled;
+for (const radio of document.querySelectorAll('[name="reference-samples-view"]'))
+  radio.addEventListener('change', refreshReferenceSamples);
+on('reference-samples-selection-toggle', 'click', () => {
+  referenceSamplesSelectionMode = !referenceSamplesSelectionMode;
+  byId('reference-samples-selection-toggle').textContent = referenceSamplesSelectionMode ? '取消' : '选择';
+  byId('reference-samples-select-all').hidden = !referenceSamplesSelectionMode;
+  byId('reference-samples-delete-selected').hidden = !referenceSamplesSelectionMode;
   refreshReferenceSamples();
 });
 on('reference-samples-select-all', 'click', () => {
@@ -847,8 +859,9 @@ function showReferenceInfo(info, pending = false) {
   byId('reference-status').textContent = '参考图 · ' + info.width + ' × ' + info.height + ' · ' +
     info.format + ' · ' + info.bits + ' 位' + (info.channels === 1 ? '灰度' : '彩色') +
     (info.channels === 4 ? '（含透明通道）' : '') + (pending ? '，请保存相机配置' : '');
-  byId('edit-reference-name').textContent = info.original_name || reference;
+  byId('edit-reference-name').textContent = info.original_name || info.name || reference;
   byId('edit-reference-path').textContent = info.path ?? '';
+  byId('edit-reference-hash').textContent = info.sha256 || '';
   byId('edit-reference-details').hidden = !info.path;
 }
 
@@ -858,6 +871,7 @@ function setReference(value, info = null) {
   const download = byId('edit-reference-download');
   preview.hidden = download.hidden = !value;
   byId('edit-reference-details').hidden = true;
+  byId('edit-reference-hash').textContent = '';
   if (value) {
     preview.href = '/api/references/' + encodeURIComponent(value) + '/image';
     download.href = preview.href + '?download=true';
@@ -1106,6 +1120,8 @@ function fillCameraFields(config) {
     if (field.name && !(field.name in types)) field.value = config[field.name] ?? field.defaultValue ?? '';
   }
   for (const key of Object.keys(types)) cameraForm.elements[key].checked = config.recipe[key];
+  cameraForm.elements.use_captured_mean.checked = Boolean(config.use_captured_mean);
+  byId('upload-reference').disabled = cameraForm.elements.use_captured_mean.checked;
   modeFields();
 }
 function loadCamera(config) {
@@ -1126,7 +1142,42 @@ function showCameraImagePanel() {
   return sample;
 }
 async function loadCameraImageSource() {
-  if (!showCameraImagePanel()) return loadSavedReferenceInfo();
+  if (showCameraImagePanel()) return loadCameraSampleImage();
+  if (cameraForm.elements.use_captured_mean.checked) return loadCapturedMeanInfo();
+  return loadSavedReferenceInfo();
+}
+async function loadCapturedMeanInfo() {
+  const cameraNumber = cameraDialogTarget?.camera_number;
+  if (!cameraNumber) {
+    byId('reference-status').textContent = '保存相机后会按分配的相机编号读取采集均值图';
+    byId('edit-reference-details').hidden = true;
+    return;
+  }
+  const version = cameraDialogVersion;
+  byId('edit-reference-details').hidden = true;
+  byId('edit-reference-preview').hidden = byId('edit-reference-download').hidden = true;
+  try {
+    const info = await api('/api/reference-samples/' + encodeURIComponent(cameraNumber) + '/mean/current');
+    if (version !== cameraDialogVersion || !cameraDialog.open || !cameraForm.elements.use_captured_mean.checked) return;
+    showReferenceInfo(info);
+    const preview = byId('edit-reference-preview'), download = byId('edit-reference-download');
+    preview.href = info.image;
+    download.href = info.image + '?download=true';
+    preview.hidden = download.hidden = false;
+  } catch (error) {
+    if (version !== cameraDialogVersion || !cameraDialog.open || !cameraForm.elements.use_captured_mean.checked) return;
+    byId('reference-status').textContent = '采集均值图不可用 · ' + error.message;
+    byId('edit-reference-details').hidden = true;
+  }
+}
+function updateCameraReferenceSource() {
+  const useMean = cameraForm.elements.use_captured_mean.checked;
+  if (!referenceUploadInProgress) byId('upload-reference').disabled = useMean;
+  if (useMean) loadCapturedMeanInfo();
+  else if (reference) loadSavedReferenceInfo();
+  else setReference('');
+}
+async function loadCameraSampleImage() {
   const select = byId('simulation-source');
   const selected = select.value;
   const version = cameraDialogVersion;
@@ -1677,9 +1728,10 @@ on('camera-parameters-link', 'click', () => {
   navigate('recipe-page');
 });
 async function saveCamera() {
-  if (cameraSaving || byId('upload-reference').disabled) return;
+  if (cameraSaving) return;
   const target = cameraDialogTarget;
   const body = Object.fromEntries(new FormData(cameraForm));
+  body.use_captured_mean = cameraForm.elements.use_captured_mean.checked;
   for (const key of ['fps','exposure_us','gain','area_width','area_height','line_width','line_height','line_rate','station_row','position_x_mm','position_y_mm']) {
     if (key in body) body[key] = Number(body[key]);
   }
@@ -1697,7 +1749,7 @@ async function saveCamera() {
   cameraSaving = submit.disabled = true;
   let saved;
   try {
-    if (reference && body.simulation_source !== 'white_tissue') {
+    if (!body.use_captured_mean && reference && body.simulation_source !== 'white_tissue') {
       const fitted = await fitCameraReference(reference);
       if (!fitted) return;
       body.recipe.reference = fitted.reference;
@@ -1889,6 +1941,7 @@ on('recipe-doc', 'click', () => {
   notice('已填入文档阈值，请点击「保存检测参数」');
 });
 on('simulation-source', 'change', loadCameraImageSource);
+on('use_captured_mean', 'change', updateCameraReferenceSource);
 on('edit-reference-preview', 'click', event => openImagePreview(event.currentTarget.href, '相机参考图'));
 on('camera-sample-preview', 'click', event => openImagePreview(event.currentTarget.href, '模拟样例图'));
 on('upload-reference', 'click', () => {
@@ -1901,13 +1954,17 @@ on('reference-file', 'change', async event => {
   if (!file) return;
   const version = cameraDialogVersion;
   const button = byId('upload-reference');
+  referenceUploadInProgress = true;
   button.disabled = true;
   try {
     await selectEditorReference(file, file.name, version);
   } catch (error) {
     if (version === cameraDialogVersion && cameraDialog.open) cameraDialogNotice(error.message);
   } finally {
-    if (version === cameraDialogVersion) button.disabled = false;
+    referenceUploadInProgress = false;
+    if (version === cameraDialogVersion) {
+      button.disabled = cameraForm.elements.use_captured_mean.checked;
+    }
   }
 });
 async function selectEditorReference(file, filename, version) {

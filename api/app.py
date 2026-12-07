@@ -4,6 +4,8 @@ import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
 from ipaddress import IPv4Address
 import json
 from http.client import HTTPException as HttpProtocolError
@@ -242,6 +244,7 @@ class CameraConfig(BaseModel):
     mvs_demo_slot: int | None = Field(default=None, ge=1, le=8)
     simulation_source: Literal["reference", "white_tissue"] = "reference"
     simulation_sample: str = Field(default=TISSUE_SAMPLE.name, min_length=1, max_length=255)
+    use_captured_mean: bool = False
     area_width: int = Field(default=0, ge=0, le=32768)
     area_height: int = Field(default=0, ge=0, le=32768)
     line_width: int = Field(default=1024, ge=128, le=16384)
@@ -1300,65 +1303,86 @@ def validate_camera(config, *, check_reference=True):
 
 def save_camera(config, camera_id=None, revision=None):
     config.mvs_demo_slot = None
-    with jobs_lock, closing(connect_db()) as db, db:
-        config.recipe = config.recipe.copy(update=detection_thresholds(db).dict())
-        run = runs.get(camera_id)
-        records = db.execute("SELECT * FROM cameras WHERE archived=0").fetchall()
-        current = next((row for row in records if row["id"] == camera_id), None)
-        previous = None
-        if current:
-            previous = CameraConfig.parse_raw(current["config"])
-            if (previous.mvs_demo_slot and config.mode == previous.mode and config.serial == previous.serial
-                    and config.scan_type == previous.scan_type and config.sensor_mode == previous.sensor_mode):
-                config.mvs_demo_slot = previous.mvs_demo_slot
-        active = bool(run and run.is_active())
-        if active:
-            calibration_fields = {"fov_width_mm", "fov_height_mm", "line_pitch_mm", "recipe"}
-            previous_values = previous.dict(exclude=calibration_fields) if previous else None
-            updated_values = config.dict(exclude=calibration_fields)
-            if previous_values is None or previous_values != updated_values:
-                raise HTTPException(409, "采集运行中只能保存 FOV 标定；其他配置请先停止采集")
-        validate_camera(config, check_reference=bool(config.recipe.reference))
-        if config.recipe.reference and not uses_sample_image(config):
-            validate_camera_reference(config, camera_id)
-        for row in records:
-            if row["id"] == camera_id:
-                continue
-            other = json.loads(row["config"])
-            if other["mode"] != config.mode:
-                continue
-            same_serial = config.serial and config.serial == other["serial"]
-            same_ip = config.ip and config.ip == other["ip"]
-            same_binding = ((same_serial or same_ip) if config.mode == "gige"
-                            else (same_serial and config.interface == other["interface"]))
-            if same_binding:
-                raise HTTPException(409, "该相机已绑定到其他配置")
-        if camera_id is None:
-            camera_id = uuid4().hex
-            db.execute("""
-                INSERT INTO cameras(id, config, revision, camera_number)
-                SELECT ?, ?, 1, COALESCE(MAX(camera_number), 0) + 1 FROM cameras
-            """, (camera_id, config.json()))
-        else:
-            if current and config.mode != "virtual_line" and previous.scan_type != config.scan_type:
-                require_layout_scan_compatibility(db, camera_id, config.scan_type)
-            layout = load_layout(db)
-            if layout and camera_id in layout["cameras"]:
-                camera_group(camera_id, layout, config)
-                role = next(row["sensor_mode"] for row in layout["rows"] if camera_id in row["cameras"])
-                if (config.mode == "virtual_line" or config.sensor_mode not in ("auto", role)
-                        or (role == "color" and config.pixel_format == "Mono8")):
-                    raise HTTPException(409, "此相机正在已选用布局中，请先取消选用布局")
-            cursor = db.execute("""UPDATE cameras SET config=?, revision=revision+1,
-                                enabled=CASE WHEN json_extract(config, '$.mode') <> ? THEN 0 ELSE enabled END
-                                WHERE id=? AND revision=? AND archived=0""",
-                                (config.json(), config.mode, camera_id, revision))
-            if cursor.rowcount == 0:
-                raise HTTPException(409, "相机不存在或配置版本已更新，请刷新页面")
-        saved = public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
-        if active:
-            saved["fov_pending_restart"] = True
+    selected_mean_target = None
+    try:
+        with jobs_lock, closing(connect_db()) as db, db:
+            config.recipe = config.recipe.copy(update=detection_thresholds(db).dict())
+            run = runs.get(camera_id)
+            records = db.execute("SELECT * FROM cameras WHERE archived=0").fetchall()
+            current = next((row for row in records if row["id"] == camera_id), None)
+            previous = None
+            if current:
+                previous = CameraConfig.parse_raw(current["config"])
+                if (previous.mvs_demo_slot and config.mode == previous.mode and config.serial == previous.serial
+                        and config.scan_type == previous.scan_type and config.sensor_mode == previous.sensor_mode):
+                    config.mvs_demo_slot = previous.mvs_demo_slot
+            if config.use_captured_mean:
+                camera_number = current["camera_number"] if current else db.execute(
+                    "SELECT COALESCE(MAX(camera_number), 0) + 1 FROM cameras").fetchone()[0]
+                mean_path = reference_sample_directory(camera_number) / "mean" / "current.png"
+                if mean_path.is_symlink() or not mean_path.is_file():
+                    raise HTTPException(422, f"相机 {camera_number} 没有可用的采集均值图，请先采集样图并执行均值处理")
+                info = reference_image_info(mean_path)
+                validate_camera_reference_info(config, camera_id, info)
+                reference = uuid4().hex
+                selected_mean_target = DATA / "references" / reference
+                os.link(mean_path, selected_mean_target)
+                db.execute("INSERT INTO reference_files VALUES(?,?)",
+                           (reference, reference_filename(f"camera-{camera_number}-mean.png")))
+                config.recipe.reference = reference
+            active = bool(run and run.is_active())
+            if active:
+                calibration_fields = {"fov_width_mm", "fov_height_mm", "line_pitch_mm", "recipe"}
+                previous_values = previous.dict(exclude=calibration_fields) if previous else None
+                updated_values = config.dict(exclude=calibration_fields)
+                if previous_values is None or previous_values != updated_values:
+                    raise HTTPException(409, "采集运行中只能保存 FOV 标定；其他配置请先停止采集")
+            validate_camera(config, check_reference=bool(config.recipe.reference))
+            if config.recipe.reference and not uses_sample_image(config):
+                validate_camera_reference(config, camera_id)
+            for row in records:
+                if row["id"] == camera_id:
+                    continue
+                other = json.loads(row["config"])
+                if other["mode"] != config.mode:
+                    continue
+                same_serial = config.serial and config.serial == other["serial"]
+                same_ip = config.ip and config.ip == other["ip"]
+                same_binding = ((same_serial or same_ip) if config.mode == "gige"
+                                else (same_serial and config.interface == other["interface"]))
+                if same_binding:
+                    raise HTTPException(409, "该相机已绑定到其他配置")
+            if camera_id is None:
+                camera_id = uuid4().hex
+                db.execute("""
+                    INSERT INTO cameras(id, config, revision, camera_number)
+                    SELECT ?, ?, 1, COALESCE(MAX(camera_number), 0) + 1 FROM cameras
+                """, (camera_id, config.json()))
+            else:
+                if current and config.mode != "virtual_line" and previous.scan_type != config.scan_type:
+                    require_layout_scan_compatibility(db, camera_id, config.scan_type)
+                layout = load_layout(db)
+                if layout and camera_id in layout["cameras"]:
+                    camera_group(camera_id, layout, config)
+                    role = next(row["sensor_mode"] for row in layout["rows"] if camera_id in row["cameras"])
+                    if (config.mode == "virtual_line" or config.sensor_mode not in ("auto", role)
+                            or (role == "color" and config.pixel_format == "Mono8")):
+                        raise HTTPException(409, "此相机正在已选用布局中，请先取消选用布局")
+                cursor = db.execute("""UPDATE cameras SET config=?, revision=revision+1,
+                                    enabled=CASE WHEN json_extract(config, '$.mode') <> ? THEN 0 ELSE enabled END
+                                    WHERE id=? AND revision=? AND archived=0""",
+                                    (config.json(), config.mode, camera_id, revision))
+                if cursor.rowcount == 0:
+                    raise HTTPException(409, "相机不存在或配置版本已更新，请刷新页面")
+            saved = public_camera(db.execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone())
+            if active:
+                saved["fov_pending_restart"] = True
+        selected_mean_target = None
         return saved
+    except BaseException:
+        if selected_mean_target:
+            selected_mean_target.unlink(missing_ok=True)
+        raise
 
 
 @app.post("/api/cameras", status_code=201)
@@ -2490,7 +2514,24 @@ def reference_image_info(path):
     info = reference_image_command(["validate-reference", str(path)], 15)
     if not all(key in info for key in ("width", "height", "bits", "channels")):
         raise HTTPException(409, "当前采集进程版本不支持参考图尺寸和格式检查，请更新后重试")
+    info["sha256"] = file_sha256(path)
     return info
+
+
+@lru_cache(maxsize=4096)
+def cached_file_sha256(path, mtime_ns, ctime_ns, size, inode):
+    digest = hashlib.sha256()
+    with open(path, "rb") as image:
+        for block in iter(lambda: image.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def file_sha256(path):
+    path = Path(path)
+    metadata = path.stat()
+    return cached_file_sha256(str(path.resolve()), metadata.st_mtime_ns, metadata.st_ctime_ns,
+                              metadata.st_size, metadata.st_ino)
 
 
 def reference_image_command(args, timeout):
@@ -2520,6 +2561,10 @@ def reference_image_command(args, timeout):
 
 def validate_camera_reference(config, camera_id):
     info = reference_image_info(saved_reference_path(config.recipe.reference))
+    validate_camera_reference_info(config, camera_id, info)
+
+
+def validate_camera_reference_info(config, camera_id, info):
     width, height = ((config.line_width, config.line_height) if config.scan_type == "line"
                      else (config.area_width, config.area_height))
     run = runs.get(camera_id)
@@ -2566,8 +2611,19 @@ def list_reference_samples(camera_number: int):
         relative = path.relative_to(directory).as_posix()
         images.append({"name": path.name, "path": relative,
                        "current": path.name == "current.png" and path.parent.name == "mean",
+                       "sha256": file_sha256(path),
                        "image": f"/api/reference-samples/{camera_number}/image/{quote(relative, safe='/')}"})
     return {"images": images}
+
+
+@app.get("/api/reference-samples/{camera_number}/mean/current")
+def current_reference_sample_mean(camera_number: int):
+    require_reference_sample_camera(camera_number)
+    path = reference_sample_directory(camera_number) / "mean" / "current.png"
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404, "此相机没有未归档的采集均值图")
+    return {**reference_image_info(path), "name": path.name, "path": str(path),
+            "image": f"/api/reference-samples/{camera_number}/image/mean/current.png"}
 
 
 @app.get("/api/reference-samples/{camera_number}/image/{relative_path:path}")
@@ -2676,7 +2732,8 @@ def adapt_reference_image(reference: str, settings: ReferenceAdaptation):
         except BaseException:
             target.unlink(missing_ok=True)
             raise
-    return {"reference": adapted, "original_name": original_name, "path": str(target), **result}
+    return {"reference": adapted, "original_name": original_name, "path": str(target),
+            "sha256": file_sha256(target), **result}
 
 
 @app.post("/api/replay")
