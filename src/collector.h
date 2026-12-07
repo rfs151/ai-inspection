@@ -8,9 +8,15 @@
 #include <string>
 #include <vector>
 
+namespace cv { class Mat; }
+
 struct DetectionOptions {
-    std::optional<bool> cpu_fast_blackhat, fast_blackhat, batch_ccl, profile, profile_ccl;
+    std::optional<bool> cpu_fast_blackhat, fast_blackhat, batch_ccl, batch_component_masks;
+    std::optional<bool> gpu_evidence_crop, gpu_geometry, profile, profile_ccl;
     std::optional<bool> warmup;
+    std::optional<int> max_evidence_images;
+    std::optional<bool> save_full_frame_on_evidence_limit;
+    std::optional<bool> skip_on_fallback;
 };
 
 struct PipelineLimits {
@@ -32,6 +38,7 @@ struct EngineContext {
     std::function<void(const std::string&)> emit;
     std::function<bool(std::string&, bool)> take_command;
     std::function<DefectInjection()> take_injection;
+    std::function<void(const cv::Mat&)> save_reference_sample;
     const std::atomic_bool* cancelled = nullptr;
     int cuda = -1;
     DetectionOptions options;

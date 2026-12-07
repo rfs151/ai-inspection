@@ -13,6 +13,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,6 +30,8 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include <opencv2/imgcodecs.hpp>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -340,6 +343,8 @@ struct Job {
     int width = 0, height = 0;
     double actual_fps = -1, actual_detect = -1, actual_output = -1;
     std::string backend;
+    std::string reference_capture_directory;
+    int reference_capture_limit = 0, reference_capture_saved = 0;
     std::thread thread;
 };
 
@@ -439,6 +444,16 @@ public:
             if (selected != job.injection.mode) job.pending_injections.clear();
             job.injection = settings;
             job.pending_injections.insert(job.pending_injections.end(), queued.begin(), queued.end());
+        } else if (action == "reference_capture") {
+            std::lock_guard guard(job.mutex);
+            if (job.cancelled || job.state != "capturing") throw RpcError(409, "相机当前没有在采集");
+            const auto count = number(get(command, "count"));
+            const auto directory = text(get(command, "directory"));
+            if (count < 1 || count > 500 || count != int(count) || directory.empty())
+                throw RpcError(422, "样图数量或目录无效");
+            job.reference_capture_directory = directory;
+            job.reference_capture_limit = int(count);
+            job.reference_capture_saved = 0;
         } else if (action == "trigger" || action == "threads") {
             std::lock_guard guard(job.mutex);
             if (job.cancelled) throw RpcError(409, "采集正在停止");
@@ -515,6 +530,8 @@ private:
         put(state.get(), "db_pending", num(job.pending));
         put(state.get(), "warmup", copy(job.warmup.get()));
         put(state.get(), "line_rate_sdk", copy(job.line_rate_sdk.get()));
+        put(state.get(), "reference_capture_limit", num(job.reference_capture_limit));
+        put(state.get(), "reference_capture_saved", num(job.reference_capture_saved));
         if (job.supports_injection) {
             auto injection = object();
             put(injection.get(), "mode", str(job.injection.mode == InjectionMode::manual ? "manual" :
@@ -715,6 +732,18 @@ private:
                     }
                     return injection;
                 };
+                context.save_reference_sample = [job](const cv::Mat& image) {
+                    std::lock_guard lock(job->mutex);
+                    if (job->reference_capture_saved >= job->reference_capture_limit ||
+                        job->reference_capture_limit <= 0) return;
+                    const auto index = job->reference_capture_saved + 1;
+                    std::ostringstream filename;
+                    filename << "frame-" << std::setw(4) << std::setfill('0') << index << ".png";
+                    const auto path = fs::path(job->reference_capture_directory) / filename.str();
+                    if (!cv::imwrite(path.string(), image, {cv::IMWRITE_PNG_COMPRESSION, 1}))
+                        throw std::runtime_error("无法保存参考样图 " + path.string());
+                    ++job->reference_capture_saved;
+                };
                 context.take_command = [job](std::string& command, bool blocking) {
                     std::unique_lock lock(job->mutex);
                     auto ready = [&] { return job->cancelled || !job->commands.empty(); };
@@ -838,8 +867,15 @@ private:
             if (cJSON_IsFalse(value)) return false;
             return std::nullopt;
         };
+        const auto integer = [options](const char* name) -> std::optional<int> {
+            const auto* value = get(options, name);
+            if (cJSON_IsNumber(value)) return static_cast<int>(cJSON_GetNumberValue(value));
+            return std::nullopt;
+        };
         return {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("batch_ccl"),
-                flag("profile"), flag("profile_ccl"), flag("warmup")};
+                flag("batch_component_masks"), flag("gpu_evidence_crop"), flag("gpu_geometry"),
+                flag("profile"), flag("profile_ccl"), flag("warmup"), integer("max_evidence_images"),
+                flag("save_full_frame_on_evidence_limit"), flag("skip_on_fallback")};
     }
 
     Json execute(const cJSON* command) {
@@ -847,7 +883,8 @@ private:
         const auto& name = args[1];
         if (name != "opencv-info" && name != "discover" && name != "validate-reference" &&
             name != "replay" && name != "crop-evidence" && name != "capture-reference" &&
-            name != "adapt-reference" && name != "trial-replay") throw RpcError(422, "不支持该引擎命令");
+            name != "adapt-reference" && name != "mean-reference-samples" &&
+            name != "trial-replay") throw RpcError(422, "不支持该引擎命令");
         std::string payload;
         EngineContext context;
         if (name == "trial-replay") {

@@ -62,6 +62,11 @@ public:
     void finish_label_batch();
     std::vector<MaskComponent> read_labels(CudaPhase phase, bool deferred) const;
     cv::Mat component_mask(const MaskComponent& component, CudaPhase phase, bool deferred) const;
+    bool component_masks(const std::vector<MaskComponent>& components, CudaPhase phase, bool deferred,
+                         std::vector<cv::Mat>& masks);
+    bool component_points(const std::vector<MaskComponent>& components, CudaPhase phase, bool deferred,
+                         std::vector<std::vector<cv::Point>>& points);
+    void crop_evidence(const std::vector<cv::Rect>& regions, std::vector<cv::Mat>& crops);
 
 private:
     const cv::cuda::GpuMat& static_mask(const cv::Mat& mask);
@@ -96,10 +101,16 @@ private:
     mutable cv::cuda::Stream stream_{cudaStreamNonBlocking};
     cv::cuda::HostMem host_input_, host_reference_, host_roi_, host_observed_;
     mutable cv::cuda::HostMem host_labels_;
+    cv::cuda::HostMem host_component_regions_, host_component_masks_;
+    cv::cuda::HostMem host_component_point_regions_, host_component_point_counts_, host_component_points_;
+    cv::cuda::HostMem evidence_crop_regions_, evidence_crops_;
     cv::cuda::GpuMat last_pixel_, uncertain_;
     cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, color_, reference_, delta_;
     cv::cuda::GpuMat blackhat_dilated_;
     cv::cuda::GpuMat slots_, summaries_, count_;
+    cv::cuda::GpuMat component_regions_, component_masks_;
+    cv::cuda::GpuMat component_point_regions_, component_point_counts_, component_points_;
+    cv::cuda::GpuMat evidence_crop_regions_gpu_, evidence_crop_output_;
     std::array<LabelOutput, 3> label_outputs_;
     cv::Mat reference_image_, roi_image_;
     struct DarkFilters {

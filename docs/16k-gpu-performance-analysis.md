@@ -4,7 +4,7 @@
 
 本文分析用户提供的一组 16K 黑白相机检测计时。采集组 3 的返回配置显示：`detection_backend=gpu`、`fast_blackhat=true`、`batch_ccl=true`、`profile=true`、`profile_ccl=true`、`warmup=true`，检测线程和写盘线程均为 1。CPU 回退快速黑帽也启用，但它只影响实际回退到 CPU 的帧。
 
-当前可见的 `collection_settings.fast_blackhat=true` 是采集组配置，表示 CUDA 快速黑帽已打开。源代码只对 7×7 或 21×21 核使用专用 CUDA kernel，且逐帧结果仅在实际使用时输出 `fast_blackhat=true`。建议同时核对该逐帧字段，以排除实际帧回退到 CPU 或未走匹配核尺寸路径的情况。
+当前可见的 `collection_settings.fast_blackhat=true` 是采集组配置，表示 CUDA 快速黑帽已打开。专用 CUDA kernel 支持 7×7、11×11、15×15 和 21×21 核，逐帧结果仅在实际使用时输出 `fast_blackhat=true`。建议同时核对该逐帧字段，以排除实际帧回退到 CPU 或未走匹配核尺寸路径的情况。
 
 ## 提供的性能数据
 
@@ -33,7 +33,7 @@
 
 ## 瓶颈分析
 
-毛发核默认半径为 10，即 21×21 椭圆结构元素。启用 CUDA 快速黑帽且核尺寸为 21 时，代码走 `fast_blackhat_mask<10, 5>`，执行膨胀和腐蚀两个 CUDA kernel。该路径使用分块共享内存和椭圆行跨度，避免通用 OpenCV 形态学滤波的开销。
+毛发核默认半径为 10，即 21×21 椭圆结构元素。启用 CUDA 快速黑帽且核尺寸为 21 时，代码走 `fast_blackhat_mask<10, 5>`，执行膨胀和腐蚀两个 CUDA kernel。专用路径另支持半径 3、5、7（核尺寸 7、11、15）。该路径使用分块共享内存和椭圆行跨度，避免通用 OpenCV 形态学滤波的开销。
 
 采集组配置中的 `fast_blackhat=true` 表明已请求该专用路径。若对应帧也包含逐帧结果标记 `fast_blackhat=true`，则约 20.5 ms 是专用 CUDA kernel 路径的计时，而不是 `cv::cuda::createMorphologyFilter()` 路径。此时不应把优化方向放在重复创建 OpenCV filter 上。filter 本身按检测线程缓存，核尺寸不变时复用。
 
@@ -43,7 +43,7 @@
 
 ### 1. 先确认逐帧实际路径
 
-从 `/api/results/page` 的具体检测记录中查看顶层 `fast_blackhat` 和 `detection_backend` 字段，并确认相机对应的 `hair_kernel_radius`。若 `fast_blackhat` 字段缺失，检查该帧是否 CUDA 回退、是否实际检测毛发，以及对应核尺寸是否为 7 或 21。
+从 `/api/results/page` 的具体检测记录中查看顶层 `fast_blackhat` 和 `detection_backend` 字段，并确认相机对应的 `hair_kernel_radius`。若 `fast_blackhat` 字段缺失，检查该帧是否 CUDA 回退、是否实际检测毛发，以及对应核尺寸是否为 7、11、15 或 21。
 
 ### 2. 做单变量 A/B 对照
 
@@ -67,6 +67,6 @@
 
 ## 代码位置
 
-- `src/cuda_detection.cu`：快速黑帽开关、21×21 专用 CUDA kernel、CUDA 形态学 filter 缓存。
+- `src/cuda_detection.cu`：快速黑帽开关、7×7/11×11/15×15/21×21 专用 CUDA kernel、CUDA 形态学 filter 缓存。
 - `src/engine.cpp`：逐帧 `fast_blackhat` 标记和检测时间记录。
 - `web/index.html`：分段计时显示名称和采集配置选项。

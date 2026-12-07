@@ -157,6 +157,43 @@ static void adapt_reference(const char* original, const char* output, int width,
     reference_info(adapted, output);
 }
 
+static void mean_reference_samples(const fs::path& directory, const fs::path& output) {
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::recursive_directory_iterator(directory)) {
+        const auto filename = entry.path().filename().string();
+        if (!entry.is_regular_file() || entry.path().parent_path().filename() == "mean" ||
+            (!filename.empty() && filename.front() == '#')) continue;
+        const auto extension = entry.path().extension().string();
+        if (extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".bmp" ||
+            extension == ".tif" || extension == ".tiff" || extension == ".pgm" || extension == ".ppm")
+            files.push_back(entry.path());
+    }
+    if (files.empty()) throw std::runtime_error("没有可用于均值处理的参考样图");
+    std::sort(files.begin(), files.end());
+    cv::Mat sum;
+    cv::Size size;
+    int type = -1;
+    for (const auto& path : files) {
+        const auto image = cv::imread(path.string(), cv::IMREAD_UNCHANGED);
+        if (image.empty() || image.depth() != CV_8U) throw std::runtime_error("参考样图须为可解码的 8 位图像");
+        if (sum.empty()) {
+            size = image.size();
+            type = image.type();
+            sum = cv::Mat::zeros(size, CV_MAKETYPE(CV_64F, image.channels()));
+        } else if (image.size() != size || image.type() != type) {
+            throw std::runtime_error("所有参考样图必须具有相同的尺寸和色彩格式");
+        }
+        cv::Mat converted;
+        image.convertTo(converted, sum.type());
+        sum += converted;
+    }
+    cv::Mat mean;
+    sum.convertTo(mean, type, 1.0 / files.size());
+    if (!cv::imwrite(output.string(), mean, {cv::IMWRITE_PNG_COMPRESSION, 1}))
+        throw std::runtime_error("无法写入均值参考图");
+    reference_info(mean, output.string().c_str());
+}
+
 static cv::Mat silhouette(const cv::Mat& image) {
     cv::Mat mask;
     cv::threshold(image, mask, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
@@ -245,18 +282,23 @@ struct LocalImage {
     cv::Rect region;
 };
 
-static LocalImage crop_defect(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
+static cv::Rect defect_crop_region(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
     const cv::Rect defect = box & cv::Rect(0, 0, image.cols, image.rows);
     if (image.empty() || defect.empty()) throw std::runtime_error("Invalid defect region");
     auto dimension = [&](int extent, int defect_size, double fov_mm) {
-        if (!fov.valid()) return std::min(extent, std::max(256, defect_size + 24));
-        return cvRound(std::clamp(extent * 50.0 / fov_mm, 1.0, double(extent)));
+        const int expanded = cvCeil(defect_size * 1.5);
+        const int minimum_mm = fov.valid() ? cvCeil(extent * 10.0 / fov_mm) : 0;
+        return std::min(extent, std::max({defect_size, expanded, minimum_mm}));
     };
     const int width = dimension(image.cols, defect.width, fov.width);
     const int height = dimension(image.rows, defect.height, fov.height);
     const cv::Rect region(
         std::clamp(defect.x + defect.width / 2 - width / 2, 0, image.cols - width),
         std::clamp(defect.y + defect.height / 2 - height / 2, 0, image.rows - height), width, height);
+    return region;
+}
+
+static cv::Mat crop_defect_pixels(const cv::Mat& image, const cv::Rect& region) {
     cv::Mat crop = image(region);
     const int longest = std::max(crop.cols, crop.rows);
     if (longest > 768) {
@@ -266,7 +308,12 @@ static LocalImage crop_defect(const cv::Mat& image, const cv::Rect& box, Fov fov
                                    std::max(1, cvRound(crop.rows * scale))}, 0, 0, cv::INTER_AREA);
         crop = reduced;
     }
-    return {crop, region};
+    return crop;
+}
+
+static LocalImage crop_defect(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
+    const auto region = defect_crop_region(image, box, fov);
+    return {crop_defect_pixels(image, region), region};
 }
 
 struct Defect {
@@ -279,6 +326,27 @@ struct Defect {
     std::string filename;
     double measure_mm = 0, delta_e = 0;
 };
+
+static cv::Mat render_full_frame_result(const cv::Mat& image, const std::vector<Defect>& defects) {
+    constexpr int max_dimension = 4096;
+    const double scale = std::min(1.0, double(max_dimension) / std::max(image.cols, image.rows));
+    cv::Mat reduced;
+    if (scale < 1) cv::resize(image, reduced, {}, scale, scale, cv::INTER_AREA);
+    else reduced = image;
+
+    cv::Mat marked;
+    if (reduced.channels() == 1) cv::cvtColor(reduced, marked, cv::COLOR_GRAY2BGR);
+    else if (reduced.channels() == 4) cv::cvtColor(reduced, marked, cv::COLOR_BGRA2BGR);
+    else marked = reduced.clone();
+
+    for (const auto& defect : defects) {
+        const cv::Rect box(cvRound(defect.box.x * scale), cvRound(defect.box.y * scale),
+                           std::max(1, cvRound(defect.box.width * scale)),
+                           std::max(1, cvRound(defect.box.height * scale)));
+        cv::rectangle(marked, box, cv::Scalar(35, 35, 235), 2);
+    }
+    return marked;
+}
 
 struct DetectionTiming {
     CudaTimings cuda{};
@@ -335,6 +403,7 @@ struct Inspection {
     std::optional<SampleEvidence> sample_evidence;
     std::vector<Defect> defects;
     bool detect_error = false;
+    bool gpu_fallback_skipped = false;
     bool used_cuda = false;
     bool used_fast_blackhat = false;
     bool used_fast_cpu_blackhat = false;
@@ -343,6 +412,9 @@ struct Inspection {
     int spot_kernel_size = 0;
     bool evidence_error = false;
     size_t evidence_omitted = 0;
+    bool evidence_limit_exceeded = false;
+    cv::Mat full_frame_result;
+    std::string full_frame_filename;
 };
 
 static int cuda_device_count() {
@@ -419,6 +491,33 @@ static std::vector<MaskComponent> cpu_components(const cv::Mat& mask, cv::Mat& l
     return components;
 }
 
+static int default_max_evidence_images() {
+    static const int value = [] {
+        const char* text = std::getenv("INSPECTION_MAX_EVIDENCE_IMAGES");
+        if (!text) return 10;
+        char* end = nullptr;
+        const long parsed = std::strtol(text, &end, 10);
+        return end != text && *end == '\0' ? static_cast<int>(std::clamp(parsed, 1L, 1000L)) : 10;
+    }();
+    return value;
+}
+
+static bool default_save_full_frame_on_evidence_limit() {
+    static const bool value = [] {
+        const char* text = std::getenv("INSPECTION_SAVE_FULL_FRAME_ON_EVIDENCE_LIMIT");
+        return text && std::string(text) == "1";
+    }();
+    return value;
+}
+
+static bool default_skip_on_gpu_fallback() {
+    static const bool value = [] {
+        const char* text = std::getenv("INSPECTION_SKIP_ON_GPU_FALLBACK");
+        return text && std::string(text) == "1";
+    }();
+    return value;
+}
+
 static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe& recipe,
                           const cv::Mat& tissue_roi, CudaDetection* gpu) {
     if (image.empty() || image.depth() != CV_8U)
@@ -433,6 +532,14 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         throw std::runtime_error("Physical thresholds require calibrated FOV width and height");
     const double x_mm = calibrated ? result.fov.width / image.cols : 0;
     const double y_mm = calibrated ? result.fov.height / image.rows : 0;
+    const size_t max_evidence_images = static_cast<size_t>(engine_context
+        ? engine_context->options.max_evidence_images.value_or(default_max_evidence_images())
+        : default_max_evidence_images());
+    const bool save_full_frame_on_limit = engine_context
+        ? engine_context->options.save_full_frame_on_evidence_limit.value_or(default_save_full_frame_on_evidence_limit())
+        : default_save_full_frame_on_evidence_limit();
+    const bool gpu_evidence_crop = gpu && engine_context && engine_context->options.gpu_evidence_crop.value_or(false);
+    const bool gpu_geometry = gpu && engine_context && engine_context->options.gpu_geometry.value_or(false);
     if (recipe.has('d') && !recipe.transmitted && recipe.reference_mask.size() != image.size())
         throw std::runtime_error("Damage reference size differs from image size");
     auto* timing = result.timing ? &*result.timing : nullptr;
@@ -482,9 +589,16 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         const char* value = std::getenv("INSPECTION_BATCH_CCL");
         return value && std::string(value) == "1";
     }();
+    static const bool batch_component_masks_enabled = [] {
+        const char* value = std::getenv("INSPECTION_BATCH_COMPONENT_MASKS");
+        return value && std::string(value) == "1";
+    }();
     // Reference paths can submit additional pinned uploads between labels.
     // Keep their original synchronization until those buffers are batched too.
     const bool use_batch = engine_context ? engine_context->options.batch_ccl.value_or(batch_enabled) : batch_enabled;
+    const bool use_batch_component_masks = engine_context
+        ? engine_context->options.batch_component_masks.value_or(batch_component_masks_enabled)
+        : batch_component_masks_enabled;
     const bool batch = use_batch && gpu && dark_count + damage > 1 &&
                        search_area.empty() && !recipe.has('s') && (!damage || recipe.transmitted);
     if (batch) {
@@ -499,18 +613,34 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
 #endif
     constexpr size_t crop_budget = 16 * 1024 * 1024;
     size_t crop_bytes = 0;
+    size_t evidence_images = 0;
+    std::vector<size_t> pending_gpu_crops;
     auto record = [&](const char* kind, cv::Rect box, int area, double length, double width,
                       double measured_mm = 0, double delta = 0) {
         const DetectionTimer timer(timing ? &timing->host_evidence_crop : nullptr);
-        const auto local = crop_defect(image, box, result.fov);
-        Defect defect{kind, box, area, length, width, {}, local.region, {}, measured_mm, delta};
-        const auto& crop = local.pixels;
-        const size_t bytes = crop.total() * crop.elemSize();
-        if (bytes <= crop_budget - crop_bytes) {
-            defect.crop = crop.clone();
-            crop_bytes += bytes;
-        } else {
+        const auto region = defect_crop_region(image, box, result.fov);
+        Defect defect{kind, box, area, length, width, {}, region, {}, measured_mm, delta};
+        if (evidence_images >= max_evidence_images) {
             ++result.evidence_omitted;
+            result.evidence_limit_exceeded = true;
+        } else {
+            const int longest = std::max(region.width, region.height);
+            const double scale = longest > 768 ? 768.0 / longest : 1.0;
+            const size_t output_width = std::max(1, cvRound(region.width * scale));
+            const size_t output_height = std::max(1, cvRound(region.height * scale));
+            const size_t bytes = output_width * output_height * image.elemSize();
+            if (bytes <= crop_budget - crop_bytes) {
+                if (gpu_evidence_crop) {
+                    pending_gpu_crops.push_back(result.defects.size());
+                } else {
+                    const auto crop = crop_defect_pixels(image, region);
+                    defect.crop = crop.clone();
+                }
+                crop_bytes += bytes;
+                ++evidence_images;
+            } else {
+                ++result.evidence_omitted;
+            }
         }
         result.defects.push_back(std::move(defect));
     };
@@ -539,6 +669,37 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, spot_blackhat_kernel(2 * recipe.dark_close_radius + 1));
             components = cpu_components(mask, labels);
         }
+
+        std::vector<MaskComponent> geometry_components;
+        for (size_t component_index = 0; component_index < components.size(); ++component_index) {
+            const auto& component = components[component_index];
+            const double diameter = 2 * std::sqrt(component.area * x_mm * y_mm / CV_PI);
+            const bool spot_candidate = spots &&
+                (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : component.area >= recipe.min_area);
+            const double max_length = std::hypot(component.box.width - 1, component.box.height - 1) + 2;
+            const bool hair_candidate = hairs && max_length >= recipe.hair_min_aspect &&
+                (recipe.hair_mm > 0 || max_length >= recipe.hair_length);
+            if (spot_candidate || hair_candidate) {
+                geometry_components.push_back(component);
+            }
+        }
+        std::vector<cv::Mat> batched_component_masks;
+        bool component_masks_batched = false;
+        std::vector<std::vector<cv::Point>> batched_component_points;
+        bool component_points_batched = false;
+#ifdef WITH_OPENCV_CUDA
+        if (gpu && gpu_geometry && !geometry_components.empty()) {
+            const DetectionTimer timer(timing ? &timing->host_component_readback : nullptr);
+            component_points_batched = gpu->component_points(geometry_components, pass.phase, batch,
+                                                             batched_component_points);
+        }
+        if (gpu && !component_points_batched && use_batch_component_masks && !geometry_components.empty()) {
+            const DetectionTimer timer(timing ? &timing->host_component_readback : nullptr);
+            component_masks_batched = gpu->component_masks(geometry_components, pass.phase, batch,
+                                                           batched_component_masks);
+        }
+#endif
+        size_t geometry_index = 0;
         for (const auto& component : components) {
             const auto& box = component.box;
             const int area = component.area;
@@ -553,16 +714,23 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             if (!spot_candidate && !hair_candidate) continue;
             std::vector<cv::Point> points;
             cv::Mat component_pixels;
+            if (component_points_batched) {
+                points = std::move(batched_component_points[geometry_index]);
+            }
 #ifdef WITH_OPENCV_CUDA
-            if (gpu) {
-                const DetectionTimer timer(timing ? &timing->host_component_readback : nullptr);
-                component_pixels = gpu->component_mask(component, pass.phase, batch);
+            if (gpu && !component_points_batched) {
+                if (component_masks_batched) component_pixels = batched_component_masks[geometry_index];
+                else {
+                    const DetectionTimer timer(timing ? &timing->host_component_readback : nullptr);
+                    component_pixels = gpu->component_mask(component, pass.phase, batch);
+                }
             }
             else
 #endif
-                component_pixels = labels(box) == component.label;
+            if (!gpu && !component_points_batched) component_pixels = labels(box) == component.label;
+            ++geometry_index;
             const DetectionTimer timer(timing ? &timing->host_geometry : nullptr);
-            cv::findNonZero(component_pixels, points);
+            if (!component_points_batched) cv::findNonZero(component_pixels, points);
             const auto rect = cv::minAreaRect(points);
             const double length = std::max(rect.size.width, rect.size.height) + 1;
             const double width = std::min(rect.size.width, rect.size.height) + 1;
@@ -646,6 +814,24 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                    std::min(box.width, box.height), area_mm2, maximum);
         }
     }
+#ifdef WITH_OPENCV_CUDA
+    if (gpu && !pending_gpu_crops.empty()) {
+        std::vector<cv::Rect> regions;
+        regions.reserve(pending_gpu_crops.size());
+        for (const auto index : pending_gpu_crops) regions.push_back(result.defects[index].region);
+        std::vector<cv::Mat> crops;
+        const DetectionTimer timer(timing ? &timing->host_evidence_crop : nullptr);
+        gpu->crop_evidence(regions, crops);
+        for (size_t i = 0; i < pending_gpu_crops.size(); ++i) {
+            auto& defect = result.defects[pending_gpu_crops[i]];
+            defect.crop = std::move(crops[i]);
+        }
+    }
+#endif
+    if (result.evidence_limit_exceeded && save_full_frame_on_limit) {
+        const DetectionTimer timer(timing ? &timing->host_evidence_crop : nullptr);
+        result.full_frame_result = render_full_frame_result(image, result.defects);
+    }
 }
 
 static void inspect(Inspection& result, const cv::Mat& image, const Recipe& recipe,
@@ -655,6 +841,10 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
     result.used_fast_blackhat = false;
     result.used_fast_cpu_blackhat = false;
     result.used_batched_ccl = false;
+    result.gpu_fallback_skipped = false;
+    result.evidence_limit_exceeded = false;
+    result.full_frame_result.release();
+    result.full_frame_filename.clear();
     result.cuda_fallback = nullptr;
     static const bool default_profile = [] {
         const char* value = std::getenv("INSPECTION_PROFILE");
@@ -711,9 +901,22 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
 #else
     if (cuda_requested()) result.cuda_fallback = "not_built";
 #endif
-    if (!result.used_cuda && (!warmup || !cuda_requested())) {
+    const bool skip_on_fallback = engine_context
+        ? engine_context->options.skip_on_fallback.value_or(default_skip_on_gpu_fallback())
+        : default_skip_on_gpu_fallback();
+    if (!result.used_cuda && !warmup && cuda_requested() && result.cuda_fallback && skip_on_fallback) {
         result.defects.clear();
         result.evidence_omitted = 0;
+        result.evidence_limit_exceeded = false;
+        result.full_frame_result.release();
+        result.used_batched_ccl = false;
+        result.gpu_fallback_skipped = true;
+        result.detect_error = true;
+    } else if (!result.used_cuda && (!warmup || !cuda_requested())) {
+        result.defects.clear();
+        result.evidence_omitted = 0;
+        result.evidence_limit_exceeded = false;
+        result.full_frame_result.release();
         inspect_frame(result, image, recipe, tissue_roi, nullptr);
     }
     result.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -760,6 +963,9 @@ static void write_inspection(Inspection& result, const fs::path& output) {
         cv::rectangle(marked, box, cv::Scalar(35, 35, 235), 2);
         defect.filename = write(marked, stem);
     }
+    if (!result.full_frame_result.empty())
+        result.full_frame_filename = write(result.full_frame_result,
+                                           std::to_string(result.index) + "-full-frame");
 }
 
 static void publish_inspection(const Inspection& result) {
@@ -794,7 +1000,8 @@ static void publish_inspection(const Inspection& result) {
         }
         json << ']';
     }
-    json << ",\"detection_backend\":\"" << (result.used_cuda ? "gpu" : "cpu") << '"';
+    const char* backend = result.gpu_fallback_skipped ? "gpu_skipped" : result.used_cuda ? "gpu" : "cpu";
+    json << ",\"detection_backend\":\"" << backend << '"';
     if (result.used_fast_blackhat) json << ",\"fast_blackhat\":true";
     if (result.used_fast_cpu_blackhat) json << ",\"fast_cpu_blackhat\":true";
     if (result.used_cuda && result.used_batched_ccl) json << ",\"batched_ccl\":true";
@@ -826,9 +1033,14 @@ static void publish_inspection(const Inspection& result) {
         }
         json << '}';
     }
-    if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
+    if (result.gpu_fallback_skipped)
+        json << ",\"reason\":\"gpu_fallback_skipped\",\"gpu_fallback_skipped\":true,\"alert\":\"GPU 回退后跳过当前帧，当前帧未检\"";
+    else if (result.detect_error) json << ",\"reason\":\"detection_failed\"";
     if (result.evidence_error) json << ",\"evidence_error\":true";
     if (result.evidence_omitted) json << ",\"evidence_omitted\":" << result.evidence_omitted;
+    if (result.evidence_limit_exceeded) json << ",\"evidence_limit_exceeded\":true";
+    if (!result.full_frame_filename.empty())
+        json << ",\"full_frame_image\":\"" << result.full_frame_filename << '"';
     json << ",\"defects\":[";
     for (size_t i = 0; i < result.defects.size(); ++i) {
         const auto& d = result.defects[i];
@@ -867,7 +1079,7 @@ static void publish_inspection(const Inspection& result) {
 struct PipelineCounters {
     std::atomic<uint64_t> received{0}, frame_gaps{0}, incomplete{0}, lost_packets{0}, sdk_errors{0};
     std::atomic<uint64_t> pool_drops{0}, capture_drops{0}, convert_errors{0};
-    std::atomic<uint64_t> detected{0}, detection_errors{0}, writer_drops{0}, evidence_omitted{0};
+    std::atomic<uint64_t> detected{0}, detection_errors{0}, gpu_fallback_drops{0}, writer_drops{0}, evidence_omitted{0};
     std::atomic<uint64_t> output{0}, write_errors{0};
 };
 
@@ -1104,7 +1316,8 @@ private:
                 inspect(result, *frame.image, recipe_, mask_);
                 detect_times_.add(result.elapsed_ms);
                 record_detection_stages(result);
-                ++counters.detected;
+                if (result.gpu_fallback_skipped) ++counters.gpu_fallback_drops;
+                else ++counters.detected;
             } catch (const std::exception& error) {
                 std::cerr << error.what() << '\n';
                 result.defects.clear();
@@ -1136,6 +1349,7 @@ private:
             << ",\"capture_drops\":" << counters.capture_drops
             << ",\"detected\":" << counters.detected
             << ",\"detection_errors\":" << counters.detection_errors
+            << ",\"gpu_fallback_drops\":" << counters.gpu_fallback_drops
             << ",\"writer_drops\":" << counters.writer_drops
             << ",\"write_errors\":" << counters.write_errors
             << ",\"evidence_omitted\":" << counters.evidence_omitted
@@ -2156,6 +2370,8 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                 continue;
             }
         }
+        if (!reference_only && engine_context && engine_context->save_reference_sample)
+            engine_context->save_reference_sample(*image);
         if (reference_only) {
             camera.close();
             if (!cv::imwrite(output.string(), *image, {cv::IMWRITE_PNG_COMPRESSION, 1}))
@@ -2325,6 +2541,94 @@ static int engine_command(int argc, char** argv) {
                 if (differences != 0) status = 1;
             }
             return status;
+        } else if (command == "verify-gpu-postprocess" && argc == 2) {
+            if (!cuda_device_count()) throw std::runtime_error("No CUDA device available for postprocess verification");
+            cv::Mat frame(1200, 1800, CV_8UC3);
+            cv::RNG random(12345);
+            random.fill(frame, cv::RNG::UNIFORM, 0, 256);
+            CudaDetection gpu;
+            gpu.gray(frame);
+            const std::vector<cv::Rect> regions{{21, 35, 1150, 720}, {1350, 800, 300, 240}};
+            std::vector<cv::Mat> crops;
+            gpu.crop_evidence(regions, crops);
+            int crop_max_difference = 0;
+            for (size_t i = 0; i < regions.size(); ++i) {
+                const auto expected = crop_defect_pixels(frame, regions[i]);
+                cv::Mat delta;
+                cv::absdiff(expected, crops[i], delta);
+                double maximum = 0;
+                cv::minMaxLoc(delta.reshape(1), nullptr, &maximum);
+                crop_max_difference = std::max(crop_max_difference, static_cast<int>(maximum));
+            }
+
+            cv::Mat mask = cv::Mat::zeros(1024, 1024, CV_8UC1);
+            for (int i = 0; i < 12; ++i)
+                cv::line(mask, {30 + i * 7, 50 + i * 35}, {360 + i * 3, 280 + i * 35},
+                         cv::Scalar(255), 1, cv::LINE_8);
+            cv::cuda::GpuMat gpu_mask;
+            gpu_mask.upload(mask);
+            const auto components = gpu.label(gpu_mask, CudaPhase::dark_ccl);
+            std::vector<std::vector<cv::Point>> points;
+            const bool compacted = gpu.component_points(components, CudaPhase::dark_ccl, false, points);
+            int geometry_mismatches = compacted ? 0 : 1;
+            if (compacted) {
+                for (size_t i = 0; i < components.size(); ++i) {
+                    const auto expected_mask = gpu.component_mask(components[i], CudaPhase::dark_ccl, false);
+                    std::vector<cv::Point> expected_points;
+                    cv::findNonZero(expected_mask, expected_points);
+                    if (expected_points != points[i]) {
+                        ++geometry_mismatches;
+                        continue;
+                    }
+                    const auto a = cv::minAreaRect(expected_points), b = cv::minAreaRect(points[i]);
+                    if (a.center != b.center || a.size != b.size || a.angle != b.angle) ++geometry_mismatches;
+                }
+            }
+            constexpr int repeats = 20;
+            const auto measure = [](auto&& operation) {
+                const auto begin = std::chrono::steady_clock::now();
+                operation();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            };
+            auto cpu_crop = [&] { for (const auto& region : regions) (void)crop_defect_pixels(frame, region); };
+            auto gpu_crop = [&] { std::vector<cv::Mat> output; gpu.crop_evidence(regions, output); };
+            cpu_crop(); gpu_crop();
+            double cpu_crop_ms = 0, gpu_crop_ms = 0;
+            for (int i = 0; i < repeats; ++i) {
+                cpu_crop_ms += measure(cpu_crop);
+                gpu_crop_ms += measure(gpu_crop);
+            }
+            auto cpu_geometry = [&] {
+                std::vector<cv::Mat> masks;
+                if (!gpu.component_masks(components, CudaPhase::dark_ccl, false, masks))
+                    throw std::runtime_error("Synthetic geometry masks exceeded their batch budget");
+                for (const auto& component_mask : masks) {
+                    std::vector<cv::Point> input_points;
+                    cv::findNonZero(component_mask, input_points);
+                    (void)cv::minAreaRect(input_points);
+                }
+            };
+            auto gpu_geometry_measure = [&] {
+                std::vector<std::vector<cv::Point>> input_points;
+                if (!gpu.component_points(components, CudaPhase::dark_ccl, false, input_points))
+                    throw std::runtime_error("Synthetic point compaction was not applicable");
+                for (const auto& component_points : input_points) (void)cv::minAreaRect(component_points);
+            };
+            cpu_geometry(); gpu_geometry_measure();
+            double cpu_geometry_ms = 0, gpu_geometry_ms = 0;
+            for (int i = 0; i < repeats; ++i) {
+                cpu_geometry_ms += measure(cpu_geometry);
+                gpu_geometry_ms += measure(gpu_geometry_measure);
+            }
+            send_result("{\"crop_max_pixel_difference\":" + std::to_string(crop_max_difference) +
+                        ",\"geometry_components\":" + std::to_string(components.size()) +
+                        ",\"geometry_mismatches\":" + std::to_string(geometry_mismatches) +
+                        ",\"geometry_compacted\":" + (compacted ? "true" : "false") +
+                        ",\"crop_cpu_ms_per_iteration\":" + std::to_string(cpu_crop_ms / repeats) +
+                        ",\"crop_gpu_ms_per_iteration\":" + std::to_string(gpu_crop_ms / repeats) +
+                        ",\"geometry_cpu_ms_per_iteration\":" + std::to_string(cpu_geometry_ms / repeats) +
+                        ",\"geometry_gpu_ms_per_iteration\":" + std::to_string(gpu_geometry_ms / repeats) + "}");
+            return crop_max_difference > 1 || geometry_mismatches ? 1 : 0;
 #endif
         } else if (command == "verify-cpu-blackhat" && argc >= 5 && (argc - 2) % 3 == 0) {
             int status = 0;
@@ -2346,6 +2650,8 @@ static int engine_command(int argc, char** argv) {
             reference_info(load_reference_image(argv[2]), argv[2]);
         } else if (command == "adapt-reference" && argc == 7) {
             adapt_reference(argv[2], argv[3], std::stoi(argv[4]), std::stoi(argv[5]), argv[6]);
+        } else if (command == "mean-reference-samples" && argc == 4) {
+            mean_reference_samples(argv[2], argv[3]);
         } else if (command == "crop-evidence" && argc == 7) {
             const cv::Mat image = cv::imread(argv[2], cv::IMREAD_COLOR);
             const cv::Rect box(std::stoi(argv[3]), std::stoi(argv[4]),

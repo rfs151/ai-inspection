@@ -23,6 +23,10 @@ h2 { font-size: 18px }
 .panel { background: #18232f; border: 1px solid #354555; border-radius: 8px; padding: 16px; margin-bottom: 14px }
 .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0 }
+.row-end { justify-content: flex-end }
+.injection-options { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: wrap }
+.injection-options > .row { margin: 0 }
+.injection-options #mvs-injection-rates { margin-inline-start: auto }
 label { display: grid; gap: 4px }
 .row label { display: flex; align-items: center; gap: 6px }
 #recipe fieldset { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid #354555; border-radius: 6px }
@@ -87,6 +91,7 @@ a { color: #9bcfff }
   .sidebar { position: static; min-height: auto; padding: 16px; border-right: 0; border-bottom: 1px solid #354555 }
   .sidebar nav { display: flex; flex-wrap: wrap }
   .content { padding: 14px }
+  .injection-options #mvs-injection-rates { margin-inline-start: 0 }
 }
 .coverage-band { position: relative; height: 2em; margin: 6px 0; background: #252b34 }
 .coverage-band span { position: absolute; text-align: center; line-height: 2em; overflow: hidden; border: 1px solid #949dae; color: white }
@@ -113,6 +118,7 @@ a { color: #9bcfff }
     <a href="#camera-run-page" aria-current="page">采集检测</a>
     <a href="#cameras-page">设备配置</a>
     <a href="#camera-layout-page">相机布局</a>
+    <a href="#reference-samples-page">参考图管理</a>
     <a href="#collector-settings-page">采集配置</a>
     <a href="#recipe-page">缺陷检测配置</a>
     <a href="#results-page">检测结果</a>
@@ -123,7 +129,7 @@ a { color: #9bcfff }
 <p id="notice" role="status"></p>
 <section class="panel" id="cameras-page" aria-labelledby="cameras-title">
   <h2 id="cameras-title" tabindex="-1">设备配置</h2>
-  <div class="row"><button id="camera-add" type="button">新增</button></div>
+  <div class="row row-end"><button id="camera-add" type="button">新增</button></div>
   <dialog id="camera-dialog" aria-labelledby="camera-dialog-title">
     <h2 id="camera-dialog-title">相机配置</h2>
     <p id="camera-dialog-status" role="status" hidden></p>
@@ -192,7 +198,7 @@ a { color: #9bcfff }
       <div class="row">
         <input type="file" id="reference-file" accept="image/*" hidden>
         <button type="button" id="upload-reference">上传参考图</button>
-        <button type="button" id="edit-capture-reference" hidden>采集参考帧</button><span id="reference-status">未设置参考图</span>
+        <span id="reference-status">未设置参考图</span>
         <a id="edit-reference-preview" hidden>预览</a>
         <a id="edit-reference-download" download hidden>下载</a>
       </div>
@@ -245,19 +251,23 @@ a { color: #9bcfff }
   </form>
   <p id="mvs-derived-line-speed" hidden></p>
   <p id="mvs-settings-status"></p>
-  <div id="mvs-group-actions"></div>
   <div class="row">
     <button id="mvs-start-all" type="button" disabled>启动全部组</button>
     <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
+    <button id="mvs-capture-reference-samples" type="button">采集参考图</button>
+    <span id="mvs-reference-capture-progress" role="status"></span>
+  </div>
+  <div id="mvs-group-actions"></div>
+  <div class="row injection-options">
     <label>缺陷注入<select id="mvs-injection-mode">
       <option value="off">不注入</option>
       <option value="automatic" selected>自动注入</option>
       <option value="manual">手动注入</option>
     </select></label>
+    <div class="row" id="mvs-injection-kinds" hidden></div>
+    <div class="row" id="mvs-injection-rates" hidden></div>
     <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
   </div>
-  <div class="row" id="mvs-injection-rates" hidden></div>
-  <div class="row" id="mvs-injection-kinds" hidden></div>
   <p id="mvs-injection-status" role="status" hidden></p>
   <p id="camera-run-empty">暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
   <div id="mvs-coverage"></div>
@@ -271,13 +281,13 @@ a { color: #9bcfff }
         <th class="mvs-detail">检测 / 写盘 P95 · P99</th><th>操作</th></tr></thead><tbody id="camera-run-rows"></tbody></table>
     </div>
   </div>
-  <dialog id="camera-reference-dialog" aria-labelledby="camera-reference-title">
-    <h3 id="camera-reference-title">采集参考图</h3>
-    <p id="camera-reference-status" role="status"></p>
-    <img id="camera-reference-preview" alt="采集到的参考图" hidden>
+  <dialog id="reference-sample-capture-dialog" aria-labelledby="reference-sample-capture-title">
+    <h3 id="reference-sample-capture-title">采集参考图</h3>
+    <label>每台相机采集数量<input id="reference-sample-capture-count" type="number" min="1" max="500" value="15" required></label>
+    <p id="reference-sample-capture-status" role="status">将对当前正在采集的相机保存参考样图；达到数量后继续正常检测。</p>
     <div class="row">
-      <button type="button" id="camera-reference-save" disabled>作为参考图</button>
-      <button type="button" id="camera-reference-cancel">取消</button>
+      <button type="button" id="reference-sample-capture-confirm">开始采集</button>
+      <button type="button" id="reference-sample-capture-cancel">取消</button>
     </div>
   </dialog>
   <h3>本次检测结果</h3>
@@ -357,6 +367,10 @@ a { color: #9bcfff }
       <label>生效模式<select name="detection_backend"><option value="cpu">CPU</option><option value="gpu">GPU（CUDA）</option></select></label>
     </div>
     <p>每组只能启用一种检测模式。停止该组后保存配置，再到「采集检测」启动该组即可生效。</p>
+    <div class="row">
+      <label>每帧最大 ROI 证据图数<input name="max_evidence_images" type="number" min="1" max="1000" value="10" required></label>
+      <label><input name="save_full_frame_on_evidence_limit" type="checkbox">超出上限时保存整帧标注图</label>
+    </div>
     <fieldset id="collector-profile-cpu">
       <legend>CPU 配置</legend>
       <div class="grid">
@@ -377,13 +391,18 @@ a { color: #9bcfff }
       </div>
       <div class="row">
         <label><input name="gpu_cpu_fast_blackhat" type="checkbox">CPU 回退时启用快速黑帽</label>
+        <label><input name="gpu_skip_on_fallback" type="checkbox">GPU 回退时跳过当前帧并告警</label>
         <label><input name="gpu_warmup" type="checkbox" checked>启动前预热</label>
         <label><input name="gpu_profile" type="checkbox">逐帧 profiling（分段计时）</label>
         <label><input name="gpu_fast_blackhat" type="checkbox">CUDA 快速黑帽（实验）</label>
         <label><input name="gpu_batch_ccl" type="checkbox">合并连通域同步（实验）</label>
+        <label><input name="gpu_batch_component_masks" type="checkbox">组件掩膜批量回读（实验）</label>
+        <label><input name="gpu_evidence_crop" type="checkbox">GPU 缺陷局部图裁剪（实验）</label>
+        <label><input name="gpu_geometry" type="checkbox">GPU 组件点集压缩（实验）</label>
         <label><input name="gpu_profile_ccl" type="checkbox">连通域细分计时</label>
       </div>
       <small>GPU 模式下，每路固定使用 1 个检测线程。</small>
+      <p class="recipe-note">GPU 局部图裁剪只影响证据图，面积缩放与 CPU 结果最多相差 1 个灰度级；组件点集压缩保持原始像素坐标，最小外接旋转矩形仍由 CPU 精确计算。两项默认关闭。</p>
     </fieldset>
     <p class="recipe-note">关闭逐帧 profiling 可减少计时采样开销；GPU 阶段 P95/P99 需要开启该开关。配置在采集组下次启动时生效。</p>
     <fieldset id="collector-camera-buffers" hidden disabled>
@@ -401,7 +420,7 @@ a { color: #9bcfff }
 </section>
 <section class="panel" id="camera-layout-page" aria-labelledby="camera-layout-title" hidden>
   <h2 id="camera-layout-title" tabindex="-1">相机布局</h2>
-  <div class="row">
+  <div class="row row-end">
     <button id="layout-new" type="button" disabled>新增</button>
   </div>
   <p id="layout-empty" hidden>暂无已保存的布局。</p>
@@ -432,15 +451,28 @@ a { color: #9bcfff }
     </form>
   </dialog>
 </section>
+<section class="panel" id="reference-samples-page" aria-labelledby="reference-samples-title" hidden>
+  <h2 id="reference-samples-title" tabindex="-1">参考图管理</h2>
+  <p>按相机编号保存采集样图。均值处理的结果保存在均值子目录中，并作为当前生效参考图；更换时旧结果会加上 # 前缀保留。</p>
+  <div class="row">
+    <label>相机<select id="reference-samples-camera"></select></label>
+    <input type="file" id="reference-samples-upload-file" accept="image/*" hidden>
+    <button id="reference-samples-upload" type="button">上传参考图</button>
+    <button id="reference-samples-mean" type="button">均值处理</button>
+    <button id="reference-samples-refresh" type="button">刷新</button>
+  </div>
+  <p id="reference-samples-status" role="status"></p>
+  <div id="reference-samples-list" class="grid"></div>
+</section>
 <section class="panel" id="recipe-page" aria-labelledby="recipe-title" hidden>
   <h2 id="recipe-title" tabindex="-1">缺陷检测配置</h2>
   <p>全局阈值用于下次启动的采集、仿真和图片回放。各相机在「设备配置」选择检测项目和参考图。</p>
   <form id="recipe">
-    <div class="row">
+    <div class="row row-end">
+      <span id="recipe-status" role="status">正在读取全局检测参数…</span>
       <button type="submit" id="save-recipe" disabled>保存检测参数</button>
       <button type="button" id="recipe-doc" disabled>应用产线文档阈值</button>
       <button type="button" id="recipe-retry" hidden>重新读取参数</button>
-      <span id="recipe-status" role="status">正在读取全局检测参数…</span>
     </div>
     <p>启用毫米阈值的相机需要标定横向和纵向视野（FOV）。</p>
     <p class="recipe-note">「文档预设」会由按钮填入。「文档参考」表示文档有相关说明，当前字段按程序实现调整。「程序参数」由现场调试确定。</p>
@@ -625,7 +657,13 @@ showPage();
 async function api(path, options) {
   const response = await fetch(path, options);
   if (response.status === 204) return;
-  const result = await response.json();
+  const body = await response.text();
+  let result;
+  try {
+    result = body ? JSON.parse(body) : {};
+  } catch {
+    throw Object.assign(new Error(body || `服务器返回了无法识别的响应（HTTP ${response.status}）`), {status: response.status});
+  }
   if (!response.ok) {
     const message = typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail);
     throw Object.assign(new Error(message), {status: response.status});
@@ -633,6 +671,78 @@ async function api(path, options) {
   return result;
 }
 const json = (method, data) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+const referenceSamplesCamera = byId('reference-samples-camera');
+let referenceSampleCameras = [];
+async function loadReferenceSampleCameras() {
+  const result = await api('/api/reference-samples/cameras');
+  referenceSampleCameras = result.cameras;
+  const selected = referenceSamplesCamera.value;
+  referenceSamplesCamera.replaceChildren(...referenceSampleCameras.map(camera =>
+    new Option(`${camera.camera_number} · ${camera.name}`, String(camera.camera_number))));
+  if (referenceSampleCameras.some(camera => String(camera.camera_number) === selected))
+    referenceSamplesCamera.value = selected;
+  await refreshReferenceSamples();
+}
+async function refreshReferenceSamples() {
+  const number = referenceSamplesCamera.value;
+  const list = byId('reference-samples-list');
+  list.replaceChildren();
+  if (!number) return;
+  const result = await api('/api/reference-samples/' + encodeURIComponent(number));
+  for (const image of result.images) {
+    const card = document.createElement('div');
+    card.className = 'panel';
+    const preview = document.createElement('a');
+    preview.href = image.image;
+    preview.addEventListener('click', event => { event.preventDefault(); openImagePreview(image.image, image.name); });
+    const img = document.createElement('img');
+    img.src = image.image;
+    img.alt = image.name;
+    img.style.cssText = 'display:block;width:100%;height:180px;object-fit:contain';
+    preview.append(img);
+    const title = document.createElement('p');
+    title.textContent = image.path + (image.current ? ' · 当前生效' : '');
+    card.append(preview, title);
+    if (!image.current) {
+      const remove = document.createElement('button');
+      remove.type = 'button'; remove.className = 'danger'; remove.textContent = '删除';
+      remove.addEventListener('click', async () => {
+        if (!await confirmAction('删除参考样图', `确定删除 ${image.path}？`, '删除', true)) return;
+        await api('/api/reference-samples/' + encodeURIComponent(number) + '/image/' +
+          image.path.split('/').map(encodeURIComponent).join('/'), {method:'DELETE'});
+        await refreshReferenceSamples();
+      });
+      card.append(remove);
+    }
+    list.append(card);
+  }
+  byId('reference-samples-status').textContent = result.images.length
+    ? `共 ${result.images.length} 张样图；current.png 是设备检测当前使用的参考图。` : '此相机暂无参考样图。';
+}
+on('reference-samples-camera', 'change', refreshReferenceSamples);
+on('reference-samples-refresh', 'click', loadReferenceSampleCameras);
+on('reference-samples-mean', 'click', async () => {
+  const number = referenceSamplesCamera.value;
+  if (!number) throw new Error('请先选择相机');
+  const button = byId('reference-samples-mean'); button.disabled = true;
+  try {
+    await api('/api/reference-samples/' + encodeURIComponent(number) + '/mean', json('POST', {}));
+    await refreshReferenceSamples();
+  } finally { button.disabled = false; }
+});
+on('reference-samples-upload', 'click', () => { byId('reference-samples-upload-file').value = ''; byId('reference-samples-upload-file').click(); });
+on('reference-samples-upload-file', 'change', async event => {
+  const file = event.target.files[0], number = referenceSamplesCamera.value;
+  if (!file) return;
+  if (!number) throw new Error('请先选择相机');
+  byId('reference-samples-status').textContent = '正在上传并设为当前参考图…';
+  await api('/api/reference-samples/' + encodeURIComponent(number) + '/upload', {method:'POST', body:file});
+  await refreshReferenceSamples();
+});
+window.addEventListener('hashchange', () => {
+  if (location.hash === '#reference-samples-page') loadReferenceSampleCameras().catch(error => notice(error.message));
+});
+if (location.hash === '#reference-samples-page') loadReferenceSampleCameras().catch(error => notice(error.message));
 function notice(message = '') { byId('notice').textContent = message; }
 function confirmAction(title, message, acceptLabel = '确定', destructive = false) {
   const dialog = byId('confirm-dialog');
@@ -826,7 +936,6 @@ function modeFields() {
   byId('simulation-source-row').hidden = !showSimulationSource;
   byId('simulation-source').disabled = !showSimulationSource;
   showCameraImagePanel();
-  byId('edit-capture-reference').hidden = simulated || !cameraDialogTarget || cameraDialogTarget.mode === 'virtual_line';
   cameraForm.querySelectorAll('[data-area]').forEach(label => {
     label.hidden = line;
     label.querySelector('input').disabled = line;
@@ -1111,6 +1220,7 @@ function renderPipeline(cameras) {
     const detectMetrics = metricsCell(row, [['队列 / 峰值', `${m.capture_depth}/${m.capture_queue_limit ?? m.queue_limit} / ${m.capture_peak}`],
       ['帧池容量 / 丢帧', `${m.frame_pool} / ${m.pool_drops}`], ['转换失败 / 队列丢帧', `${m.convert_errors} / ${m.capture_drops}`],
       ['检测完成 / 失败', `${m.detected} / ${m.detection_errors}`],
+      ['GPU 回退跳过 / 告警', m.gpu_fallback_drops ?? 0],
       ['检测 P95 / P99', `${m.detect_p95_ms ?? '—'} / ${m.detect_p99_ms ?? '—'} ms`]]);
     appendPercentileStages(detectMetrics, m.detect_stage_p95_ms, m.detect_stage_p99_ms, timingLabels);
     const writeMetrics = metricsCell(row, [['队列 / 峰值', `${m.writer_depth}/${m.writer_queue_limit ?? m.queue_limit} / ${m.writer_peak}`],
@@ -1337,12 +1447,21 @@ async function refresh() {
       appendDetectionTiming(cell(row, ''), r);
       const loss = r.losses && Object.entries(r.losses)
         .map(([key, count]) => `${lossLabels[key] ?? key} ${count}`).join(' · ');
-      const detail = cell(row, loss || (r.reason === 'detection_failed' ? '检测失败' : r.reason) ||
+      const detailText = r.gpu_fallback_skipped
+        ? `GPU 回退告警：当前帧未检（${r.cuda_fallback ?? 'unknown'}）`
+        : loss || (r.reason === 'detection_failed' ? '检测失败' : r.reason);
+      const detail = cell(row, detailText ||
         (r.defects.length ? '' : '—'));
-      if (r.evidence_error || r.evidence_omitted) {
+      if (r.evidence_error || r.evidence_omitted || r.evidence_limit_exceeded) {
         const note = document.createElement('div');
-        note.textContent = r.evidence_error ? '部分缺陷图未能保存' : `局部图超上限，省略 ${r.evidence_omitted} 张`;
+        note.textContent = r.evidence_error ? '部分缺陷图未能保存' :
+          `ROI 证据图省略 ${r.evidence_omitted ?? 0} 张`;
         detail.append(note);
+      }
+      if (r.full_frame_image) {
+        const overview = document.createElement('div');
+        appendImageLink(overview, r.full_frame_image, '查看整帧标注图');
+        detail.append(overview);
       }
       for (const defect of r.defects) {
         const item = document.createElement('div');
@@ -1601,7 +1720,13 @@ function renderDetectionTrial(trial) {
     values.style.whiteSpace = 'pre-wrap';
     values.textContent = JSON.stringify(result.recipe, null, 2);
     snapshot.append(summary, values);
-    panel.append(heading, backend, timing, preview, detections, snapshot);
+    panel.append(heading, backend, timing, preview, detections);
+    if (result.full_frame_image) {
+      const fullFrame = document.createElement('div');
+      appendImageLink(fullFrame, result.full_frame_image, '超限时整帧标注图');
+      panel.append(fullFrame);
+    }
+    panel.append(snapshot);
     results.append(panel);
   }
 }
@@ -1710,8 +1835,12 @@ async function selectEditorReference(file, filename, version) {
   const current = () => version === cameraDialogVersion && cameraDialog.open &&
     !byId('camera-reference-panel').hidden;
   if (!current()) return false;
-  const result = await api('/api/references', {method:'POST', body:file,
-    headers:{'X-Reference-Filename':encodeURIComponent(filename)}});
+  const cameraNumber = cameraDialogTarget?.camera_number;
+  const result = cameraNumber
+    ? await api('/api/reference-samples/' + encodeURIComponent(cameraNumber) + '/upload?activate=false',
+        {method:'POST', body:file})
+    : await api('/api/references', {method:'POST', body:file,
+        headers:{'X-Reference-Filename':encodeURIComponent(filename)}});
   if (!current()) return false;
   const fitted = await fitCameraReference(result.reference, result.width == null ? null : result);
   if (!fitted || !current()) return false;
@@ -1720,7 +1849,6 @@ async function selectEditorReference(file, filename, version) {
   return true;
 }
 
-on('edit-capture-reference', 'click', () => captureCameraReference(cameraDialogTarget, cameraDialogVersion));
 for (const [id, event] of [['refresh','click'], ['verdict','change'], ['camera-filter','change'], ['page-size','change']]) {
   on(id, event, () => { resetPage(); return refresh(); });
 }
@@ -2325,6 +2453,7 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
   byId('mvs-toggle-view').hidden = cameras.length === 0;
   byId('mvs-start-all').disabled = !cameras.some(c => c.state === 'stopped') || Boolean(layout && unavailable.length);
   byId('mvs-stop-all').disabled = !cameras.some(c => c.state !== 'stopped' && c.state !== 'stopping');
+  byId('mvs-capture-reference-samples').disabled = !cameras.some(c => c.state === 'capturing');
   for (const id of ['mvs-start-all', 'mvs-stop-all']) {
     const control = byId(id);
     control.dataset.mvsActionDisabled = String(control.disabled);
@@ -2458,81 +2587,20 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
   updateMvsActionLabels();
 }
 
-const referenceDialog = byId('camera-reference-dialog');
-const referencePreview = byId('camera-reference-preview');
-const referenceCaptureStatus = byId('camera-reference-status');
-const referenceSave = byId('camera-reference-save');
-const referenceCancel = byId('camera-reference-cancel');
-let referenceSample = null;
-let referenceEditorVersion = null;
-let referenceCaptureBusy = false;
-
-function setReferenceCaptureBusy(busy) {
-  referenceCaptureBusy = busy;
-  referenceSave.disabled = busy || !referenceSample || referencePreview.hidden;
-  referenceCancel.disabled = busy;
-}
-
-async function captureCameraReference(camera, editorVersion) {
-  if (referenceDialog.open) return;
-  referenceSample = null;
-  referenceEditorVersion = editorVersion;
-  referencePreview.hidden = true;
-  referencePreview.removeAttribute('src');
-  byId('camera-reference-title').textContent = '采集参考图 · ' + camera.name;
-  referenceCaptureStatus.textContent = '正在取一张完整帧，请保持良品位于正式检测位置。';
-  setReferenceCaptureBusy(true);
-  referenceDialog.showModal();
-  try {
-    const path = '/api/reference-captures/' + encodeURIComponent(camera.id);
-    referenceSample = await api(path, {method:'POST', signal:AbortSignal.timeout(25000)});
-    referencePreview.src = referenceSample.preview;
-    referenceCaptureStatus.textContent = '正在加载 ' + resolution(referenceSample.width, referenceSample.height) + ' 的预览…';
-  } catch (error) {
-    referenceCaptureStatus.textContent = error.status === 404 && error.message === 'Not Found'
-      ? '当前 Web 服务没有采集参考图接口，请重启 Web 后刷新页面。'
-      : error.message;
-  } finally {
-    setReferenceCaptureBusy(false);
-  }
-}
-
-referencePreview.addEventListener('load', () => {
-  if (!referenceSample || !referenceDialog.open) return;
-  referencePreview.hidden = false;
-  referenceCaptureStatus.textContent = resolution(referenceSample.width, referenceSample.height) +
-    ' · PNG。采集成功，是否将此帧作为参考图？';
-  referenceSave.disabled = referenceCaptureBusy;
+const referenceSampleCaptureDialog = byId('reference-sample-capture-dialog');
+on('mvs-capture-reference-samples', 'click', () => {
+  byId('reference-sample-capture-count').value = 15;
+  byId('reference-sample-capture-status').textContent = '将对当前正在采集的相机保存参考样图；达到数量后继续正常检测。';
+  referenceSampleCaptureDialog.showModal();
 });
-referencePreview.addEventListener('error', () => {
-  if (referenceSample && referenceDialog.open) referenceCaptureStatus.textContent = '预览加载失败，请重新采集。';
-});
-referenceDialog.addEventListener('cancel', event => {
-  if (referenceCaptureBusy) event.preventDefault();
-});
-referenceDialog.addEventListener('close', () => {
-  const sample = referenceSample;
-  referenceSample = null;
-  referencePreview.hidden = true;
-  referencePreview.removeAttribute('src');
-  if (sample) api(sample.preview, {method:'DELETE'}).catch(error => notice(error.message));
-});
-on('camera-reference-cancel', 'click', () => referenceDialog.close());
-on('camera-reference-save', 'click', async () => {
-  if (!referenceSample || referenceCaptureBusy || referencePreview.hidden) return;
-  setReferenceCaptureBusy(true);
-  try {
-    const response = await fetch(referenceSample.preview, {cache:'no-store', signal:AbortSignal.timeout(25000)});
-    if (!response.ok) throw new Error('读取采集帧失败，请重新采集。');
-    if (await selectEditorReference(await response.blob(), '相机参考帧.png', referenceEditorVersion)) {
-      referenceDialog.close();
-    }
-  } catch (error) {
-    if (referenceDialog.open) referenceCaptureStatus.textContent = error.message;
-    else notice(error.message);
-  } finally {
-    setReferenceCaptureBusy(false);
-  }
+on('reference-sample-capture-cancel', 'click', () => referenceSampleCaptureDialog.close());
+on('reference-sample-capture-confirm', 'click', async () => {
+  const count = byId('reference-sample-capture-count').valueAsNumber;
+  if (!Number.isInteger(count) || count < 1 || count > 500) throw new Error('采集数量须为 1–500');
+  const result = await api('/api/reference-sample-captures', {...json('POST', {count})});
+  const total = result.captures.reduce((sum, capture) => sum + capture.count, 0);
+  byId('reference-sample-capture-status').textContent = `已开始为 ${result.captures.length} 台相机采集，共 ${total} 张；可在参考图管理页查看进度。`;
+  window.setTimeout(() => referenceSampleCaptureDialog.close(), 1200);
 });
 
 let mvsMapStatus = null;
@@ -2571,9 +2639,12 @@ function renderMvsResults(status) {
     const row = table.insertRow();
     cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
     cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
-    const details = cell(row, result.reason || '');
+    const details = cell(row, result.gpu_fallback_skipped
+      ? `GPU 回退告警：当前帧未检（${result.cuda_fallback ?? 'unknown'}）`
+      : result.reason || '');
     appendDetectionTiming(cell(row, ''), result);
     const evidence = cell(row, '');
+    if (result.full_frame_image) appendImageLink(evidence, result.full_frame_image, '整帧结果图', true);
     for (const d of result.defects) {
       const item = document.createElement('div');
       item.textContent = (types[d.type] ?? d.type) + (d.cross_mm == null ? '' : ' · X ' + mvsNumber(d.cross_mm) +
@@ -2674,6 +2745,10 @@ async function refreshMvsCell() {
   byId('mvs-settings-status').textContent = '';
   renderMvsCameras(status.cameras, status.layout, status.unavailable, status.collector_groups);
   renderMvsResults(status);
+  const sampleStatus = await api('/api/reference-sample-captures');
+  byId('mvs-reference-capture-progress').textContent = sampleStatus.captures
+    .filter(capture => capture.saved < capture.limit)
+    .map(capture => `相机 ${capture.camera_number} 样图 ${capture.saved}/${capture.limit}`).join(' · ');
 }
 
 function readMvsSpeed() {
@@ -2991,6 +3066,8 @@ function updateCollectorFields() {
   const buffers = byId('collector-camera-buffers');
   buffers.hidden = collectorBufferCameras.length === 0;
   buffers.disabled = !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
+  collectorForm.elements.max_evidence_images.disabled = !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
+  collectorForm.elements.save_full_frame_on_evidence_limit.disabled = !collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving;
   for (const mode of ['cpu', 'gpu']) {
     const panel = byId('collector-profile-' + mode);
     panel.hidden = collectorForm.elements.detection_backend.value !== mode;
@@ -3010,6 +3087,8 @@ function updateCollectorFields() {
 
 function renderCollectorSettings(settings) {
   collectorForm.elements.detection_backend.value = settings.detection_backend;
+  collectorForm.elements.max_evidence_images.value = settings.max_evidence_images ?? 10;
+  collectorForm.elements.save_full_frame_on_evidence_limit.checked = settings.save_full_frame_on_evidence_limit ?? false;
   for (const mode of ['cpu', 'gpu']) {
     for (const [key, value] of Object.entries(settings[mode])) {
       const field = collectorForm.elements[mode + '_' + key];
@@ -3119,7 +3198,11 @@ collectorGroup.addEventListener('change', loadCollectorSettings);
 collectorForm.addEventListener('change', updateCollectorFields);
 on('collector-settings', 'submit', async () => {
   if (!collectorGroupDeployed || collectorSettingsLoading || collectorSettingsSaving) return;
-  const settings = {detection_backend: collectorForm.elements.detection_backend.value};
+  const settings = {
+    detection_backend: collectorForm.elements.detection_backend.value,
+    max_evidence_images: collectorForm.elements.max_evidence_images.valueAsNumber,
+    save_full_frame_on_evidence_limit: collectorForm.elements.save_full_frame_on_evidence_limit.checked
+  };
   for (const mode of ['cpu', 'gpu']) {
     const fields = [...collectorForm.elements].filter(field => field.name.startsWith(mode + '_'));
     settings[mode] = Object.fromEntries(fields.map(field => [

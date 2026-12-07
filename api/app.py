@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from typing import Literal
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -81,6 +81,10 @@ class Recipe(DetectionThresholds):
 
 class CameraEnable(BaseModel):
     enabled: bool
+
+
+class ReferenceSampleCapture(BaseModel):
+    count: conint(strict=True, ge=1, le=500) = 15
 
 
 class LayoutGeometry(BaseModel):
@@ -148,6 +152,9 @@ class CollectorProfile(BaseModel):
     cpu_fast_blackhat: bool = True
     fast_blackhat: bool = False
     batch_ccl: bool = False
+    batch_component_masks: bool = False
+    gpu_evidence_crop: bool = False
+    gpu_geometry: bool = False
     profile: bool = False
     profile_ccl: bool = False
     warmup: bool = False
@@ -155,6 +162,7 @@ class CollectorProfile(BaseModel):
 
 class GpuCollectorProfile(CollectorProfile):
     warmup: bool = True
+    skip_on_fallback: bool = False
 
 
 class CameraBuffers(BaseModel):
@@ -172,6 +180,8 @@ class CameraRateSettings(BaseModel):
 
 class CollectorSettings(BaseModel):
     detection_backend: Literal["cpu", "gpu"] = "cpu"
+    max_evidence_images: int = Field(default=10, ge=1, le=1000)
+    save_full_frame_on_evidence_limit: bool = False
     cpu: CollectorProfile = Field(default_factory=CollectorProfile)
     gpu: GpuCollectorProfile = Field(default_factory=GpuCollectorProfile)
     camera_rates: dict[str, CameraRateSettings] | None = None
@@ -180,6 +190,9 @@ class CollectorSettings(BaseModel):
 
 class ActiveCollectorProfile(CollectorProfile):
     detection_backend: Literal["cpu", "gpu"]
+    skip_on_fallback: bool = False
+    max_evidence_images: int = Field(default=10, ge=1, le=1000)
+    save_full_frame_on_evidence_limit: bool = False
     speed_m_min: float
     camera_rates: dict[str, CameraRateSettings] = Field(default_factory=dict)
 
@@ -272,7 +285,7 @@ def connect_db(timeout=5):
 
 
 def initialize():
-    for directory in (DATA, DATA / "references", DATA / "runs", DATA / "trials"):
+    for directory in (DATA, DATA / "references", DATA / "reference-samples", DATA / "runs", DATA / "trials"):
         directory.mkdir(parents=True, exist_ok=True)
     with closing(connect_db()) as db:
         db.executescript("""
@@ -422,6 +435,8 @@ RESULT_FIELDS = """inspections.*,
 def result_row(row):
     result = json.loads(row["result"])
     legacy_image = result.pop("evidence", "")
+    if result.get("full_frame_image"):
+        result["full_frame_image"] = f"/api/results/{row['id']}/full-frame-image"
     for index, defect in enumerate(result["defects"]):
         if defect.get("image") or legacy_image:
             defect["image"] = f"/api/results/{row['id']}/image/{index}"
@@ -646,7 +661,10 @@ class CameraRun:
             job["cuda"] = int(self.collection.detection_backend == "gpu")
             job["detection_options"] = {
                 name: getattr(self.collection, name) for name in (
-                    "cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "profile", "profile_ccl", "warmup")
+                    "cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "batch_component_masks",
+                    "gpu_evidence_crop", "gpu_geometry",
+                    "profile", "profile_ccl", "warmup", "max_evidence_images",
+                    "save_full_frame_on_evidence_limit", "skip_on_fallback")
             }
             job["collection_settings"] = self.collection.dict()
         self.update(collector_rpc("start", group=self.group, job=job))
@@ -1652,7 +1670,11 @@ def legacy_collector_settings(db):
                                  "warmup": True,
                                  "fast_blackhat": os.getenv("INSPECTION_FAST_BLACKHAT") == "1",
                                  "batch_ccl": os.getenv("INSPECTION_BATCH_CCL") == "1",
+                                 "batch_component_masks": os.getenv("INSPECTION_BATCH_COMPONENT_MASKS") == "1",
+                                 "gpu_evidence_crop": False,
+                                 "gpu_geometry": False,
                                  "profile_ccl": os.getenv("INSPECTION_PROFILE_CCL") == "1",
+                                 "skip_on_fallback": os.getenv("INSPECTION_SKIP_ON_GPU_FALLBACK") == "1",
                              })), camera_rates={
                                  row["id"]: CameraRateSettings(area_fps_mode=legacy.area_fps_mode,
                                                                custom_fps=legacy.custom_fps)
@@ -1663,7 +1685,11 @@ def legacy_collector_settings(db):
 def mvs_settings(db, group=DEFAULT_GROUP):
     settings = collector_settings(db, group)
     active = getattr(settings, settings.detection_backend)
-    return ActiveCollectorProfile(**active.dict(), detection_backend=settings.detection_backend,
+    return ActiveCollectorProfile(**(active.dict() | {
+                                      "skip_on_fallback": getattr(active, "skip_on_fallback", False)}),
+                                  detection_backend=settings.detection_backend,
+                                  max_evidence_images=settings.max_evidence_images,
+                                  save_full_frame_on_evidence_limit=settings.save_full_frame_on_evidence_limit,
                                   speed_m_min=legacy_mvs_settings(db).speed_m_min,
                                   camera_rates=settings.camera_rates or {})
 
@@ -2159,6 +2185,44 @@ def control_defect_injection(camera_id: str, request: DefectInjectionRequest, la
         return run.state["defect_injection"]
 
 
+@app.post("/api/reference-sample-captures")
+def start_reference_sample_capture(request: ReferenceSampleCapture):
+    refresh_engine_state()
+    with camera_action_lock, jobs_lock, closing(connect_db()) as db:
+        active = [run for run in runs.values() if run.is_active() and run.state.get("state") == "capturing"]
+        if not active:
+            raise HTTPException(409, "请先启动需要采集参考样图的相机")
+        if any(int(run.state.get("reference_capture_saved", 0) or 0) <
+               int(run.state.get("reference_capture_limit", 0) or 0) for run in active):
+            raise HTTPException(409, "已有相机正在采集参考样图，请等待完成")
+        started = []
+        for run in active:
+            row = db.execute("SELECT camera_number FROM cameras WHERE id=? AND archived=0", (run.camera_id,)).fetchone()
+            if row is None:
+                continue
+            directory = DATA / "reference-samples" / str(row["camera_number"]) / ("capture-" + uuid4().hex)
+            directory.mkdir(parents=True, exist_ok=False)
+            result = collector_rpc("reference_capture", group=run.group, id=run.camera_id,
+                                   count=request.count, directory=str(directory))
+            started.append({"camera_id": run.camera_id, "camera_number": row["camera_number"],
+                            "count": request.count,
+                            "saved": result.get("public", {}).get("reference_capture_saved", 0)})
+        return {"captures": started}
+
+
+@app.get("/api/reference-sample-captures")
+def reference_sample_capture_status():
+    with jobs_lock:
+        captures = []
+        for run in runs.values():
+            limit = int(run.state.get("reference_capture_limit", 0) or 0)
+            if limit:
+                captures.append({"camera_id": run.camera_id, "camera_number": run.camera_number,
+                                 "limit": limit,
+                                 "saved": int(run.state.get("reference_capture_saved", 0) or 0)})
+        return {"captures": captures}
+
+
 @app.post("/api/cameras/{camera_id}/{action}")
 def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"], layout_id: str | None = None):
     with camera_action_lock:
@@ -2383,6 +2447,43 @@ def saved_reference_path(reference):
     return path
 
 
+def reference_sample_directory(camera_number):
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", str(camera_number)):
+        raise HTTPException(404, "相机不存在")
+    return DATA / "reference-samples" / str(camera_number)
+
+
+def require_reference_sample_camera(camera_number):
+    with closing(connect_db()) as db:
+        row = db.execute("SELECT 1 FROM cameras WHERE camera_number=? AND archived=0", (camera_number,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "相机不存在")
+
+
+def activate_reference_sample(camera_number, image_path):
+    with camera_action_lock, closing(connect_db()) as db, db:
+        row = db.execute("SELECT * FROM cameras WHERE camera_number=? AND archived=0", (camera_number,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "相机不存在")
+        reference = uuid4().hex
+        target = DATA / "references" / reference
+        shutil.copyfile(image_path, target)
+        config = CameraConfig.parse_raw(row["config"])
+        config.recipe.reference = reference
+        db.execute("INSERT INTO reference_files VALUES(?,?)",
+                   (reference, reference_filename(f"camera-{camera_number}-reference.png")))
+        db.execute("UPDATE cameras SET config=?, revision=revision+1 WHERE id=?", (config.json(), row["id"]))
+        return reference
+
+
+def copy_reference_sample(image_path, filename):
+    reference = uuid4().hex
+    shutil.copyfile(image_path, DATA / "references" / reference)
+    with closing(connect_db()) as db, db:
+        db.execute("INSERT INTO reference_files VALUES(?,?)", (reference, reference_filename(filename)))
+    return reference
+
+
 def reference_image_info(path):
     info = reference_image_command(["validate-reference", str(path)], 15)
     if not all(key in info for key in ("width", "height", "bits", "channels")):
@@ -2443,6 +2544,94 @@ def get_reference_image_info(reference: str):
 def reference_image_file(reference: str, download: bool = False):
     path = saved_reference_path(reference)
     return serve_image_file(path, download, reference_name=f"reference-{reference}")
+
+
+@app.get("/api/reference-samples/cameras")
+def list_reference_sample_cameras():
+    with closing(connect_db()) as db:
+        rows = db.execute("SELECT id, camera_number, config FROM cameras WHERE archived=0 ORDER BY camera_number").fetchall()
+    return {"cameras": [{"id": row["id"], "camera_number": row["camera_number"],
+                          "name": json.loads(row["config"])["name"]} for row in rows]}
+
+
+@app.get("/api/reference-samples/{camera_number}")
+def list_reference_samples(camera_number: int):
+    directory = reference_sample_directory(camera_number)
+    if not directory.is_dir(): return {"images": []}
+    images = []
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in SAMPLE_IMAGE_SUFFIXES or path.is_symlink(): continue
+        relative = path.relative_to(directory).as_posix()
+        images.append({"name": path.name, "path": relative,
+                       "current": path.name == "current.png" and path.parent.name == "mean",
+                       "image": f"/api/reference-samples/{camera_number}/image/{quote(relative, safe='/')}"})
+    return {"images": images}
+
+
+@app.get("/api/reference-samples/{camera_number}/image/{relative_path:path}")
+def reference_sample_image(camera_number: int, relative_path: str, download: bool = False):
+    directory = reference_sample_directory(camera_number).resolve()
+    candidate = directory / relative_path
+    if candidate.is_symlink(): raise HTTPException(404, "参考样图不存在")
+    path = candidate.resolve()
+    if directory not in path.parents or not path.is_file() or path.suffix.lower() not in SAMPLE_IMAGE_SUFFIXES:
+        raise HTTPException(404, "参考样图不存在")
+    return serve_image_file(path, download)
+
+
+@app.delete("/api/reference-samples/{camera_number}/image/{relative_path:path}", status_code=204)
+def delete_reference_sample(camera_number: int, relative_path: str):
+    directory = reference_sample_directory(camera_number).resolve()
+    candidate = directory / relative_path
+    if candidate.is_symlink(): raise HTTPException(404, "参考样图不存在")
+    path = candidate.resolve()
+    if directory not in path.parents or path.name == "current.png" or not path.is_file():
+        raise HTTPException(409 if path.name == "current.png" else 404, "当前生效参考图不能删除" if path.name == "current.png" else "参考样图不存在")
+    path.unlink()
+    return Response(status_code=204)
+
+
+@app.post("/api/reference-samples/{camera_number}/mean")
+def make_reference_sample_mean(camera_number: int):
+    require_reference_sample_camera(camera_number)
+    directory = reference_sample_directory(camera_number)
+    directory.mkdir(parents=True, exist_ok=True)
+    mean_dir = directory / "mean"
+    mean_dir.mkdir(exist_ok=True)
+    temporary = mean_dir / (".mean-" + uuid4().hex + ".png")
+    try:
+        reference_image_command(["mean-reference-samples", str(directory), str(temporary)], 90)
+        current = mean_dir / "current.png"
+        if current.exists():
+            backup = mean_dir / ("#current-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6] + ".png")
+            current.rename(backup)
+        temporary.rename(current)
+        reference = activate_reference_sample(camera_number, current)
+        return {"reference": reference, "path": str(current)}
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@app.post("/api/reference-samples/{camera_number}/upload")
+async def upload_reference_sample(camera_number: int, request: Request, activate: bool = True):
+    require_reference_sample_camera(camera_number)
+    directory = reference_sample_directory(camera_number)
+    mean_dir = directory / "mean"
+    mean_dir.mkdir(parents=True, exist_ok=True)
+    temporary = mean_dir / (".upload-" + uuid4().hex + ".png")
+    await write_upload(request, temporary)
+    try:
+        info = await asyncio.to_thread(reference_image_info, temporary)
+        current = mean_dir / "current.png"
+        if current.exists():
+            backup = mean_dir / ("#current-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6] + ".png")
+            current.rename(backup)
+        temporary.rename(current)
+        reference = (await asyncio.to_thread(activate_reference_sample, camera_number, current) if activate else
+                     await asyncio.to_thread(copy_reference_sample, current, f"camera-{camera_number}-upload.png"))
+        return {"reference": reference, "path": str(current), **info}
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def serve_image_file(path, download, *, reference_name=None):
@@ -2549,7 +2738,9 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
         color = {"Mono8": "mono", "Auto": "auto"}.get(config.pixel_format, "color")
     channels = {"mono": 1, "color": 3}.get(color, 0)
     options = {key: getattr(profile, key) for key in
-               ("cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "profile", "profile_ccl")}
+               ("cpu_fast_blackhat", "fast_blackhat", "batch_ccl", "batch_component_masks",
+                "gpu_evidence_crop", "gpu_geometry", "profile",
+                "profile_ccl", "max_evidence_images", "save_full_frame_on_evidence_limit", "skip_on_fallback")}
     commands = {}
     for variant, values in variants.items():
         recipe = config.recipe.copy(update=values.dict())
@@ -2581,6 +2772,8 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
             for index, defect in enumerate(result["defects"]):
                 defect["image"] = f"{base}/image/{index}" if defect.get("image") else None
                 defect.pop("original_image", None)
+            if result.get("full_frame_image"):
+                result["full_frame_image"] = f"{base}/full-frame"
             observations[variant] = {**result, "recipe": recipe.dict(), "preview": f"{base}/preview"}
         source.unlink()
         trial = {"id": trial_id, "camera_id": camera_id, "camera_name": config.name,
@@ -2614,6 +2807,19 @@ def saved_detection_trial(trial_id: str):
     if row is None:
         raise HTTPException(404, "试检记录不存在")
     return {**json.loads(row["result"]), "created_at": row["created_at"]}
+
+
+@app.get("/api/detection-trials/{trial_id}/{variant}/full-frame")
+def detection_trial_full_frame(trial_id: str, variant: Literal["saved", "current"]):
+    trial = saved_detection_trial(trial_id)
+    observation = trial.get("results", {}).get(variant)
+    filename = observation.get("full_frame_image") if observation else None
+    if not filename or not re.fullmatch(r"/api/detection-trials/[0-9a-f]{32}/(?:saved|current)/full-frame", filename):
+        raise HTTPException(404, "整帧检测图不存在")
+    path = DATA / "trials" / trial_id / variant / f"1-full-frame.jpg"
+    if not path.is_file():
+        raise HTTPException(404, "整帧检测图不存在")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/api/detection-trials/{trial_id}/{variant}/preview")
@@ -2742,6 +2948,7 @@ def clear_result_batch(db, scope, after, through, stop):
         bounds = (after, end)
         for source, image in (
             ("inspections", "json_extract(result, '$.evidence')"),
+            ("inspections", "json_extract(result, '$.full_frame_image')"),
             ("inspections, json_each(inspections.result, '$.defects') AS defect",
              "json_extract(defect.value, '$.image')"),
             ("inspections, json_each(inspections.result, '$.defects') AS defect",
@@ -2842,6 +3049,21 @@ def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "
         if result.get("binary_hex"):
             return Response(bytes.fromhex(result["binary_hex"]), media_type="image/jpeg")
     raise HTTPException(404, "缺陷局部图不存在")
+
+
+@app.get("/api/results/{result_id}/full-frame-image")
+def full_frame_evidence(result_id: int):
+    with closing(connect_db()) as db:
+        row = db.execute("SELECT run_id, result FROM inspections WHERE id=?", (result_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "整帧检测图不存在")
+    filename = json.loads(row["result"]).get("full_frame_image")
+    if not filename or not re.fullmatch(r"[0-9]+-full-frame\.jpg", filename):
+        raise HTTPException(404, "整帧检测图不存在")
+    path = DATA / "runs" / row["run_id"] / filename
+    if not path.is_file():
+        raise HTTPException(404, "整帧检测图不存在")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/api/samples")
