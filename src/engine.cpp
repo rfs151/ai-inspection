@@ -376,6 +376,10 @@ struct SimulatedDefect {
     const char* kind;
     cv::Rect box;
     cv::Scalar value;
+    double angle = 0;
+    double curvature = 0;
+    int thickness = 1;
+    double length = 0;
 };
 
 struct TissueRoll;
@@ -1615,17 +1619,23 @@ static void paint_simulated_defect(cv::Mat& image, const SimulatedDefect& defect
     if (visible.empty()) return;
     const auto kind = std::string_view(defect.kind);
     if (kind == "hair") {
-        image(visible).setTo(defect.value);
-    } else if (kind == "black_spot") {
-        // Include pixels by their centers so a small disk retains its physical area.
-        for (int y = visible.y; y < visible.br().y; ++y) {
-            const double dy = (2.0 * (y + origin.y - box.y) + 1) / box.height - 1;
-            auto* pixels = image.ptr<uchar>(y);
-            for (int x = visible.x; x < visible.br().x; ++x) {
-                const double dx = (2.0 * (x + origin.x - box.x) + 1) / box.width - 1;
-                if (dx * dx + dy * dy <= 1) pixels[x] = static_cast<uchar>(defect.value[0]);
-            }
+        const cv::Point2d center(box.x + box.width / 2.0, box.y + box.height / 2.0);
+        const double length = std::max(1.0, defect.length);
+        const double radians = defect.angle * CV_PI / 180.0;
+        const cv::Point2d direction(std::cos(radians), std::sin(radians));
+        const cv::Point2d normal(-direction.y, direction.x);
+        std::vector<cv::Point> strand;
+        for (int i = 0; i <= 32; ++i) {
+            const double t = i / 32.0;
+            const double bow = defect.curvature * std::sin(t * CV_PI);
+            const auto point = center + direction * ((t - 0.5) * length) + normal * bow - cv::Point2d(origin);
+            strand.emplace_back(cvRound(point.x), cvRound(point.y));
         }
+        cv::polylines(image, strand, false, defect.value, defect.thickness, cv::LINE_AA);
+    } else if (kind == "black_spot") {
+        cv::ellipse(image, cv::Point(box.x + box.width / 2, box.y + box.height / 2) - origin,
+                    {std::max(1, box.width / 2), std::max(1, box.height / 2)}, defect.angle,
+                    0, 360, defect.value, cv::FILLED, cv::LINE_AA);
     } else {
         cv::ellipse(image, cv::Point(box.x + box.width / 2, box.y + box.height / 2) - origin,
                     {(box.width - 1) / 2, (box.height - 1) / 2}, 0, 0, 360, defect.value, cv::FILLED);
@@ -1986,7 +1996,7 @@ public:
         if (surface_.empty()) return;
         if (clean_.channels() == 1) {
             if (recipe.has('b')) add('b', "black_spot", 0.27, 0.27, {5, 5});
-            if (recipe.has('h')) add('h', "hair", 0.13, 5.5, {3, 48});
+            if (recipe.has('h')) add('h', "hair", 5.5, 0.13, {48, 3});
             if (recipe.has('d')) add('d', "damage", 1.8, 1.7, {25, 30});
         } else if (recipe.has('s')) {
             add('s', "color_stain", 3, 2, {36, 24});
@@ -2026,17 +2036,44 @@ private:
     };
 
     std::optional<SimulatedDefect> draw_mark(cv::Mat& image, const Mark& mark) {
-        auto position = random_position(mark.size);
+        cv::Size size = mark.size;
+        int thickness = 1;
+        double angle = std::uniform_real_distribution<double>(0, 180)(rng_);
+        double curvature = 0;
+        double hair_length = 0;
+        if (mark.code == 'b') {
+            const double scale = std::uniform_real_distribution<double>(0.55, 1.65)(rng_);
+            size.width = std::max(3, cvRound(size.width * scale));
+            size.height = std::max(3, cvRound(size.height * std::uniform_real_distribution<double>(0.55, 1.65)(rng_)));
+        } else if (mark.code == 'h') {
+            const double scale = std::uniform_real_distribution<double>(0.65, 1.45)(rng_);
+            hair_length = std::max(12, cvRound(size.width * scale));
+            thickness = std::clamp(cvRound(mark.size.height * std::uniform_real_distribution<double>(0.55, 1.8)(rng_)), 1, 4);
+            curvature = std::uniform_real_distribution<double>(-0.10, 0.10)(rng_) * hair_length;
+            const double radians = angle * CV_PI / 180.0;
+            const int pad = thickness + cvCeil(std::abs(curvature)) + 2;
+            size = {cvCeil(std::abs(std::cos(radians)) * hair_length + 2 * pad),
+                    cvCeil(std::abs(std::sin(radians)) * hair_length + 2 * pad)};
+            size.width = std::max(3, size.width);
+            size.height = std::max(3, size.height);
+        }
+        if (mark.code != 'h') {
+            size.width = std::min(size.width, surface_.width);
+            size.height = std::min(size.height, surface_.height);
+        }
+        auto position = random_position(size);
         if (!position) return std::nullopt;
-        const cv::Rect box(*position, mark.size);
+        cv::Rect box(*position, size);
         cv::Scalar value = cv::Scalar::all(mark.code == 'd' ? 255 : 24);
+        if (mark.code == 'b') value = cv::Scalar::all(std::uniform_int_distribution<int>(18, 115)(rng_));
+        if (mark.code == 'h') value = cv::Scalar::all(std::uniform_int_distribution<int>(20, 105)(rng_));
         if (mark.code == 's') {
             const auto pixel = clean_.at<cv::Vec3b>(box.tl() + cv::Point(box.width / 2, box.height / 2));
             value = {double(pixel[0]), double(pixel[1] + (pixel[1] < 128 ? 75 : -75)),
                      double(pixel[2] + (pixel[2] < 128 ? 90 : -90))};
             if (std::abs(value[1] - value[2]) < 35) value[2] = pixel[2] < 128 ? 0 : 255;
         }
-        SimulatedDefect defect{mark.name, box, value};
+        SimulatedDefect defect{mark.name, box, value, angle, curvature, thickness, hair_length};
         paint_simulated_defect(image, defect);
         return defect;
     }
@@ -2051,6 +2088,7 @@ private:
     }
 
     std::optional<cv::Point> random_position(cv::Size size) {
+        if (size.width > surface_.width || size.height > surface_.height) return std::nullopt;
         const int margin_x = std::min(16, (surface_.width - size.width) / 2);
         const int margin_y = std::min(16, (surface_.height - size.height) / 2);
         std::uniform_int_distribution<int> x(surface_.x + margin_x, surface_.br().x - size.width - margin_x);
