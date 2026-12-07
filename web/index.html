@@ -21,12 +21,15 @@ h1, h2 { margin: 0 0 14px }
 h1 { font-size: 21px }
 h2 { font-size: 18px }
 .panel { background: #18232f; border: 1px solid #354555; border-radius: 8px; padding: 16px; margin-bottom: 14px }
+.content > section[data-page-loading] { display: none }
 .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0 }
 .row-end { justify-content: flex-end }
 .reference-samples-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px }
 .reference-samples-heading h2 { margin: 0 }
 .reference-samples-heading-actions { display: flex; gap: 8px; flex-wrap: wrap }
+.reference-samples-action[hidden] { display: inline-block !important; visibility: hidden }
+#reference-samples-select-all { min-inline-size: calc(4em + 18px); white-space: nowrap }
 .reference-source-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
 .reference-source-toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer }
 .injection-options { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: wrap }
@@ -61,21 +64,26 @@ button:disabled { opacity: .55; cursor: default }
 #confirm-dialog { width: min(480px, calc(100% - 28px)); padding: 20px }
 #confirm-message { line-height: 1.55; overflow-wrap: anywhere }
 #confirm-dialog .row { justify-content: flex-end; margin: 18px 0 0 }
-#image-preview-dialog { max-width: min(1100px, calc(100vw - 32px)); max-height: calc(100vh - 32px) }
+#image-preview-dialog { width: 50vw; height: 50dvh; max-width: none; max-height: none; overflow: hidden }
+#image-preview-dialog[open] { display: flex; flex-direction: column }
+#image-preview-dialog.maximized { width: 100vw; height: 100dvh }
 #image-preview-dialog::backdrop { background: #080e16b3 }
 #image-preview-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px }
-#image-preview-title { margin: 0 }
+#image-preview-dialog header form { display: flex; flex: none; gap: 8px; white-space: nowrap }
+#image-preview-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 #image-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
-#image-preview-viewport { overflow: auto; max-height: 75vh; margin-top: 12px }
-#image-preview-stage { position: relative; width: fit-content; max-width: 100%; margin: auto }
-#image-preview-stage.calibrated { padding: 23px 0 0 48px }
+#image-preview-viewport { flex: 1; min-height: 0; overflow: auto; margin-top: 12px; container-type: size }
+#image-preview-stage { --ruler-height: 0px; position: relative; width: fit-content; max-width: 100%; margin: auto }
+#image-preview-stage.calibrated { --ruler-height: 23px; padding: var(--ruler-height) 0 0 48px }
 .image-ruler { position: absolute; color: inherit; font: 11px system-ui; pointer-events: none }
 .image-ruler span { position: absolute; white-space: nowrap }
 #image-ruler-x { left: 48px; top: 0; height: 23px; border-bottom: 1px solid }
 #image-ruler-y { left: 0; top: 23px; width: 48px; border-right: 1px solid }
 #image-ruler-x span { bottom: 0; border-left: 1px solid; padding: 0 2px 4px }
 #image-ruler-y span { right: 0; border-top: 1px solid; padding: 0 4px 0 0 }
-#image-preview-content { display: block; max-width: 100%; max-height: 75vh; object-fit: contain; margin: auto }
+#image-preview-content { display: block; max-width: 100%; max-height: calc(100cqh - var(--ruler-height)); object-fit: contain; margin: auto }
+#image-preview-content { cursor: grab; user-select: none }
+#image-preview-viewport.dragging, #image-preview-viewport.dragging #image-preview-content { cursor: grabbing }
 #image-preview-content.zoomed { max-width: none; max-height: none }
 #image-preview-content[hidden] { display: none }
 #camera-dialog-status, #layout-dialog-status { color: #ffcf85 }
@@ -94,16 +102,20 @@ td, th { padding: 8px; border-bottom: 1px solid #354555; text-align: left; verti
 #mvs-toggle-view { margin-inline-start: auto }
 #camera-run-grid.compact .mvs-detail { display: none }
 #camera-reference-preview { display: block; max-width: 100%; max-height: 60vh; object-fit: contain }
+#reference-samples-list { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)) }
 #reference-samples-list.list-view { grid-template-columns: 1fr }
 #reference-samples-list.list-view .reference-sample-card { display: flex; align-items: center; gap: 14px }
-#reference-samples-list.list-view .reference-sample-select { position: static; order: 0; flex: 0 0 auto; margin: 0 }
-#reference-samples-list.list-view .reference-sample-preview { flex: 0 0 min(180px, 30%); margin: 0 }
+#reference-samples-list.list-view .reference-sample-select { position: static; flex: 0 0 auto; flex-direction: row-reverse; margin: 0 }
+#reference-samples-list.list-view .reference-sample-preview { flex: 0 0 min(270px, 45%); margin: 0 }
 #reference-samples-list.list-view .reference-sample-preview img { height: 96px !important }
 #reference-samples-list.list-view .reference-sample-info { flex: 1; min-width: 0 }
-#reference-samples-list.list-view .reference-sample-info p { overflow-wrap: anywhere }
+#reference-samples-list.list-view .reference-sample-info { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px }
+#reference-samples-list.list-view .reference-sample-name,
+#reference-samples-list.list-view .reference-sample-hash-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .reference-sample-card { position: relative }
 .reference-sample-select { position: absolute; top: 20px; right: 20px; z-index: 1; display: flex; align-items: center; gap: 6px;
   margin: 0; padding: 4px 7px; border-radius: 5px; background: #18232fdf }
+#reference-samples-list:not(.selection-mode) .reference-sample-select { visibility: hidden }
 .reference-sample-title { display: flex; align-items: center; gap: 5px; min-width: 0 }
 .reference-sample-copy { flex: 0 0 auto; padding: 2px 5px; line-height: 1 }
 .reference-sample-name, .reference-sample-hash-value { overflow-wrap: anywhere; font-variant-ligatures: none }
@@ -159,7 +171,11 @@ a { color: #9bcfff }
 </aside>
 <main class="content">
 <p id="notice" role="status"></p>
-<section class="panel" id="cameras-page" aria-labelledby="cameras-title">
+<div class="panel" id="page-loading">
+  <p id="page-loading-message" role="status">正在加载页面…</p>
+  <button id="page-loading-retry" type="button" hidden>重新加载</button>
+</div>
+<section class="panel" id="cameras-page" aria-labelledby="cameras-title" data-page-loading hidden>
   <h2 id="cameras-title" tabindex="-1">设备配置</h2>
   <div class="row row-end"><button id="camera-add" type="button">新增</button></div>
   <dialog id="camera-dialog" aria-labelledby="camera-dialog-title">
@@ -272,14 +288,14 @@ a { color: #9bcfff }
     </div>
   </div>
 </section>
-<section class="panel" id="camera-run-page" aria-labelledby="camera-run-title" hidden>
+<section class="panel" id="camera-run-page" aria-labelledby="camera-run-title" data-page-loading hidden>
   <h2 id="camera-run-title" tabindex="-1">采集检测</h2>
   <div class="row">
     <label>采集布局<select id="layout-selection" disabled></select></label>
     <span id="mvs-layout-name"></span>
   </div>
   <p id="mvs-layout-unavailable" hidden></p>
-  <form id="mvs-workcell">
+  <form id="mvs-workcell" hidden>
     <div class="grid">
       <label id="mvs-speed-field">面阵走纸速度（m/min）<input name="speed_m_min" type="number" min=".1" max="300" step=".1" value="15" required></label>
     </div>
@@ -307,7 +323,7 @@ a { color: #9bcfff }
     <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
   </div>
   <p id="mvs-injection-status" role="status" hidden></p>
-  <p id="camera-run-empty">暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
+  <p id="camera-run-empty" hidden>暂无已启用的 MVS 相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
   <div id="mvs-coverage"></div>
   <div id="camera-run-grid" hidden>
     <div class="scroll">
@@ -354,7 +370,7 @@ a { color: #9bcfff }
   <canvas id="mvs-map" width="720" height="170" style="display:block;width:100%;height:170px" role="img" aria-label="MVS 缺陷位置图，横轴为估算卷长，纵轴为幅宽。"></canvas>
   <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>检测计时</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
 </section>
-<section class="panel" id="service-management-page" aria-labelledby="service-management-title" hidden>
+<section class="panel" id="service-management-page" aria-labelledby="service-management-title" data-page-loading hidden>
   <h2 id="service-management-title" tabindex="-1">服务管理</h2>
   <div class="row"><button id="services-refresh" type="button">刷新状态</button><span id="services-layout"></span></div>
   <dialog id="service-deployment-dialog">
@@ -416,7 +432,7 @@ a { color: #9bcfff }
   </form>
   <p id="migration-status" role="status"></p>
 </section>
-<section class="panel" id="collector-settings-page" aria-labelledby="collector-settings-title" hidden>
+<section class="panel" id="collector-settings-page" aria-labelledby="collector-settings-title" data-page-loading hidden>
   <h2 id="collector-settings-title" tabindex="-1">采集配置</h2>
   <form id="collector-settings">
     <div class="row">
@@ -477,7 +493,7 @@ a { color: #9bcfff }
     <p id="collector-settings-status" role="status"></p>
   </form>
 </section>
-<section class="panel" id="camera-layout-page" aria-labelledby="camera-layout-title" hidden>
+<section class="panel" id="camera-layout-page" aria-labelledby="camera-layout-title" data-page-loading hidden>
   <h2 id="camera-layout-title" tabindex="-1">相机布局</h2>
   <div class="row row-end">
     <button id="layout-new" type="button" disabled>新增</button>
@@ -510,7 +526,7 @@ a { color: #9bcfff }
     </form>
   </dialog>
 </section>
-<section class="panel" id="reference-samples-page" aria-labelledby="reference-samples-title" hidden>
+<section class="panel" id="reference-samples-page" aria-labelledby="reference-samples-title" data-page-loading hidden>
   <div class="reference-samples-heading">
     <h2 id="reference-samples-title" tabindex="-1">参考图管理</h2>
     <div class="reference-samples-heading-actions">
@@ -528,14 +544,14 @@ a { color: #9bcfff }
   <div class="row">
     <label><input type="radio" name="reference-samples-view" value="capture" checked>采集样图</label>
     <label><input type="radio" name="reference-samples-view" value="mean">均值图</label>
-    <button id="reference-samples-select-all" type="button" hidden>全选</button>
-    <button id="reference-samples-mean" type="button" hidden disabled>均值处理</button>
-    <button id="reference-samples-delete-selected" type="button" class="danger" disabled hidden>删除选中</button>
+    <button id="reference-samples-select-all" type="button" class="reference-samples-action" hidden>全选</button>
+    <button id="reference-samples-mean" type="button" class="reference-samples-action" hidden disabled>均值处理</button>
+    <button id="reference-samples-delete-selected" type="button" class="reference-samples-action danger" disabled hidden>删除选中</button>
   </div>
   <p id="reference-samples-status" role="status"></p>
   <div id="reference-samples-list" class="grid"></div>
 </section>
-<section class="panel" id="recipe-page" aria-labelledby="recipe-title" hidden>
+<section class="panel" id="recipe-page" aria-labelledby="recipe-title" data-page-loading hidden>
   <h2 id="recipe-title" tabindex="-1">缺陷检测配置</h2>
   <p>全局阈值用于下次启动的采集、仿真和图片回放。各相机在「设备配置」选择检测项目和参考图。</p>
   <form id="recipe">
@@ -606,7 +622,7 @@ a { color: #9bcfff }
     <div id="trial-results" class="grid"></div>
   </fieldset>
 </section>
-<section class="panel" id="results-page" aria-labelledby="results-title" hidden>
+<section class="panel" id="results-page" aria-labelledby="results-title" data-page-loading hidden>
   <h2 id="results-title" tabindex="-1">检测结果</h2>
   <div class="row"><select id="camera-filter" aria-label="相机筛选"><option value="">所有来源</option></select>
     <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option selected>NG</option><option value="INCOMPLETE">未完成</option></select>
@@ -670,7 +686,10 @@ a { color: #9bcfff }
 <dialog id="image-preview-dialog" aria-labelledby="image-preview-title">
   <header>
     <h2 id="image-preview-title">图片预览</h2>
-    <form method="dialog"><button autofocus>关闭</button></form>
+    <form method="dialog">
+      <button id="image-preview-window-toggle" type="button">最大化</button>
+      <button autofocus>关闭</button>
+    </form>
   </header>
   <p id="image-preview-status" role="status" hidden></p>
   <div id="image-preview-toolbar" aria-label="图片缩放" role="group">
@@ -683,7 +702,7 @@ a { color: #9bcfff }
     <div id="image-preview-stage">
       <div id="image-ruler-x" class="image-ruler" aria-label="横向标尺，毫米" hidden></div>
       <div id="image-ruler-y" class="image-ruler" aria-label="纵向标尺，毫米" hidden></div>
-      <img id="image-preview-content" alt="" hidden>
+      <img id="image-preview-content" alt="" draggable="false" hidden>
     </div>
   </div>
 </dialog>
@@ -707,10 +726,33 @@ const lossLabels = {frame_gaps:'SDK 帧号缺口', incomplete:'残帧', convert_
   pool_drops:'帧池已满', capture_drops:'检测队列已满', writer_drops:'写盘队列已满'};
 let refreshVersion = 0;
 let renderedCameraVersion = 0;
+let recipeThresholdsReady = false, recipeTrialChoicesReady = false;
 const menu = [...byId('main-nav').querySelectorAll('a')];
 
 function menuPanel(link) {
   return byId(link.hash === '#production-demo-page' ? 'demo-page' : link.hash.slice(1));
+}
+
+function renderPageLoading() {
+  const panel = document.querySelector('.content > section[data-page-loading]:not([hidden])');
+  const error = panel?.dataset.pageLoading;
+  byId('page-loading').hidden = !panel;
+  byId('page-loading-message').textContent = error || '正在加载页面…';
+  byId('page-loading-retry').hidden = !error;
+}
+
+function finishPageLoad(id) {
+  const panel = byId(id);
+  if (!panel.hasAttribute('data-page-loading')) return;
+  panel.removeAttribute('data-page-loading');
+  renderPageLoading();
+}
+
+function reportPageLoadError(id, error) {
+  const panel = byId(id);
+  if (!panel.hasAttribute('data-page-loading')) return;
+  panel.dataset.pageLoading = '页面加载失败 · ' + error.message;
+  renderPageLoading();
 }
 
 function showPage(focus = false) {
@@ -723,10 +765,11 @@ function showPage(focus = false) {
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
+  renderPageLoading();
   if (panel.id !== 'cameras-page' && cameraDialog.open && !cameraSaving) cameraDialog.close();
-  if (focus && panel.id === 'recipe-page') refreshTrialChoices().catch(error => notice(error.message));
+  if (focus && panel.id === 'recipe-page') loadRecipeTrialChoices();
   if (focus) {
-    panel.querySelector('h2').focus();
+    if (!panel.hasAttribute('data-page-loading')) panel.querySelector('h2').focus();
     window.scrollTo(0, 0);
   }
 }
@@ -735,6 +778,7 @@ function navigate(page) {
   showPage();
 }
 window.addEventListener('hashchange', () => showPage(true));
+byId('page-loading-retry').addEventListener('click', () => location.reload());
 showPage();
 
 async function api(path, options) {
@@ -764,8 +808,10 @@ function updateReferenceSampleSelection() {
   const selectAll = byId('reference-samples-select-all');
   selectAll.disabled = selectable.length === 0;
   selectAll.textContent = selectable.length > 0 && selected.length === selectable.length ? '取消全选' : '全选';
-  byId('reference-samples-delete-selected').disabled = selected.length === 0;
-  byId('reference-samples-delete-selected').textContent = selected.length ? `删除选中（${selected.length}）` : '删除选中';
+  const deleteSelected = byId('reference-samples-delete-selected');
+  deleteSelected.disabled = selected.length === 0;
+  deleteSelected.title = selected.length ? `删除选中（${selected.length}）` : '删除选中';
+  deleteSelected.setAttribute('aria-label', deleteSelected.title);
   byId('reference-samples-mean').disabled = selected.length === 0;
 }
 function updateReferenceSampleActions() {
@@ -776,8 +822,7 @@ function middleEllipsis(value, keep = 12) {
   if (value.length <= keep * 2 + 3) return value;
   return value.slice(0, keep) + '...' + value.slice(-keep);
 }
-async function copyReferenceSampleMeta(image) {
-  const value = `${image.path} ${image.sha256}`;
+async function copyReferenceSampleValue(value, label) {
   try {
     await navigator.clipboard.writeText(value);
   } catch {
@@ -790,7 +835,19 @@ async function copyReferenceSampleMeta(image) {
     input.remove();
     if (!copied) throw new Error('无法复制到剪贴板');
   }
-  notice('已复制文件名和 SHA-256');
+  notice(`已复制${label}`);
+}
+function referenceSampleCopyButton(value, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'reference-sample-copy';
+  button.textContent = '⧉';
+  button.title = `复制${label}`;
+  button.setAttribute('aria-label', button.title);
+  button.addEventListener('click', () => {
+    copyReferenceSampleValue(value, label).catch(error => notice(error.message));
+  });
+  return button;
 }
 async function loadReferenceSampleCameras() {
   const result = await api('/api/reference-samples/cameras');
@@ -801,6 +858,7 @@ async function loadReferenceSampleCameras() {
   if (referenceSampleCameras.some(camera => String(camera.camera_number) === selected))
     referenceSamplesCamera.value = selected;
   await refreshReferenceSamples();
+  finishPageLoad('reference-samples-page');
 }
 async function refreshReferenceSamples() {
   const number = referenceSamplesCamera.value;
@@ -812,7 +870,6 @@ async function refreshReferenceSamples() {
   const view = document.querySelector('[name="reference-samples-view"]:checked')?.value ?? 'capture';
   const images = result.images.filter(image => view === 'mean'
     ? image.path.startsWith('mean/') : !image.path.startsWith('mean/'));
-  const selectionMode = referenceSamplesSelectionMode;
   for (const image of images) {
     const card = document.createElement('div');
     card.className = 'panel reference-sample-card';
@@ -820,7 +877,7 @@ async function refreshReferenceSamples() {
     info.className = 'reference-sample-info';
     const selectLabel = document.createElement('label');
     selectLabel.className = 'reference-sample-select';
-    selectLabel.hidden = !selectionMode || image.current;
+    selectLabel.hidden = image.current;
     if (!image.current) {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
@@ -844,28 +901,16 @@ async function refreshReferenceSamples() {
     name.className = 'reference-sample-name';
     name.textContent = middleEllipsis(image.path, 14) + (image.current ? ' · 当前生效' : '');
     name.title = image.path + (image.current ? ' · 当前生效' : '');
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.className = 'reference-sample-copy';
-    copy.textContent = '⧉';
-    copy.title = '复制文件名和 SHA-256';
-    copy.setAttribute('aria-label', copy.title);
-    copy.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      copyReferenceSampleMeta(image).catch(error => notice(error.message));
-    });
-    title.append(name, copy);
+    title.append(name, referenceSampleCopyButton(image.path, '样图名称'));
     const hash = document.createElement('p');
-    hash.className = 'reference-hash';
+    hash.className = 'reference-sample-title reference-hash';
     const hashValue = document.createElement('span');
     hashValue.className = 'reference-sample-hash-value';
-    hashValue.textContent = middleEllipsis(image.sha256, 12);
+    hashValue.textContent = 'SHA-256 ' + middleEllipsis(image.sha256, 12);
     hashValue.title = image.sha256;
-    hash.append(document.createTextNode('SHA-256 '), hashValue);
-    info.append(title);
-    info.append(hash);
-    card.append(selectLabel, preview, info);
+    hash.append(hashValue, referenceSampleCopyButton(image.sha256, 'SHA-256'));
+    info.append(title, hash);
+    card.append(preview, info, selectLabel);
     list.append(card);
   }
   updateReferenceSampleSelection();
@@ -881,8 +926,14 @@ on('reference-samples-selection-toggle', 'click', () => {
   byId('reference-samples-selection-toggle').textContent = referenceSamplesSelectionMode ? '取消' : '选择';
   byId('reference-samples-select-all').hidden = !referenceSamplesSelectionMode;
   byId('reference-samples-delete-selected').hidden = !referenceSamplesSelectionMode;
+  const list = byId('reference-samples-list');
+  list.classList.toggle('selection-mode', referenceSamplesSelectionMode);
+  if (!referenceSamplesSelectionMode) {
+    for (const checkbox of list.querySelectorAll('.reference-sample-checkbox:checked'))
+      checkbox.checked = false;
+  }
   updateReferenceSampleActions();
-  refreshReferenceSamples();
+  updateReferenceSampleSelection();
 });
 on('reference-samples-select-all', 'click', () => {
   const checkboxes = [...byId('reference-samples-list').querySelectorAll('.reference-sample-checkbox')];
@@ -928,10 +979,15 @@ on('reference-samples-upload-file', 'change', async event => {
   await api('/api/reference-samples/' + encodeURIComponent(number) + '/upload', {method:'POST', body:file});
   await refreshReferenceSamples();
 });
-window.addEventListener('hashchange', () => {
-  if (location.hash === '#reference-samples-page') loadReferenceSampleCameras().catch(error => notice(error.message));
-});
-if (location.hash === '#reference-samples-page') loadReferenceSampleCameras().catch(error => notice(error.message));
+function openReferenceSamples() {
+  if (byId('reference-samples-page').hidden) return;
+  loadReferenceSampleCameras().catch(error => {
+    reportPageLoadError('reference-samples-page', error);
+    notice(error.message);
+  });
+}
+window.addEventListener('hashchange', openReferenceSamples);
+openReferenceSamples();
 function notice(message = '') { byId('notice').textContent = message; }
 function confirmAction(title, message, acceptLabel = '确定', destructive = false) {
   const dialog = byId('confirm-dialog');
@@ -1705,7 +1761,7 @@ function renderCameraConfigs(cameras) {
 
 let pendingResultStats = null;
 function refreshResultStats(camera) {
-  if (pendingResultStats) return;
+  if (pendingResultStats) return pendingResultStats;
   const status = byId('stats');
   if (status.dataset.camera !== camera) status.textContent = '正在加载统计…';
   pendingResultStats = api('/api/stats?' + new URLSearchParams({camera_id:camera}))
@@ -1721,6 +1777,7 @@ function refreshResultStats(camera) {
       status.textContent = '统计加载失败';
     })
     .finally(() => { pendingResultStats = null; });
+  return pendingResultStats;
 }
 
 async function refresh() {
@@ -1741,12 +1798,13 @@ async function refresh() {
     cameraFilter.replaceChildren(new Option('所有来源', ''), ...cameras.map(c => new Option(c.name, c.id)));
     cameraFilter.value = selectedCamera;
     if (!draggingCameraSwitch) renderCameraConfigs(cameras);
+    finishPageLoad('cameras-page');
   });
   if (!showResults) return refreshCameras;
-  refreshCameras.catch(error => {
+  const cameraFiltersReady = refreshCameras.catch(error => {
     if (version === refreshVersion && !byId('results-page').hidden) notice(error.message);
   });
-  refreshResultStats(camera);
+  const statsReady = refreshResultStats(camera);
   const page = await api('/api/results/page?' + filter);
   if (version !== refreshVersion) return;
   pageInfo = page;
@@ -1829,6 +1887,10 @@ async function refresh() {
   byId('page-summary').textContent = `第 ${page.page} / ${page.pages} 页，共 ${page.total} 条`;
   byId('previous-page').disabled = page.page <= 1;
   byId('next-page').disabled = page.page >= page.pages;
+  if (byId('results-page').hasAttribute('data-page-loading')) {
+    await Promise.all([cameraFiltersReady, statsReady]);
+    finishPageLoad('results-page');
+  }
 }
 for (const field of ['mode', 'scan_type', 'line_clock', 'sensor_mode', 'line_view', 'pixel_format']) cameraForm.elements[field].addEventListener('change', modeFields);
 for (const field of ['pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateSdkFields);
@@ -1988,6 +2050,9 @@ async function loadDetectionThresholds() {
       ? '采集服务尚未加载全局参数接口。请在停采后重启采集服务，再重新读取。'
       : '无法读取全局检测参数，请确认采集服务正常运行后重试。';
     retry.hidden = false;
+  } finally {
+    recipeThresholdsReady = true;
+    if (recipeTrialChoicesReady) finishPageLoad('recipe-page');
   }
 }
 on('recipe-retry', 'click', loadDetectionThresholds);
@@ -2085,7 +2150,13 @@ on('trial-history', 'change', async event => {
   const result = await api('/api/detection-trials/' + encodeURIComponent(id));
   if (event.target.value === id && !event.target.disabled) renderDetectionTrial(result);
 });
-if (!byId('recipe-page').hidden) refreshTrialChoices().catch(error => notice(error.message));
+function loadRecipeTrialChoices() {
+  refreshTrialChoices().catch(error => notice(error.message)).finally(() => {
+    recipeTrialChoicesReady = true;
+    if (recipeThresholdsReady) finishPageLoad('recipe-page');
+  });
+}
+if (!byId('recipe-page').hidden) loadRecipeTrialChoices();
 on('recipe', 'submit', async () => {
   const button = byId('save-recipe');
   if (button.disabled) return;
@@ -2140,8 +2211,14 @@ on('recipe-doc', 'click', () => {
 });
 on('simulation-source', 'change', loadCameraImageSource);
 on('use-captured-mean', 'change', updateCameraReferenceSource);
-on('edit-reference-preview', 'click', event => openImagePreview(event.currentTarget.href, '相机参考图'));
-on('camera-sample-preview', 'click', event => openImagePreview(event.currentTarget.href, '模拟样例图'));
+on('edit-reference-preview', 'click', event => {
+  event.preventDefault();
+  openImagePreview(event.currentTarget.href, '相机参考图');
+});
+on('camera-sample-preview', 'click', event => {
+  event.preventDefault();
+  openImagePreview(event.currentTarget.href, '模拟样例图');
+});
 on('upload-reference', 'click', () => {
   const input = byId('reference-file');
   input.value = '';
@@ -2231,7 +2308,11 @@ async function pollVisiblePage() {
   try {
     await refresh();
   } catch (error) {
-    if (!byId('cameras-page').hidden || !byId('results-page').hidden) notice(error.message);
+    for (const id of ['cameras-page', 'results-page']) {
+      if (byId(id).hidden) continue;
+      reportPageLoadError(id, error);
+      notice(error.message);
+    }
   } finally {
     refreshingVisiblePage = false;
   }
@@ -2378,6 +2459,40 @@ function updateImagePreviewScale() {
 on('image-preview-original', 'click', () => setImagePreviewScale(1));
 on('image-preview-enlarge', 'click', () => zoomImagePreview(1.25));
 on('image-preview-reduce', 'click', () => zoomImagePreview(0.8));
+
+const imagePreviewViewport = byId('image-preview-viewport');
+let imagePreviewDrag;
+imagePreviewViewport.addEventListener('pointerdown', event => {
+  if (event.pointerType !== 'mouse' || event.button !== 0 ||
+      event.target !== byId('image-preview-content')) return;
+  event.preventDefault();
+  imagePreviewViewport.focus({preventScroll: true});
+  imagePreviewViewport.setPointerCapture(event.pointerId);
+  imagePreviewDrag = {
+    pointerId: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    left: imagePreviewViewport.scrollLeft,
+    top: imagePreviewViewport.scrollTop,
+  };
+  imagePreviewViewport.classList.add('dragging');
+});
+imagePreviewViewport.addEventListener('pointermove', event => {
+  if (imagePreviewDrag?.pointerId !== event.pointerId) return;
+  imagePreviewViewport.scrollLeft = imagePreviewDrag.left + imagePreviewDrag.x - event.clientX;
+  imagePreviewViewport.scrollTop = imagePreviewDrag.top + imagePreviewDrag.y - event.clientY;
+});
+imagePreviewViewport.addEventListener('lostpointercapture', event => {
+  if (imagePreviewDrag?.pointerId !== event.pointerId) return;
+  imagePreviewDrag = undefined;
+  imagePreviewViewport.classList.remove('dragging');
+});
+
+on('image-preview-window-toggle', 'click', event => {
+  const maximized = byId('image-preview-dialog').classList.toggle('maximized');
+  event.currentTarget.textContent = maximized ? '恢复' : '最大化';
+  updateImagePreviewScale();
+});
 window.addEventListener('resize', () => {
   if (byId('image-preview-dialog').open) updateImagePreviewScale();
 });
@@ -2392,7 +2507,8 @@ function openImagePreview(url, title, cropMm) {
   const dialog = byId('image-preview-dialog');
   const image = byId('image-preview-content');
   const status = byId('image-preview-status');
-  byId('image-preview-title').textContent = title;
+  const heading = byId('image-preview-title');
+  heading.textContent = heading.title = title;
   image.hidden = true;
   imagePreviewCropMm = cropMm;
   image.classList.remove('zoomed');
@@ -2410,10 +2526,12 @@ function openImagePreview(url, title, cropMm) {
   image.src = url;
   if (!dialog.open) dialog.showModal();
 }
-byId('image-preview-dialog').addEventListener('close', () => {
+byId('image-preview-dialog').addEventListener('close', event => {
   const image = byId('image-preview-content');
   image.onload = image.onerror = null;
   image.removeAttribute('src');
+  event.currentTarget.classList.remove('maximized');
+  byId('image-preview-window-toggle').textContent = '最大化';
 });
 
 function appendImageLink(cell, url, label, modal = false, cropMm) {
@@ -2666,6 +2784,7 @@ async function refreshMvsLayouts() {
   layoutSelection.value = selectedMvsLayoutId;
   mvsLayoutsLoaded = true;
   updateLayoutSelectionControls();
+  if (mvsRenderedVersion) finishPageLoad('camera-run-page');
 }
 
 let loadedMvsSettings = false;
@@ -3154,7 +3273,6 @@ async function refreshMvsCell() {
     loadedMvsSettings = true;
   }
   const hasLine = status.scan_types.includes('line');
-  byId('mvs-workcell').hidden = true;
   const lineSpeeds = [...new Set((status.line_speeds ?? []).map(camera =>
     Number(camera.speed_m_min.toFixed(2))))];
   byId('mvs-derived-line-speed').hidden = !hasLine || !lineSpeeds.length;
@@ -3164,6 +3282,7 @@ async function refreshMvsCell() {
   byId('mvs-settings-status').textContent = '';
   renderMvsCameras(status.cameras, status.layout, status.unavailable, status.collector_groups);
   renderMvsResults(status);
+  if (mvsLayoutsLoaded) finishPageLoad('camera-run-page');
   const sampleStatus = await api('/api/reference-sample-captures');
   byId('mvs-reference-capture-progress').textContent = sampleStatus.captures
     .filter(capture => capture.saved < capture.limit)
@@ -3340,6 +3459,7 @@ async function refreshServices() {
     button(actions, '重启', () => controlCollectorService(group, 'restart', status.layout_id)).disabled =
       ['stopped', 'undeployed'].includes(group.state);
   }
+  finishPageLoad('service-management-page');
 }
 
 async function controlCollectorService(group, action, layoutId) {
@@ -3461,7 +3581,10 @@ async function controlWebService(action, web) {
 }
 
 function loadServicePage() {
-  refreshServices().catch(error => { serviceStatus.textContent = error.message; });
+  refreshServices().catch(error => {
+    reportPageLoadError('service-management-page', error);
+    serviceStatus.textContent = error.message;
+  });
 }
 
 on('services-refresh', 'click', refreshServices);
@@ -3599,7 +3722,9 @@ async function loadCollectorSettings() {
     if (data.settings) renderCollectorSettings(data.settings);
     collectorStatus.textContent = loadedCollectorGroup === null ? '请在「采集检测」选择包含采集组的布局。' :
       collectorGroupDeployed ? '' : '该组尚未部署，部署后可保存配置。';
+    finishPageLoad('collector-settings-page');
   } catch (error) {
+    reportPageLoadError('collector-settings-page', error);
     loadedCollectorGroup = null;
     collectorGroupDeployed = false;
     collectorBufferCameras = [];
@@ -3702,6 +3827,7 @@ async function pollMvsCell() {
     if (byId('notice').textContent === mvsTimeoutMessage) notice();
   } catch (error) {
     if (version !== mvsActionVersion || byId('camera-run-page').hidden) return;
+    reportPageLoadError('camera-run-page', error);
     notice(error.name === 'TimeoutError' ? mvsTimeoutMessage : error.message);
   } finally {
     mvsPolling = false;
@@ -3740,7 +3866,12 @@ on('layout-selection', 'change', async () => {
     refreshMvsLayouts().then(refreshMvsCell).catch(() => {});
   }
 });
-function openMvsLayouts() { refreshMvsLayouts().catch(error => notice(error.message)); }
+function openMvsLayouts() {
+  refreshMvsLayouts().catch(error => {
+    reportPageLoadError('camera-run-page', error);
+    notice(error.message);
+  });
+}
 window.addEventListener('hashchange', openMvsLayouts);
 openMvsLayouts();
 
@@ -3933,6 +4064,7 @@ async function refreshLayouts() {
   layoutLoaded = true;
   if (layoutId && !savedLayouts.some(layout => layout.id === layoutId)) closeLayoutEditor();
   else renderLayoutList();
+  finishPageLoad('camera-layout-page');
 }
 
 function confirmDiscardLayout() {
@@ -4026,8 +4158,14 @@ async function removeLayout(layout) {
     updateLayoutEditorControls();
   }
 }
-window.addEventListener('hashchange', () => refreshLayouts().catch(error => notice(error.message)));
-refreshLayouts().catch(error => notice(error.message));
+function openCameraLayouts() {
+  refreshLayouts().catch(error => {
+    reportPageLoadError('camera-layout-page', error);
+    notice(error.message);
+  });
+}
+window.addEventListener('hashchange', openCameraLayouts);
+openCameraLayouts();
 </script>
 </body>
 </html>
