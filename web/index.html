@@ -1941,7 +1941,7 @@ on('recipe-doc', 'click', () => {
   notice('已填入文档阈值，请点击「保存检测参数」');
 });
 on('simulation-source', 'change', loadCameraImageSource);
-on('use_captured_mean', 'change', updateCameraReferenceSource);
+on('use-captured-mean', 'change', updateCameraReferenceSource);
 on('edit-reference-preview', 'click', event => openImagePreview(event.currentTarget.href, '相机参考图'));
 on('camera-sample-preview', 'click', event => openImagePreview(event.currentTarget.href, '模拟样例图'));
 on('upload-reference', 'click', () => {
