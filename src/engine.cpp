@@ -391,7 +391,7 @@ struct SimulatedDefect {
     double angle = 0;
     double curvature = 0;
     double length = 0;
-    int damage_shape = 0;
+    int outline_shape = 0;
 };
 
 struct TissueRoll;
@@ -1653,7 +1653,7 @@ static void paint_simulated_defect(cv::Mat& image, const SimulatedDefect& defect
             strand.emplace_back(cvRound(point.x), cvRound(point.y));
         }
         cv::polylines(image, strand, false, defect.value, 1, cv::LINE_8);
-    } else if (kind == "damage" && defect.damage_shape != 0) {
+    } else if (defect.outline_shape != 0) {
         // Vertices are percentages of the injection box.
         static const std::vector<cv::Point> outlines[] = {
             {{0, 85}, {36, 0}, {100, 98}},
@@ -1662,7 +1662,7 @@ static void paint_simulated_defect(cv::Mat& image, const SimulatedDefect& defect
             {{0, 25}, {31, 0}, {100, 10}, {71, 43}, {100, 77}, {47, 100}, {7, 75}},
         };
         std::vector<cv::Point> contour;
-        const auto& outline = outlines[defect.damage_shape - 1];
+        const auto& outline = outlines[defect.outline_shape - 1];
         contour.reserve(outline.size());
         const int turns = cvRound(defect.angle / 45.0) % 4;
         for (auto point : outline) {
@@ -2093,6 +2093,11 @@ private:
                     cvCeil(std::abs(std::sin(radians)) * hair_length + 2 * pad)};
             size.width = std::max(3, size.width);
             size.height = std::max(3, size.height);
+        } else if (mark.code == 's') {
+            const double scale = std::uniform_real_distribution<double>(0.75, 1.65)(rng_);
+            const double aspect = std::uniform_real_distribution<double>(0.8, 1.25)(rng_);
+            size.width = std::max(3, cvRound(size.width * scale * aspect));
+            size.height = std::max(3, cvRound(size.height * scale / aspect));
         }
         if (mark.code != 'h') {
             size.width = std::min(size.width, surface_.width);
@@ -2105,13 +2110,15 @@ private:
         if (mark.code == 'b') value = cv::Scalar::all(std::uniform_int_distribution<int>(18, 115)(rng_));
         if (mark.code == 'h') value = cv::Scalar::all(std::uniform_int_distribution<int>(20, 105)(rng_));
         if (mark.code == 's') {
-            const auto pixel = clean_.at<cv::Vec3b>(box.tl() + cv::Point(box.width / 2, box.height / 2));
-            value = {double(pixel[0]), double(pixel[1] + (pixel[1] < 128 ? 75 : -75)),
-                     double(pixel[2] + (pixel[2] < 128 ? 90 : -90))};
-            if (std::abs(value[1] - value[2]) < 35) value[2] = pixel[2] < 128 ? 0 : 255;
+            static const cv::Scalar colors[] = {
+                {90, 120, 225}, {65, 167, 87}, {210, 132, 76},
+                {174, 89, 157}, {51, 169, 224}, {56, 97, 145},
+            };
+            value = colors[std::uniform_int_distribution<size_t>(0, std::size(colors) - 1)(rng_)];
         }
         SimulatedDefect defect{mark.name, box, value, angle, curvature, hair_length};
-        if (mark.code == 'd') defect.damage_shape = std::uniform_int_distribution<int>(0, 4)(rng_);
+        if (mark.code == 'd' || mark.code == 's')
+            defect.outline_shape = std::uniform_int_distribution<int>(0, 4)(rng_);
         paint_simulated_defect(image, defect);
         return defect;
     }
