@@ -2,6 +2,7 @@
 
 #include <opencv2/core.hpp>
 #include <array>
+#include <functional>
 #include <vector>
 
 enum class CudaPhase {
@@ -25,6 +26,7 @@ struct CudaLabelTiming {
 };
 
 using CudaLabelTimings = std::array<CudaLabelTiming, cuda_label_phases.size()>;
+using ImageStageSink = std::function<void(const char*, const cv::Mat&)>;
 
 struct MaskComponent {
     int label = 0, area = 0;
@@ -52,11 +54,13 @@ public:
     bool used_fused_fast_blackhat() const { return used_fused_fast_blackhat_; }
     const cv::cuda::GpuMat& dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                  const cv::Mat& search_area, const cv::Mat& observed, int contrast, int close_radius,
-                                 bool separate_hair);
+                                 bool separate_hair, const ImageStageSink& stages = {});
     const cv::cuda::GpuMat& damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
-                                   const cv::Mat& observed, bool transmitted, int min_gray);
+                                   const cv::Mat& observed, bool transmitted, int min_gray,
+                                   const ImageStageSink& stages = {});
     const cv::cuda::GpuMat& stain(const cv::Mat& frame, const cv::Mat& reference,
-                                  const cv::Mat& search_area, double threshold, double min_chroma);
+                                  const cv::Mat& search_area, double threshold, double min_chroma,
+                                  const ImageStageSink& stages = {});
     const cv::cuda::GpuMat& gray(const cv::Mat& frame);
     std::vector<MaskComponent> label(const cv::cuda::GpuMat& mask, CudaPhase phase);
     void enqueue_labels(const cv::cuda::GpuMat& mask, CudaPhase phase, bool deferred);
@@ -70,6 +74,7 @@ public:
     void crop_evidence(const std::vector<cv::Rect>& regions, std::vector<cv::Mat>& crops);
 
 private:
+    void capture_stage(const ImageStageSink& stages, const char* name, const cv::cuda::GpuMat& image);
     const cv::cuda::GpuMat& static_mask(const cv::Mat& mask);
     void start_phase(CudaPhase phase);
     void end_phase(CudaPhase phase);

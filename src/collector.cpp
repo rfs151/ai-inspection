@@ -333,6 +333,7 @@ struct Job {
     DefectInjection injection;
     std::deque<char> pending_injections;
     bool supports_injection = false;
+    unsigned long injection_skipped = 0;
     Json metrics = object(), threads = own(cJSON_CreateNull()), latest_ng = own(cJSON_CreateNull());
     Json requested_threads = own(cJSON_CreateNull());
     std::map<std::string, double> loss_counts;
@@ -413,6 +414,8 @@ public:
             const auto selected = mode == "manual" ? InjectionMode::manual :
                 mode == "automatic" ? InjectionMode::automatic : InjectionMode::off;
             DefectInjection settings{selected, rate, 0, std::nullopt};
+            settings.use_detection_limits = selected != InjectionMode::off &&
+                cJSON_IsTrue(get(command, "use_detection_limits"));
             if (const auto* rates = get(command, "rates"); rates) {
                 if (!cJSON_IsArray(rates) || cJSON_GetArraySize(rates) != 4)
                     throw RpcError(422, "需要提供四种缺陷的注入率");
@@ -442,6 +445,8 @@ public:
             if (selected == job.injection.mode && job.pending_injections.size() + queued.size() > 32)
                 throw RpcError(429, "缺陷注入队列已满");
             if (selected != job.injection.mode) job.pending_injections.clear();
+            if (selected != job.injection.mode || settings.use_detection_limits != job.injection.use_detection_limits)
+                job.injection_skipped = 0;
             job.injection = settings;
             job.pending_injections.insert(job.pending_injections.end(), queued.begin(), queued.end());
         } else if (action == "reference_capture") {
@@ -537,6 +542,8 @@ private:
             put(injection.get(), "mode", str(job.injection.mode == InjectionMode::manual ? "manual" :
                 job.injection.mode == InjectionMode::automatic ? "automatic" : "off"));
             put(injection.get(), "rate", num(job.injection.rate));
+            put(injection.get(), "use_detection_limits", boolean(job.injection.use_detection_limits));
+            put(injection.get(), "skipped", num(job.injection_skipped));
             if (job.injection.rates) {
                 auto rates = array();
                 for (double rate : *job.injection.rates) push(rates.get(), num(rate));
@@ -561,6 +568,7 @@ private:
         put(result.get(), "job_detection_options", boolean(true));
         put(result.get(), "job_pipeline_limits", boolean(true));
         put(result.get(), "job_warmup_options", boolean(true));
+        put(result.get(), "job_save_ok_original", boolean(true));
         auto jobs = array();
         for (auto& entry : jobs_) push(jobs.get(), snapshot(*entry.second));
         put(result.get(), "jobs", std::move(jobs));
@@ -820,6 +828,10 @@ private:
                             job->state = job->trigger ? "waiting_trigger" : "capturing";
                             job->error.clear();
                         }
+                    } else if (event == "injection_skipped") {
+                        std::lock_guard lock(job->mutex);
+                        if (job->injection.use_detection_limits)
+                            job->injection_skipped += number(get(message.get(), "count"));
                     } else if (event.empty()) {
                         {
                             std::lock_guard lock(job->mutex);
@@ -885,7 +897,7 @@ private:
         return {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("fused_fast_blackhat"), flag("batch_ccl"),
                 flag("batch_component_masks"), flag("gpu_evidence_crop"), flag("gpu_geometry"),
                 flag("profile"), flag("profile_ccl"), flag("warmup"), integer("max_evidence_images"),
-                flag("save_full_frame_on_evidence_limit"), flag("skip_on_fallback")};
+                flag("save_full_frame_on_evidence_limit"), flag("skip_on_fallback"), flag("save_ok_original")};
     }
 
     Json execute(const cJSON* command) {

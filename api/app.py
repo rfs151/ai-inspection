@@ -49,6 +49,10 @@ LOG = logging.getLogger(__name__)
 TISSUE_SAMPLE = ROOT / "samples" / "white-tissue.png"
 SAMPLE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".pgm", ".ppm", ".pbm"}
 DEFECT_TYPES = {"black_spot": "b", "hair": "h", "damage": "d", "color_stain": "s"}
+TRIAL_IMAGE_STAGES = {"input", "reference", "grayscale", "blackhat", "threshold", "roi-filtered",
+                      "reference-silhouette", "observed-silhouette", "silhouette-threshold",
+                      "chroma-mask", "delta-e", "candidate-mask",
+                      "components", "detections"}
 PIXEL_FORMATS = Literal["Auto", "Mono8", "BayerRG8", "BayerBG8", "BayerGR8", "BayerGB8",
                         "RGB8", "BGR8", "RGB8Packed", "BGR8Packed"]
 
@@ -202,6 +206,7 @@ class ActiveCollectorProfile(CollectorProfile):
     skip_on_fallback: bool = False
     max_evidence_images: int = Field(default=10, ge=1, le=1000)
     save_full_frame_on_evidence_limit: bool = False
+    save_ok_original: bool = False
     speed_m_min: float
     camera_rates: dict[str, CameraRateSettings] = Field(default_factory=dict)
 
@@ -285,6 +290,7 @@ class DefectInjectionRequest(BaseModel):
     kind: Literal["black_spot", "hair", "damage", "color_stain"] | None = None
     kinds: list[Literal["black_spot", "hair", "damage", "color_stain"]] = Field(default_factory=list, max_items=4)
     rates: tuple[float, float, float, float] | None = None
+    use_detection_limits: bool = False
     session: str
 
 
@@ -497,6 +503,8 @@ def result_row(row):
     legacy_image = result.pop("evidence", "")
     if result.get("full_frame_image"):
         result["full_frame_image"] = f"/api/results/{row['id']}/full-frame-image"
+    if result.get("ok_original_image"):
+        result["ok_original_image"] = f"/api/results/{row['id']}/ok-original"
     for index, defect in enumerate(result["defects"]):
         if defect.get("image") or legacy_image:
             defect["image"] = f"/api/results/{row['id']}/image/{index}"
@@ -724,7 +732,7 @@ class CameraRun:
                     "cpu_fast_blackhat", "fast_blackhat", "fused_fast_blackhat", "batch_ccl", "batch_component_masks",
                     "gpu_evidence_crop", "gpu_geometry",
                     "profile", "profile_ccl", "warmup", "max_evidence_images",
-                    "save_full_frame_on_evidence_limit", "skip_on_fallback")
+                    "save_full_frame_on_evidence_limit", "skip_on_fallback", "save_ok_original")
             }
             job["collection_settings"] = self.collection.dict()
         self.update(collector_rpc("start", group=self.group, job=job))
@@ -754,6 +762,7 @@ group_pids = {}
 group_supports_job_options = {}
 group_supports_pipeline_limits = {}
 group_supports_warmup_options = {}
+group_supports_save_ok_original = {}
 demo_workers = []
 jobs_lock = threading.Lock()
 camera_action_lock = threading.Lock()
@@ -823,12 +832,14 @@ def refresh_engine_state():
         group_supports_job_options.clear()
         group_supports_pipeline_limits.clear()
         group_supports_warmup_options.clear()
+        group_supports_save_ok_original.clear()
         for group, (state, error) in zip(groups, snapshots):
             group_errors[group] = error
             group_pids[group] = state.get("pid") if state else None
             group_supports_job_options[group] = bool(state and state.get("job_detection_options"))
             group_supports_pipeline_limits[group] = bool(state and state.get("job_pipeline_limits"))
             group_supports_warmup_options[group] = bool(state and state.get("job_warmup_options"))
+            group_supports_save_ok_original[group] = bool(state and state.get("job_save_ok_original"))
             if not state:
                 continue
             for job in state["jobs"]:
@@ -2111,6 +2122,8 @@ def current_mvs_batch(settings):
 def launch_camera(row, config, batch=None, layout=None, collection=None):
     group = camera_group(row["id"], layout, config)
     require_online([group])
+    if collection and collection.save_ok_original and group_supports_save_ok_original.get(group) is False:
+        raise HTTPException(409, f"采集组 {group} 尚不支持保存 OK 原图，请更新采集进程")
     buffers = None
     if layout:
         with closing(connect_db()) as db:
@@ -2383,19 +2396,20 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
 
 @app.post("/api/camera-run/{action}")
 @app.post("/api/camera-run/groups/{group}/{action}")
-def control_camera_run(action: Literal["start", "stop"], group: int | None = None, layout_id: str | None = None):
+def control_camera_run(action: Literal["start", "stop"], group: int | None = None,
+                       layout_id: str | None = None, save_ok_original: bool = False):
     with camera_action_lock:
         if layout_id is not None and current_deployment(DATA)[0] != layout_id:
             raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
-        result = apply_camera_run_action(action, group)
+        result = apply_camera_run_action(action, group, save_ok_original=save_ok_original)
         if "count" not in result:
             for target, settings in result.items():
                 validate_detection_backend(settings, target)
-            return apply_camera_run_action(action, group, gpu_checked=True)
+            return apply_camera_run_action(action, group, gpu_checked=True, save_ok_original=save_ok_original)
         return result
 
 
-def apply_camera_run_action(action, group, *, gpu_checked=False):
+def apply_camera_run_action(action, group, *, gpu_checked=False, save_ok_original=False):
     with jobs_lock, closing(connect_db()) as db:
         layout, assigned = selected_mvs_cameras(db)
         if group is not None:
@@ -2430,6 +2444,7 @@ def apply_camera_run_action(action, group, *, gpu_checked=False):
             target = camera_group(row["id"], layout, CameraConfig.parse_raw(row["config"]))
             if target not in profiles:
                 profiles[target] = mvs_settings(db, target)
+                profiles[target].save_ok_original = save_ok_original
             settings = profiles[target]
             pending.append((row, prepare_camera(row, thresholds, settings, layout), settings))
         require_online(profiles)
@@ -2473,6 +2488,8 @@ def control_defect_injection(camera_id: str, request: DefectInjectionRequest, la
             raise HTTPException(409, "采集会话已变化，请重新打开缺陷注入")
         if not run.state.get("defect_injection"):
             raise HTTPException(409, "当前采集不支持缺陷注入")
+        if request.use_detection_limits and "use_detection_limits" not in run.state["defect_injection"]:
+            raise HTTPException(409, "请更新并重启采集组以使用按检测配置注入")
         run.update(collector_rpc("defect_injection", group=run.group, deployment=deployment,
                                  id=camera_id, **request.dict(exclude_none=True)))
         return run.state["defect_injection"]
@@ -2517,19 +2534,20 @@ def reference_sample_capture_status():
 
 
 @app.post("/api/cameras/{camera_id}/{action}")
-def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"], layout_id: str | None = None):
+def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"],
+                   layout_id: str | None = None, save_ok_original: bool = False):
     with camera_action_lock:
         if layout_id is not None and current_deployment(DATA)[0] != layout_id:
             raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
-        result = apply_camera_action(camera_id, action)
+        result = apply_camera_action(camera_id, action, save_ok_original=save_ok_original)
         if isinstance(result, tuple):
             settings, target = result
             validate_detection_backend(settings, target)
-            return apply_camera_action(camera_id, action, gpu_checked=True)
+            return apply_camera_action(camera_id, action, gpu_checked=True, save_ok_original=save_ok_original)
         return result
 
 
-def apply_camera_action(camera_id, action, *, gpu_checked=False):
+def apply_camera_action(camera_id, action, *, gpu_checked=False, save_ok_original=False):
     with jobs_lock:
         row = camera_row(camera_id)
         run = runs.get(camera_id)
@@ -2551,6 +2569,7 @@ def apply_camera_action(camera_id, action, *, gpu_checked=False):
                         validate_layout(CameraLayout(**layout), hardware_rows(db), require_complete=True)
                     target = camera_group(camera_id, layout, raw)
                     settings = mvs_settings(db, target)
+                    settings.save_ok_original = save_ok_original
                     config = prepare_camera(row, detection_thresholds(db), None if virtual else settings, layout)
                 require_online([target])
                 require_job_options([target])
@@ -3064,7 +3083,8 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
 
 
 @app.post("/api/detection-trials")
-async def detection_trial(request: Request, camera_id: str, compare: bool = False, filename: str = ""):
+async def detection_trial(request: Request, camera_id: str, compare: bool = False, filename: str = "",
+                          defect_type: Literal["", "black_spot", "hair", "damage", "color_stain"] = ""):
     try:
         thresholds = DetectionThresholds.parse_raw(request.headers.get("X-Detection-Thresholds", ""))
     except ValueError as exc:
@@ -3072,6 +3092,8 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
     with closing(connect_db()) as db:
         row = camera_row(camera_id, db)
         config = CameraConfig.parse_raw(row["config"])
+        if defect_type and not getattr(config.recipe, defect_type):
+            raise HTTPException(422, "所选缺陷类型未在该相机上启用")
         layout = load_layout(db)
         group = camera_group(camera_id, layout if config.mode != "virtual_line" else None, config)
         position = layout_position(layout, camera_id)
@@ -3114,8 +3136,13 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
                     "trial-replay", str(source), str(target), *args, *[str(value or 0) for value in fov],
                     *physical_args(recipe), str(recipe.stain_area_mm2), detection_options(recipe),
                     str(width), str(height), str(channels), config.pixel_format,
+                    *([DEFECT_TYPES[defect_type]] if defect_type else []),
                 ], 60, group, gpu=profile.detection_backend == "gpu", detection_options=options)
             except HTTPException as exc:
+                if defect_type and exc.status_code == 422 and exc.detail in (
+                    "Invalid command or engine built without MVS", "Engine command failed"
+                ):
+                    raise HTTPException(409, f"请更新并重启采集组 {group} 的 C++ 进程以查看试检中间图") from exc
                 if exc.status_code == 422 and exc.detail == "不支持该引擎命令":
                     raise HTTPException(409, f"请更新并重启采集组 {group} 的 C++ 进程以使用单图试检") from exc
                 raise
@@ -3125,6 +3152,9 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
                 defect.pop("original_image", None)
             if result.get("full_frame_image"):
                 result["full_frame_image"] = f"{base}/full-frame"
+            if defect_type:
+                result["stages"] = [{"stage": stage, "image": f"{base}/stage/{stage}"}
+                                    for stage in result.get("stages", []) if stage in TRIAL_IMAGE_STAGES]
             observations[variant] = {**result, "recipe": recipe.dict(), "preview": f"{base}/preview"}
         filename = reference_filename(filename)
         if filename in ("", ".", ".."):
@@ -3134,6 +3164,7 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
         original_dir.mkdir()
         source.rename(original_dir / stored_name)
         trial = {"id": trial_id, "camera_id": camera_id, "camera_name": config.name, "filename": filename,
+                 "defect_type": defect_type,
                  "original_file": stored_name,
                  "camera_revision": row["revision"], "layout_id": layout["id"] if layout else None,
                  "group": group, "requested_backend": profile.detection_backend, "detection_options": options,
@@ -3251,6 +3282,20 @@ def detection_trial_full_frame(trial_id: str, variant: Literal["saved", "current
     return FileResponse(path, media_type="image/jpeg")
 
 
+@app.get("/api/detection-trials/{trial_id}/{variant}/stage/{stage}")
+def detection_trial_stage(trial_id: str, variant: Literal["saved", "current"], stage: str):
+    if stage not in TRIAL_IMAGE_STAGES:
+        raise HTTPException(404, "试检中间图不存在")
+    trial = saved_detection_trial(trial_id)
+    observation = trial["results"].get(variant, {})
+    if not any(item["stage"] == stage for item in observation.get("stages", [])):
+        raise HTTPException(404, "试检中间图不存在")
+    path = DATA / "trials" / trial_id / variant / f"stage-{stage}.png"
+    if not path.is_file():
+        raise HTTPException(404, "试检中间图不存在")
+    return FileResponse(path, media_type="image/png")
+
+
 @app.get("/api/detection-trials/{trial_id}/{variant}/preview")
 @app.get("/api/detection-trials/{trial_id}/{variant}/image/{defect_index}")
 def detection_trial_image(trial_id: str, variant: Literal["saved", "current"], defect_index: int | None = None):
@@ -3359,7 +3404,9 @@ def cleanup_evidence(stop):
             for row in batch:
                 after = row["rowid"]
                 run_id, name = row["run_id"], row["name"]
-                if re.fullmatch(r"[0-9a-f]{32}", run_id) and re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:-original)?\.jpg", name):
+                if re.fullmatch(r"[0-9a-f]{32}", run_id) and re.fullmatch(
+                    r"[0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-ok-original\.png)", name
+                ):
                     try:
                         (DATA / "runs" / run_id / name).unlink(missing_ok=True)
                     except OSError:
@@ -3389,6 +3436,7 @@ def clear_result_batch(db, scope, after, through, stop):
         for source, image in (
             ("inspections", "json_extract(result, '$.evidence')"),
             ("inspections", "json_extract(result, '$.full_frame_image')"),
+            ("inspections", "json_extract(result, '$.ok_original_image')"),
             ("inspections, json_each(inspections.result, '$.defects') AS defect",
              "json_extract(defect.value, '$.image')"),
             ("inspections, json_each(inspections.result, '$.defects') AS defect",
@@ -3518,6 +3566,22 @@ def full_frame_evidence(result_id: int):
     if not path.is_file():
         raise HTTPException(404, "整帧检测图不存在")
     return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/results/{result_id}/ok-original")
+def ok_original_image(result_id: int, download: bool = False):
+    with closing(connect_db()) as db:
+        row = db.execute("""
+            SELECT run_id, json_extract(result, '$.ok_original_image') AS filename
+            FROM inspections WHERE id=? AND verdict='OK'
+        """, (result_id,)).fetchone()
+    if row is None or not re.fullmatch(r"[0-9]+-ok-original\.png", row["filename"] or ""):
+        raise HTTPException(404, "OK 原图不存在")
+    path = DATA / "runs" / row["run_id"] / row["filename"]
+    if not path.is_file():
+        raise HTTPException(404, "OK 原图不存在")
+    return FileResponse(path, media_type="image/png", filename=path.name,
+                        content_disposition_type="attachment" if download else "inline")
 
 
 @app.get("/api/samples")

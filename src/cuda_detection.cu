@@ -476,10 +476,18 @@ const cv::cuda::GpuMat& CudaDetection::static_mask(const cv::Mat& mask) {
     return roi_;
 }
 
+void CudaDetection::capture_stage(const ImageStageSink& stages, const char* name, const cv::cuda::GpuMat& image) {
+    if (!stages) return;
+    stream_.waitForCompletion();
+    cv::Mat pixels;
+    image.download(pixels);
+    stages(name, pixels);
+}
+
 const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
                                            const cv::Mat& search_area, const cv::Mat& observed, int contrast,
                                            int close_radius,
-                                           bool separate_hair) {
+                                           bool separate_hair, const ImageStageSink& stages) {
     if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{"small_frame"};
     auto& filters = separate_hair ? hair_filters_ : spot_filters_;
     const bool fast = fast_blackhat_enabled() &&
@@ -512,19 +520,23 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
         used_fast_blackhat_ = true;
     } else {
         filters.blackhat->apply(luma, residual_, stream_);
+        capture_stage(stages, "blackhat", residual_);
     }
     end_phase(blackhat_phase);
     start_phase(mask_phase);
     if (!fast) cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
+    if (!search_area.empty() || close_radius) capture_stage(stages, "threshold", mask_);
     if (!search_area.empty()) {
         const auto& roi = static_mask(search_area);
         upload_pinned(observed, observed_, host_observed_, stream_);
         cv::cuda::bitwise_and(roi, observed_, roi_overlap_, cv::noArray(), stream_);
         filters.erode->apply(roi_overlap_, residual_, stream_);
         cv::cuda::bitwise_and(mask_, residual_, mask_, cv::noArray(), stream_);
+        if (close_radius) capture_stage(stages, "roi-filtered", mask_);
     }
     if (close_radius) close_->apply(mask_, residual_, stream_);
     end_phase(mask_phase);
+    capture_stage(stages, "candidate-mask", close_radius ? residual_ : mask_);
     return close_radius ? residual_ : mask_;
 }
 
@@ -549,7 +561,8 @@ int blackhat_mask_differences(const cv::Mat& image, int size, int contrast, bool
 }
 
 const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
-                                             const cv::Mat& observed, bool transmitted, int min_gray) {
+                                             const cv::Mat& observed, bool transmitted, int min_gray,
+                                             const ImageStageSink& stages) {
     start_phase(CudaPhase::damage_mask);
     if (transmitted) cv::cuda::threshold(luma, mask_, min_gray - 1, 255, cv::THRESH_BINARY, stream_);
     else {
@@ -559,11 +572,13 @@ const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, cons
         cv::cuda::bitwise_and(residual_, roi, mask_, cv::noArray(), stream_);
     }
     end_phase(CudaPhase::damage_mask);
+    capture_stage(stages, "candidate-mask", mask_);
     return mask_;
 }
 
 const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
-                                            const cv::Mat& search_area, double threshold, double min_chroma) {
+                                            const cv::Mat& search_area, double threshold, double min_chroma,
+                                            const ImageStageSink& stages) {
     if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
     start_phase(CudaPhase::stain_mask);
     const auto convert = [&](const cv::Mat& source, cv::cuda::GpuMat& output, cv::cuda::HostMem& host) {
@@ -584,10 +599,13 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
     color_difference<<<grid_for(frame.cols, frame.rows), dim3(32, 8), 0, raw>>>(
         color_, reference_, delta_, mask_, threshold, min_chroma, reinterpret_cast<int*>(uncertain_.data));
     check_cuda(cudaGetLastError());
+    capture_stage(stages, "delta-e", delta_);
+    if (!search_area.empty()) capture_stage(stages, "threshold", mask_);
     if (!search_area.empty()) {
         cv::cuda::bitwise_and(mask_, static_mask(search_area), mask_, cv::noArray(), stream_);
     }
     end_phase(CudaPhase::stain_mask);
+    capture_stage(stages, "candidate-mask", mask_);
     return mask_;
 }
 

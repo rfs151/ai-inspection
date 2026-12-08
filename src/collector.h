@@ -18,6 +18,7 @@ struct DetectionOptions {
     std::optional<int> max_evidence_images;
     std::optional<bool> save_full_frame_on_evidence_limit;
     std::optional<bool> skip_on_fallback;
+    std::optional<bool> save_ok_original;
 };
 
 struct PipelineLimits {
@@ -33,6 +34,7 @@ struct DefectInjection {
     double rate = 0;
     char kind = 0;
     std::optional<std::array<double, 4>> rates;
+    bool use_detection_limits = false;
 };
 
 struct EngineContext {
