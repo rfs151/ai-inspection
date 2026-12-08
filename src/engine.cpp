@@ -389,6 +389,7 @@ private:
 };
 
 struct SimulatedDefect {
+    enum class Shape { original, circle };
     const char* kind;
     cv::Rect box;
     cv::Scalar value;
@@ -396,7 +397,7 @@ struct SimulatedDefect {
     double curvature = 0;
     double length = 0;
     int outline_shape = 0;
-    bool filled_rectangle = false;
+    Shape shape = Shape::original;
 };
 
 struct TissueRoll;
@@ -1812,8 +1813,10 @@ static void paint_simulated_defect(cv::Mat& image, const SimulatedDefect& defect
     const auto& box = defect.box;
     const cv::Rect visible = (box - origin) & cv::Rect({}, image.size());
     if (visible.empty()) return;
-    if (defect.filled_rectangle) {
-        image(visible).setTo(defect.value);
+    if (defect.shape == SimulatedDefect::Shape::circle) {
+        const int radius = box.width / 2;
+        cv::circle(image, box.tl() + cv::Point(radius, radius) - origin,
+                   radius, defect.value, cv::FILLED, cv::LINE_8);
         return;
     }
     const auto kind = std::string_view(defect.kind);
@@ -2259,6 +2262,13 @@ private:
         cv::Size size;
     };
 
+    static cv::Size hair_box_size(double length, double angle, double curvature) {
+        const double radians = angle * CV_PI / 180;
+        const int pad = cvCeil(std::abs(curvature)) + 3;
+        return {cvCeil(std::abs(std::cos(radians)) * length + 2 * pad),
+                cvCeil(std::abs(std::sin(radians)) * length + 2 * pad)};
+    }
+
     std::optional<SimulatedDefect> draw_configured(cv::Mat& image, const Mark& mark, const Recipe& recipe, Fov fov) {
         const double pitch_x = fov.valid() ? fov.width / image.cols : 0;
         const double pitch_y = fov.valid() ? fov.height / image.rows : 0;
@@ -2285,54 +2295,61 @@ private:
         };
         const auto random = [&](int min, int max) { return std::uniform_int_distribution<int>(min, max)(rng_); };
         const size_t color_start = random(0, std::size(colors) - 1);
+        const int outline_start = random(0, 4);
         for (int attempt = 0; attempt < attempts && !engine_stopping(); ++attempt) {
             const bool retry_near_minimum = attempt >= attempts - 4;
+            SimulatedDefect defect{mark.name, {}, {}};
             cv::Size size;
             if (mark.code == 'h') {
-                const bool vertical = retry_near_minimum ? attempt % 2 != 0 : random(0, 1) != 0;
-                const double pitch = vertical ? pitch_y : pitch_x;
+                if (recipe.hair_max_width_px < 2) return std::nullopt;
+                defect.angle = retry_near_minimum ? (attempt % 2) * 90 : random(0, 179);
+                const double radians = defect.angle * CV_PI / 180;
+                const double pitch = std::hypot(pitch_x * std::cos(radians), pitch_y * std::sin(radians));
                 const double minimum = recipe.hair_mm > 0 ? 1 + recipe.hair_mm / pitch : recipe.hair_length;
-                const int available = vertical ? surface_.height : surface_.width;
-                const int across = vertical ? surface_.width : surface_.height;
-                if (std::max(minimum, recipe.hair_min_aspect) > available) continue;
-                const int max_width = std::min({recipe.hair_max_width_px, 2 * recipe.hair_kernel_radius,
-                                               across, int(available / recipe.hair_min_aspect)});
-                const int width = retry_near_minimum ? 1 : random(1, max_width);
-                const int min_length = cvCeil(std::max(minimum, recipe.hair_min_aspect * width));
-                const int max_length = std::min(available, std::max(2 * min_length, mark.size.width * 2));
-                const int length = retry_near_minimum ? min_length : random(min_length, max_length);
-                size = vertical ? cv::Size(width, length) : cv::Size(length, width);
+                const double min_length = std::max({12.0, minimum, 2 * recipe.hair_min_aspect});
+                if (min_length > std::hypot(surface_.width, surface_.height)) continue;
+                const double max_length = std::max(2 * min_length, 2.0 * mark.size.width);
+                defect.length = retry_near_minimum ? cvCeil(min_length) : random(cvCeil(min_length), cvCeil(max_length));
+                const double max_bow = std::min({0.10 * defect.length, double(recipe.hair_max_width_px - 1),
+                                                 defect.length / recipe.hair_min_aspect - 1});
+                if (max_bow < 1) continue;
+                const double bow = retry_near_minimum ? 1 : std::uniform_real_distribution<double>(1, max_bow)(rng_);
+                defect.curvature = random(0, 1) ? bow : -bow;
+                size = hair_box_size(defect.length, defect.angle, defect.curvature);
+            } else if (mark.code == 'b') {
+                int max_diameter = std::min(surface_.width, surface_.height);
+                if (recipe.spot_mm <= 0) max_diameter = std::min(max_diameter, recipe.spot_max_length_px);
+                const int max_radius = (max_diameter - 1) / 2;
+                const int min_radius = int(std::sqrt(required_area / CV_PI));
+                if (min_radius > max_radius) return std::nullopt;
+                const int sampling_limit = std::min(max_radius, std::max(min_radius + 1, recipe.spot_kernel_radius));
+                const int radius = retry_near_minimum ? std::min(sampling_limit, min_radius + attempt - (attempts - 4)) :
+                    random(min_radius, sampling_limit);
+                size = {2 * radius + 1, 2 * radius + 1};
+                defect.shape = SimulatedDefect::Shape::circle;
             } else {
-                const int side = cvCeil(std::sqrt(required_area));
-                const int pixel_limit = mark.code == 'b' && recipe.spot_mm <= 0
-                    ? recipe.spot_max_length_px : std::max(surface_.width, surface_.height);
-                const int max_width = std::min(surface_.width, pixel_limit);
-                const int max_height = std::min(surface_.height, pixel_limit);
-                const int min_width = std::max(1, cvCeil(required_area / max_height));
-                if (min_width > max_width) return std::nullopt;
-                const int base_width = std::clamp(side, min_width, max_width);
-                const int width_limit = mark.code == 'b' && recipe.spot_mm <= 0 ? max_width :
-                    std::min(max_width, 2 * std::max(base_width, mark.size.width));
+                // The sampled outline fills only part of its bounding box.
+                const int side = cvCeil(std::sqrt(required_area * 2));
+                const int min_width = std::max(1, cvCeil(required_area / surface_.height));
+                if (min_width > surface_.width) return std::nullopt;
+                const int base_width = std::clamp(side, min_width, surface_.width);
+                const int width_limit = std::min(surface_.width, 2 * std::max(base_width, mark.size.width));
                 size.width = retry_near_minimum ? base_width : random(base_width, width_limit);
-                int min_height = cvCeil(required_area / size.width);
-                int height_limit = mark.code == 'b' && recipe.spot_mm <= 0 ? max_height :
-                    std::min(max_height, 2 * std::max({side, min_height, mark.size.height}));
-                if (mark.code == 'b') {
-                    min_height = std::max(min_height, int(size.width / recipe.spot_max_aspect) + 1);
-                    height_limit = std::min(height_limit, cvCeil(size.width * recipe.spot_max_aspect) - 1);
-                }
+                const int min_height = cvCeil(required_area / size.width);
+                const int height_limit = std::min(surface_.height, 2 * std::max({side, min_height, mark.size.height}));
                 if (min_height > height_limit) continue;
                 size.height = retry_near_minimum ? std::clamp(size.width, min_height, height_limit) :
                     random(min_height, height_limit);
+                defect.outline_shape = (outline_start + attempt) % 5;
+                defect.angle = random(0, 3) * 45;
             }
             const auto position = random_position(size);
             if (!position) continue;
             const cv::Rect box(*position, size);
-            const cv::Scalar value = mark.code == 's' ? colors[(color_start + attempt) % std::size(colors)] :
+            defect.box = box;
+            defect.value = mark.code == 's' ? colors[(color_start + attempt) % std::size(colors)] :
                 cv::Scalar::all(mark.code == 'd' ? random(recipe.damage_min_gray, 255) :
                     retry_near_minimum ? 0 : random(0, 115));
-            SimulatedDefect defect{mark.name, box, value};
-            defect.filled_rectangle = true;
             const cv::Rect padded(box.x - padding, box.y - padding,
                                   box.width + 2 * padding, box.height + 2 * padding);
             const auto region = padded & frame;
@@ -2350,8 +2367,8 @@ private:
                 if (std::string_view(candidate.kind) != mark.name) return false;
                 const cv::Point center(candidate.box.x + candidate.box.width / 2,
                                        candidate.box.y + candidate.box.height / 2);
-                return local_box.contains(center) && candidate.box.contains(local_box.tl() + cv::Point(
-                    local_box.width / 2, local_box.height / 2));
+                return local_box.contains(center) && (mark.code == 'h' || candidate.box.contains(local_box.tl() +
+                    cv::Point(local_box.width / 2, local_box.height / 2)));
             };
             if (std::any_of(result.defects.begin(), result.defects.end(), matches)) {
                 paint_simulated_defect(image, defect);
@@ -2374,12 +2391,7 @@ private:
             const double scale = std::uniform_real_distribution<double>(0.65, 1.45)(rng_);
             hair_length = std::max(12, cvRound(size.width * scale));
             curvature = std::uniform_real_distribution<double>(-0.10, 0.10)(rng_) * hair_length;
-            const double radians = angle * CV_PI / 180.0;
-            const int pad = cvCeil(std::abs(curvature)) + 3;
-            size = {cvCeil(std::abs(std::cos(radians)) * hair_length + 2 * pad),
-                    cvCeil(std::abs(std::sin(radians)) * hair_length + 2 * pad)};
-            size.width = std::max(3, size.width);
-            size.height = std::max(3, size.height);
+            size = hair_box_size(hair_length, angle, curvature);
         } else if (mark.code == 's') {
             const double scale = std::uniform_real_distribution<double>(0.75, 1.65)(rng_);
             const double aspect = std::uniform_real_distribution<double>(0.8, 1.25)(rng_);
