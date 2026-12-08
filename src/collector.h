@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -38,7 +39,7 @@ struct EngineContext {
     std::function<void(const std::string&)> emit;
     std::function<bool(std::string&, bool)> take_command;
     std::function<DefectInjection()> take_injection;
-    std::function<void(const cv::Mat&)> save_reference_sample;
+    std::function<void(const cv::Mat&, std::uint64_t)> save_reference_sample;
     const std::atomic_bool* cancelled = nullptr;
     int cuda = -1;
     DetectionOptions options;

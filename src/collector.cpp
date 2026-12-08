@@ -741,13 +741,14 @@ private:
                     }
                     return injection;
                 };
-                context.save_reference_sample = [job](const cv::Mat& image) {
+                context.save_reference_sample = [job](const cv::Mat& image, std::uint64_t frame_number) {
                     std::lock_guard lock(job->mutex);
                     if (job->reference_capture_saved >= job->reference_capture_limit ||
                         job->reference_capture_limit <= 0) return;
                     const auto index = job->reference_capture_saved + 1;
                     std::ostringstream filename;
-                    filename << "frame-" << std::setw(4) << std::setfill('0') << index << ".png";
+                    filename << "frame-" << std::setw(4) << std::setfill('0') << index
+                             << "-sdk-" << frame_number << ".png";
                     const auto path = fs::path(job->reference_capture_directory) / filename.str();
                     if (!cv::imwrite(path.string(), image, {cv::IMWRITE_PNG_COMPRESSION, 1}))
                         throw std::runtime_error("无法保存参考样图 " + path.string());

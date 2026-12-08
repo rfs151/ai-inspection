@@ -2457,7 +2457,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
             }
         }
         if (!reference_only && engine_context && engine_context->save_reference_sample)
-            engine_context->save_reference_sample(*image);
+            engine_context->save_reference_sample(*image, frame_number);
         if (reference_only) {
             camera.close();
             if (!cv::imwrite(output.string(), *image, {cv::IMWRITE_PNG_COMPRESSION, 1}))

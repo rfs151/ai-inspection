@@ -3064,7 +3064,7 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
 
 
 @app.post("/api/detection-trials")
-async def detection_trial(request: Request, camera_id: str, compare: bool = False):
+async def detection_trial(request: Request, camera_id: str, compare: bool = False, filename: str = ""):
     try:
         thresholds = DetectionThresholds.parse_raw(request.headers.get("X-Detection-Thresholds", ""))
     except ValueError as exc:
@@ -3126,8 +3126,15 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
             if result.get("full_frame_image"):
                 result["full_frame_image"] = f"{base}/full-frame"
             observations[variant] = {**result, "recipe": recipe.dict(), "preview": f"{base}/preview"}
-        source.unlink()
-        trial = {"id": trial_id, "camera_id": camera_id, "camera_name": config.name,
+        filename = reference_filename(filename)
+        if filename in ("", ".", ".."):
+            filename = "upload"
+        stored_name = filename if len(os.fsencode(filename)) <= 255 else "upload"
+        original_dir = directory / "original"
+        original_dir.mkdir()
+        source.rename(original_dir / stored_name)
+        trial = {"id": trial_id, "camera_id": camera_id, "camera_name": config.name, "filename": filename,
+                 "original_file": stored_name,
                  "camera_revision": row["revision"], "layout_id": layout["id"] if layout else None,
                  "group": group, "requested_backend": profile.detection_backend, "detection_options": options,
                  "fov_mm": list(fov), "results": observations}
@@ -3144,11 +3151,68 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
 
 
 @app.get("/api/detection-trials")
-def detection_trial_history():
+def detection_trial_history(camera_id: str | None = None, page: int = Query(1, ge=1),
+                            page_size: int = Query(30, ge=1, le=100)):
+    where = "WHERE json_extract(result, '$.camera_id') = ?" if camera_id is not None else ""
+    values = (camera_id,) if camera_id is not None else ()
     with closing(connect_db()) as db:
-        rows = db.execute("""SELECT id, created_at, json_extract(result, '$.camera_name') AS camera_name
-                             FROM detection_trials ORDER BY created_at DESC, id DESC LIMIT 50""")
-        return [dict(row) for row in rows]
+        db.execute("BEGIN")
+        total = db.execute(f"SELECT COUNT(*) FROM detection_trials {where}", values).fetchone()[0]
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, pages)
+        rows = db.execute(f"""SELECT id, created_at, json_extract(result, '$.camera_name') AS camera_name,
+                                     json_extract(result, '$.filename') AS filename,
+                                     json_extract(result, '$.results.current.verdict') AS verdict,
+                                     json_extract(result, '$.results.current.elapsed_ms') AS elapsed_ms,
+                                     json_extract(result, '$.results.current.detection_backend') AS detection_backend,
+                                     json_array_length(result, '$.results.current.defects') AS defect_count,
+                                     (SELECT json_group_array(DISTINCT json_extract(defect.value, '$.type'))
+                                      FROM json_each(result, '$.results.current.defects') AS defect
+                                      WHERE json_type(defect.value, '$.type') = 'text') AS defect_types
+                              FROM detection_trials {where}
+                              ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
+                          (*values, page_size, (page - 1) * page_size))
+        items = [{**dict(row), "defect_types": json.loads(row["defect_types"])} for row in rows]
+        return {"items": items, "total": total, "page": page, "pages": pages}
+
+
+def remove_detection_trials(where: str, value: str, require_match: bool = False):
+    removed = []
+    try:
+        with closing(connect_db()) as db, db:
+            rows = db.execute(f"DELETE FROM detection_trials WHERE {where} RETURNING id", (value,)).fetchall()
+            if require_match and not rows:
+                raise HTTPException(404, "试检记录不存在")
+            for row in rows:
+                if not re.fullmatch(r"[0-9a-f]{32}", row["id"]):
+                    continue
+                directory = DATA / "trials" / row["id"]
+                target = directory.with_name(f".deleted-{uuid4().hex}")
+                try:
+                    directory.rename(target)
+                except FileNotFoundError:
+                    continue
+                removed.append((directory, target))
+    except BaseException:
+        for directory, target in reversed(removed):
+            target.rename(directory)
+        raise
+    for _, target in removed:
+        shutil.rmtree(target, ignore_errors=True)
+    return len(rows)
+
+
+@app.delete("/api/detection-trials")
+def delete_camera_detection_trials(camera_id: str = Query(..., min_length=1)):
+    return {"deleted": remove_detection_trials("json_extract(result, '$.camera_id') = ?", camera_id)}
+
+
+@app.delete("/api/detection-trials/{trial_id}", status_code=204)
+def delete_detection_trial(trial_id: str):
+    if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
+        raise HTTPException(404, "试检记录不存在")
+    remove_detection_trials("id = ?", trial_id, require_match=True)
+    return Response(status_code=204)
 
 
 @app.get("/api/detection-trials/{trial_id}")
@@ -3158,6 +3222,20 @@ def saved_detection_trial(trial_id: str):
     if row is None:
         raise HTTPException(404, "试检记录不存在")
     return {**json.loads(row["result"]), "created_at": row["created_at"]}
+
+
+@app.get("/api/detection-trials/{trial_id}/original")
+def detection_trial_original(trial_id: str):
+    if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
+        raise HTTPException(404, "试检原图不存在")
+    trial = saved_detection_trial(trial_id)
+    stored_name = trial.get("original_file")
+    if not stored_name:
+        raise HTTPException(404, "这条试检记录未保留原图")
+    path = DATA / "trials" / trial_id / "original" / stored_name
+    if not path.is_file():
+        raise HTTPException(404, "试检原图不存在")
+    return FileResponse(path, filename=trial["filename"], media_type="application/octet-stream")
 
 
 @app.get("/api/detection-trials/{trial_id}/{variant}/full-frame")
@@ -3219,7 +3297,7 @@ def results(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLETE"] 
 @app.get("/api/results/page")
 def result_page(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLETE"] = "",
                 page: int = Query(1, ge=1), limit: int = Query(30, ge=1, le=100),
-                through: int | None = Query(None, ge=0)):
+                through: int | None = Query(None, ge=0), include_total: bool = True):
     terms, values = result_filter(camera_id, verdict)
     with closing(connect_db()) as db, db:
         db.execute("BEGIN")
@@ -3228,7 +3306,18 @@ def result_page(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLET
         terms.append("id <= ?")
         values.append(through)
         where = " WHERE " + " AND ".join(terms)
-        total = db.execute(f"SELECT count(*) FROM inspections{where}", values).fetchone()[0]
+        if not include_total:
+            rows = db.execute(f"SELECT {RESULT_FIELDS} FROM inspections{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                              (*values, limit + 1, (page - 1) * limit)).fetchall()
+            return {"items": [result_row(row) for row in rows[:limit]], "page": page, "through": through,
+                    "has_next": len(rows) > limit}
+        if camera_id or verdict:
+            total = db.execute(f"SELECT count(*) FROM inspections{where}", values).fetchone()[0]
+        else:
+            # SQLite can count the narrowest index without reading result payloads.
+            total = db.execute("SELECT count(*) FROM inspections").fetchone()[0]
+            newer = db.execute("SELECT count(*) FROM inspections WHERE id > ?", (through,)).fetchone()[0]
+            total -= newer
         pages = max(1, (total + limit - 1) // limit)
         page = min(page, pages)
         rows = db.execute(f"SELECT {RESULT_FIELDS} FROM inspections{where} ORDER BY id DESC LIMIT ? OFFSET ?",
@@ -3354,8 +3443,20 @@ async def result_cleanup_status(request: Request, job_id: str):
     return dict(job)
 
 
+stats_query_slot = threading.BoundedSemaphore(1)
+
+
 @app.get("/api/stats")
 def stats(camera_id: str = ""):
+    if not stats_query_slot.acquire(blocking=False):
+        raise HTTPException(503, "检测统计查询繁忙")
+    try:
+        return inspection_stats(camera_id)
+    finally:
+        stats_query_slot.release()
+
+
+def inspection_stats(camera_id: str):
     terms, values = result_filter(camera_id, "")
     where = " WHERE " + " AND ".join(terms) if terms else ""
     counts = {"OK": 0, "NG": 0, "INCOMPLETE": 0}
@@ -3363,10 +3464,12 @@ def stats(camera_id: str = ""):
         db.execute("BEGIN")
         for row in db.execute(f"SELECT verdict, count(*) n FROM inspections{where} GROUP BY verdict", values):
             counts[row["verdict"]] = row["n"]
+        # OK frames have no defects. Skip their large JSON payloads in the live summary.
+        defect_where = " WHERE " + " AND ".join(["verdict IN ('NG', 'INCOMPLETE')", *terms])
         defects = dict(db.execute("""
             SELECT json_extract(item.value, '$.type'), count(*)
             FROM inspections, json_each(inspections.result, '$.defects') AS item
-        """ + where + " GROUP BY 1", values))
+        """ + defect_where + " GROUP BY 1", values))
     return {"counts": counts, "defects": defects,
             "ng_rate": counts["NG"] / max(1, counts["OK"] + counts["NG"])}
 

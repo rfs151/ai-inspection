@@ -7,8 +7,9 @@
 <script>
 try {
   if (localStorage.getItem('inspection-theme') === 'light') document.documentElement.dataset.theme = 'light';
+  if (localStorage.getItem('inspection-sidebar-hidden') === 'true') document.documentElement.dataset.sidebarHidden = 'true';
 } catch {
-  // The default theme also works when browser storage is unavailable.
+  // Use the default appearance when browser storage is unavailable.
 }
 </script>
 <style>
@@ -88,14 +89,19 @@ try {
 * { box-sizing: border-box }
 body { margin: 0 }
 .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh }
+html[data-sidebar-hidden="true"] .shell { grid-template-columns: minmax(0, 1fr) }
+html[data-sidebar-hidden="true"] .sidebar { display: none }
 .sidebar { position: sticky; top: 0; align-self: start; min-height: 100vh; padding: 24px 16px; background: var(--surface); border-right: 1px solid var(--border) }
 .sidebar h1 { padding: 0 8px }
 .sidebar nav { display: grid; gap: 6px }
-.sidebar nav a { padding: 9px 11px; border: 1px solid transparent; border-radius: 5px; color: var(--nav-text); text-decoration: none }
+.sidebar nav a { display: flex; align-items: center; gap: 8px; padding: 9px 11px; border: 1px solid transparent; border-radius: 5px; color: var(--nav-text); text-decoration: none }
+.menu-icon { flex: 0 0 1.25em; text-align: center; font-size: 16px; line-height: 1 }
 .sidebar nav a:hover { background: var(--control) }
 .sidebar nav a[aria-current="page"] { background: var(--selected); border-color: var(--selected-border); color: var(--selected-text) }
 .content { width: 100%; min-width: 0; padding: 10px 28px 24px }
 .page-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px }
+#sidebar-toggle { flex: none; padding: 3px 8px }
+.page-toolbar #notice { flex: 1; min-width: 0; overflow-wrap: anywhere }
 .theme-switch { display: flex; flex: none; gap: 4px }
 .theme-switch button { width: 26px; height: 26px; padding: 0; font-size: 15px; line-height: 1 }
 .theme-switch button[aria-pressed="true"] {
@@ -143,9 +149,9 @@ label[data-sdk-status="keep"] .sdk-status::before { content: "○"; font-size: 1
 button { cursor: pointer }
 button:hover { background: var(--hover) }
 button:disabled { opacity: .55; cursor: default }
-#camera-dialog, #layout-dialog, #confirm-dialog { width: min(960px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto;
+#camera-dialog, #layout-dialog, #confirm-dialog, #trial-detail { width: min(960px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto;
   padding: 18px; color: inherit; background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px }
-#camera-dialog::backdrop, #layout-dialog::backdrop, #confirm-dialog::backdrop { background: #080e16b3 }
+#camera-dialog::backdrop, #layout-dialog::backdrop, #confirm-dialog::backdrop, #trial-detail::backdrop { background: #080e16b3 }
 #confirm-dialog { width: min(480px, calc(100% - 28px)); padding: 20px }
 #confirm-message { line-height: 1.55; overflow-wrap: anywhere }
 #confirm-dialog .row { justify-content: flex-end; margin: 18px 0 0 }
@@ -157,6 +163,7 @@ button:disabled { opacity: .55; cursor: default }
 #image-preview-dialog header form { display: flex; flex: none; gap: 8px; white-space: nowrap }
 #image-preview-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 #image-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
+#image-preview-navigation { display: flex; align-items: center; gap: 8px }
 #image-preview-viewport { flex: 1; min-height: 0; overflow: auto; margin-top: 12px; container-type: size }
 #image-preview-stage { --ruler-height: 0px; position: relative; width: fit-content; max-width: 100%; margin: auto }
 #image-preview-stage.calibrated { --ruler-height: 23px; padding: var(--ruler-height) 0 0 48px }
@@ -240,23 +247,24 @@ a { color: var(--link) }
 </head>
 <body>
 <div class="shell">
-<aside class="sidebar">
+<aside class="sidebar" id="sidebar">
   <h1>相机缺陷检测</h1>
   <nav id="main-nav" aria-label="主菜单">
-    <a href="#camera-run-page" aria-current="page">采集检测</a>
-    <a href="#cameras-page">设备配置</a>
-    <a href="#camera-layout-page">相机布局</a>
-    <a href="#reference-samples-page">参考图管理</a>
-    <a href="#collector-settings-page">采集配置</a>
-    <a href="#recipe-page">缺陷检测配置</a>
-    <a href="#detection-trial-page">单图试检</a>
-    <a href="#results-page">检测结果</a>
-    <a href="#service-management-page">服务管理</a>
-    <a href="#data-migration-page">数据迁移</a>
+    <a href="#camera-run-page" aria-current="page"><span class="menu-icon" aria-hidden="true">◉</span>采集检测</a>
+    <a href="#cameras-page"><span class="menu-icon" aria-hidden="true">📷︎</span>设备配置</a>
+    <a href="#camera-layout-page"><span class="menu-icon" aria-hidden="true">▦</span>相机布局</a>
+    <a href="#reference-samples-page"><span class="menu-icon" aria-hidden="true">🖼︎</span>参考图管理</a>
+    <a href="#collector-settings-page"><span class="menu-icon" aria-hidden="true">🎚︎</span>采集配置</a>
+    <a href="#recipe-page"><span class="menu-icon" aria-hidden="true">⚙︎</span>缺陷检测配置</a>
+    <a href="#detection-trial-page"><span class="menu-icon" aria-hidden="true">🔍︎</span>单图试检</a>
+    <a href="#results-page"><span class="menu-icon" aria-hidden="true">☷</span>检测结果</a>
+    <a href="#service-management-page"><span class="menu-icon" aria-hidden="true">▤</span>服务管理</a>
+    <a href="#data-migration-page"><span class="menu-icon" aria-hidden="true">⇄</span>数据迁移</a>
   </nav>
 </aside>
 <main class="content">
 <div class="page-toolbar">
+  <button id="sidebar-toggle" type="button" aria-controls="sidebar" aria-expanded="true">☰ 隐藏菜单</button>
   <p id="notice" role="status"></p>
   <div class="theme-switch" role="group" aria-label="主题">
     <button id="theme-light" type="button" aria-label="浅色主题" title="浅色主题" aria-pressed="false">☀︎</button>
@@ -269,7 +277,7 @@ a { color: var(--link) }
 </div>
 <section class="panel" id="cameras-page" aria-labelledby="cameras-title" data-page-loading hidden>
   <h2 id="cameras-title" tabindex="-1">设备配置</h2>
-  <div class="row row-end"><button id="camera-add" type="button">新增</button></div>
+  <div class="row row-end"><button id="camera-add" type="button">新增设备</button></div>
   <dialog id="camera-dialog" aria-labelledby="camera-dialog-title">
     <h2 id="camera-dialog-title">相机配置</h2>
     <p id="camera-dialog-status" role="status" hidden></p>
@@ -588,7 +596,7 @@ a { color: var(--link) }
 <section class="panel" id="camera-layout-page" aria-labelledby="camera-layout-title" data-page-loading hidden>
   <h2 id="camera-layout-title" tabindex="-1">相机布局</h2>
   <div class="row row-end">
-    <button id="layout-new" type="button" disabled>新增</button>
+    <button id="layout-new" type="button" disabled>新增布局</button>
   </div>
   <p id="layout-empty" hidden>暂无已保存的布局。</p>
   <div id="layout-list" class="scroll" hidden>
@@ -707,13 +715,35 @@ a { color: var(--link) }
   <p id="trial-threshold-status" role="status">正在读取全局检测参数…</p>
   <form id="detection-trial" class="row">
     <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
-    <label>待检图<input type="file" id="trial-file" accept="image/*" required></label>
-    <label><input id="trial-compare" type="checkbox" checked>与已保存参数对照</label>
-    <button id="trial-submit" type="submit" disabled>试检当前参数</button>
+    <label>待检图片<input type="file" id="trial-file" accept="image/*" multiple required></label>
+    <label><input id="trial-compare" type="checkbox">与已保存参数对照</label>
+    <button id="trial-submit" type="submit" disabled>开始试检</button>
   </form>
-  <label>最近 50 次试检<select id="trial-history"><option value="">选择记录</option></select></label>
   <p id="trial-status" role="status"></p>
-  <div id="trial-results" class="grid"></div>
+  <ul id="trial-errors" hidden></ul>
+  <div class="reference-samples-heading">
+    <h3>试检历史</h3>
+    <button id="trial-delete-all" type="button" class="danger" disabled>全部删除</button>
+  </div>
+  <p id="trial-history-status" role="status">请选择相机。</p>
+  <div id="trial-history-table" class="scroll" hidden>
+    <table><thead><tr><th>试检时间</th><th>上传文件名</th><th>判定</th><th>缺陷类型</th><th>缺陷数</th><th>耗时</th><th>检测后端</th><th>操作</th></tr></thead>
+      <tbody id="trial-history"></tbody></table>
+  </div>
+  <div id="trial-pagination" class="row" aria-label="试检历史分页" hidden>
+    <button id="trial-previous" type="button">上一页</button>
+    <span id="trial-page-summary" aria-live="polite"></span>
+    <button id="trial-next" type="button">下一页</button>
+  </div>
+  <dialog id="trial-detail" aria-labelledby="trial-detail-title">
+    <div class="reference-samples-heading">
+      <h3 id="trial-detail-title">试检详情</h3>
+      <form method="dialog"><button type="submit" autofocus>关闭</button></form>
+    </div>
+    <p id="trial-detail-summary"></p>
+    <p><a id="trial-original-download" download hidden>下载原图</a></p>
+    <div id="trial-results" class="grid"></div>
+  </dialog>
 </section>
 <section class="panel" id="results-page" aria-labelledby="results-title" data-page-loading hidden>
   <h2 id="results-title" tabindex="-1">检测结果</h2>
@@ -785,11 +815,16 @@ a { color: var(--link) }
     </form>
   </header>
   <p id="image-preview-status" role="status" hidden></p>
-  <div id="image-preview-toolbar" aria-label="图片缩放" role="group">
+  <div id="image-preview-toolbar" aria-label="图片预览操作" role="group">
     <button id="image-preview-original" type="button" disabled>原始比例</button>
     <button id="image-preview-enlarge" type="button" disabled>放大</button>
     <button id="image-preview-reduce" type="button" disabled>缩小</button>
     <output id="image-preview-scale"></output>
+    <div id="image-preview-navigation" role="group" aria-label="参考图切换" hidden>
+      <button id="image-preview-previous" type="button">上一张</button>
+      <output id="image-preview-position" aria-live="polite"></output>
+      <button id="image-preview-next" type="button">下一张</button>
+    </div>
   </div>
   <div id="image-preview-viewport" tabindex="0" role="region" aria-label="图片查看区域">
     <div id="image-preview-stage">
@@ -820,6 +855,24 @@ for (const [theme, button] of themeButtons) {
     drawMvsMap();
   });
 }
+const sidebarToggle = byId('sidebar-toggle');
+function updateSidebarToggle() {
+  const hidden = document.documentElement.dataset.sidebarHidden === 'true';
+  sidebarToggle.setAttribute('aria-expanded', String(!hidden));
+  sidebarToggle.textContent = hidden ? '☰ 显示菜单' : '☰ 隐藏菜单';
+}
+updateSidebarToggle();
+sidebarToggle.addEventListener('click', () => {
+  const root = document.documentElement;
+  const hidden = root.dataset.sidebarHidden !== 'true';
+  root.dataset.sidebarHidden = String(hidden);
+  updateSidebarToggle();
+  try {
+    localStorage.setItem('inspection-sidebar-hidden', String(hidden));
+  } catch {
+    // The toggle still works when browser storage is unavailable.
+  }
+});
 const cameraForm = byId('camera'), recipeForm = byId('recipe'), cameraDialog = byId('camera-dialog');
 let cameraDialogTarget = null;
 let selectedVirtualGigE = false;
@@ -980,7 +1033,7 @@ async function refreshReferenceSamples() {
   const view = document.querySelector('[name="reference-samples-view"]:checked')?.value ?? 'capture';
   const images = result.images.filter(image => view === 'mean'
     ? image.path.startsWith('mean/') : !image.path.startsWith('mean/'));
-  for (const image of images) {
+  for (const [index, image] of images.entries()) {
     const card = document.createElement('div');
     card.className = 'panel reference-sample-card';
     const info = document.createElement('div');
@@ -999,7 +1052,10 @@ async function refreshReferenceSamples() {
     const preview = document.createElement('a');
     preview.className = 'reference-sample-preview';
     preview.href = image.image;
-    preview.addEventListener('click', event => { event.preventDefault(); openImagePreview(image.image, image.name); });
+    preview.addEventListener('click', event => {
+      event.preventDefault();
+      showReferencePreview(images, index);
+    });
     const img = document.createElement('img');
     img.src = image.image;
     img.alt = image.name;
@@ -1590,7 +1646,7 @@ async function loadSimulationSources(config) {
 function openCameraDialog(config = null) {
   const resume = !config && resumeNewCamera;
   resumeNewCamera = false;
-  byId('camera-add').textContent = '新增';
+  byId('camera-add').textContent = '新增设备';
   cameraDialogTarget = config;
   discoveredFrameSize = null;
   selectedVirtualGigE = false;
@@ -1870,35 +1926,43 @@ function renderCameraConfigs(cameras) {
 }
 
 let pendingResultStats = null;
+let resultStatsAttempt = null;
 function refreshResultStats(camera) {
-  if (pendingResultStats) return pendingResultStats;
+  if (pendingResultStats || (resultStatsAttempt?.camera === camera &&
+      Date.now() - resultStatsAttempt.time < 30000)) return;
+  resultStatsAttempt = {camera, time: Date.now()};
   const status = byId('stats');
   if (status.dataset.camera !== camera) status.textContent = '正在加载统计…';
-  pendingResultStats = api('/api/stats?' + new URLSearchParams({camera_id:camera}))
+  pendingResultStats = api('/api/stats?' + new URLSearchParams({camera_id:camera}),
+    {signal: AbortSignal.timeout(10000)})
     .then(stats => {
       if (byId('camera-filter').value !== camera) return;
       status.dataset.camera = camera;
       status.textContent = `OK ${stats.counts.OK} · NG ${stats.counts.NG} · 未完成 ${stats.counts.INCOMPLETE} · NG率 ${(stats.ng_rate * 100).toFixed(1)}% · ` +
         Object.entries(types).map(([kind,name]) => `${name} ${stats.defects[kind] || 0}`).join(' · ');
     })
-    .catch(() => {
+    .catch(error => {
       if (byId('camera-filter').value !== camera) return;
-      delete status.dataset.camera;
-      status.textContent = '统计加载失败';
+      if (status.dataset.camera !== camera) {
+        status.textContent = error.name === 'TimeoutError' ? '统计查询超时，将稍后重试。' : '统计加载失败，将稍后重试。';
+      }
     })
     .finally(() => { pendingResultStats = null; });
   return pendingResultStats;
 }
 
+let pendingCameraRefresh = null;
 async function refresh() {
   const showResults = !byId('results-page').hidden;
   if (!showResults && byId('cameras-page').hidden) return;
   const version = ++refreshVersion;
   const camera = byId('camera-filter').value;
   const filter = new URLSearchParams({camera_id:camera, verdict:byId('verdict').value,
-    page:resultPage, limit:byId('page-size').value});
+    page:resultPage, limit:byId('page-size').value, include_total:false});
   if (snapshot !== null) filter.set('through', snapshot);
-  const refreshCameras = api('/api/cameras').then(cameras => {
+  pendingCameraRefresh ??= api('/api/cameras', {signal: AbortSignal.timeout(10000)})
+    .finally(() => { pendingCameraRefresh = null; });
+  const refreshCameras = pendingCameraRefresh.then(cameras => {
     if (version < renderedCameraVersion) return;
     renderedCameraVersion = version;
     listedCameras = cameras;
@@ -1911,18 +1975,23 @@ async function refresh() {
     finishPageLoad('cameras-page');
   });
   if (!showResults) return refreshCameras;
-  const cameraFiltersReady = refreshCameras.catch(error => {
-    if (version === refreshVersion && !byId('results-page').hidden) notice(error.message);
+  refreshCameras.catch(error => {
+    if (version === refreshVersion && !byId('results-page').hidden) notice('相机筛选加载失败：' + error.message);
   });
-  const statsReady = refreshResultStats(camera);
-  const page = await api('/api/results/page?' + filter);
+  let page;
+  try {
+    page = await api('/api/results/page?' + filter, {signal: AbortSignal.timeout(10000)});
+  } catch (error) {
+    if (version !== refreshVersion) return;
+    if (error.name === 'TimeoutError') throw new Error('检测记录读取超时，请重试。');
+    throw error;
+  }
   if (version !== refreshVersion) return;
   pageInfo = page;
   resultPage = page.page;
   if (resultPage === 1) snapshot = null;
   const displayKey = page.items.map(row => row.id).join(',');
   if (displayKey !== renderedResults) {
-    renderedResults = displayKey;
     const table = byId('results');
     table.replaceChildren();
     for (const r of page.items) {
@@ -1993,14 +2062,14 @@ async function refresh() {
         detail.append(item);
       }
     }
+    renderedResults = displayKey;
   }
-  byId('page-summary').textContent = `第 ${page.page} / ${page.pages} 页，共 ${page.total} 条`;
+  byId('page-summary').textContent = page.total == null ? `第 ${page.page} 页` :
+    `第 ${page.page} / ${page.pages} 页，共 ${page.total} 条`;
   byId('previous-page').disabled = page.page <= 1;
-  byId('next-page').disabled = page.page >= page.pages;
-  if (byId('results-page').hasAttribute('data-page-loading')) {
-    await Promise.all([cameraFiltersReady, statsReady]);
-    finishPageLoad('results-page');
-  }
+  byId('next-page').disabled = !(page.has_next ?? (page.page < page.pages));
+  finishPageLoad('results-page');
+  refreshResultStats(camera);
 }
 for (const field of ['mode', 'scan_type', 'line_clock', 'sensor_mode', 'line_view', 'pixel_format']) cameraForm.elements[field].addEventListener('change', modeFields);
 for (const field of ['pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateSdkFields);
@@ -2093,7 +2162,7 @@ on('camera-parameters-link', 'click', () => {
   else {
     setEditing(null);
     resumeNewCamera = true;
-    byId('camera-add').textContent = '继续新增';
+    byId('camera-add').textContent = '继续新增设备';
   }
   navigate('recipe-page');
 });
@@ -2167,23 +2236,166 @@ async function loadDetectionThresholds() {
   }
 }
 on('recipe-retry', 'click', loadDetectionThresholds);
-async function refreshTrialChoices() {
-  const options = {signal: AbortSignal.timeout(10000)};
-  const [cameras, history] = await Promise.all([api('/api/cameras', options), api('/api/detection-trials', options)]);
-  const camera = byId('trial-camera');
-  const historySelect = byId('trial-history');
-  const selected = camera.value, record = historySelect.value;
-  camera.replaceChildren(new Option('请选择相机', ''), ...cameras.map(c => new Option(c.name, c.id)));
-  camera.value = cameras.some(c => c.id === selected) ? selected : '';
-  historySelect.replaceChildren(new Option('选择记录', ''), ...history.map(item =>
-    new Option(new Date(item.created_at).toLocaleString() + ' · ' + item.camera_name, item.id)));
-  historySelect.value = history.some(item => item.id === record) ? record : '';
+let trialHistoryRequest = 0;
+let trialDetailRequest = 0;
+let trialDetailId = null;
+let trialBatchRunning = false;
+let trialBulkDeleting = false;
+let trialPage = 1;
+let trialHistoryTotal = 0;
+
+function updateTrialBulkButton() {
+  byId('trial-delete-all').disabled = !trialHistoryTotal || trialBatchRunning || trialBulkDeleting;
 }
+
+function clearTrialDetail() {
+  trialDetailRequest++;
+  trialDetailId = null;
+  byId('trial-detail').close();
+  byId('trial-results').replaceChildren();
+}
+async function refreshTrialHistory() {
+  const cameraId = byId('trial-camera').value;
+  const request = ++trialHistoryRequest;
+  const status = byId('trial-history-status');
+  const table = byId('trial-history-table');
+  table.hidden = true;
+  byId('trial-pagination').hidden = true;
+  trialHistoryTotal = 0;
+  updateTrialBulkButton();
+  status.textContent = cameraId ? '正在读取试检记录…' : '请选择相机。';
+  if (!cameraId) return;
+  try {
+    const history = await api('/api/detection-trials?' + new URLSearchParams({camera_id: cameraId, page: trialPage}),
+      {signal: AbortSignal.timeout(10000)});
+    if (request !== trialHistoryRequest) return;
+    if (!Array.isArray(history.items)) {
+      throw new Error('试检历史接口尚未加载分页格式，请更新并重启 Web 服务后重试。');
+    }
+    const rows = history.items.map(item => {
+      const row = document.createElement('tr');
+      const defectTypes = item.defect_types?.map(type => types[type] ?? type).join('、');
+      const elapsed = Number.isFinite(item.elapsed_ms) ? item.elapsed_ms.toFixed(2) + ' ms' : '—';
+      const backend = item.detection_backend === 'gpu_skipped' ? 'GPU 跳过' :
+        item.detection_backend?.toUpperCase() || '—';
+      for (const value of [new Date(item.created_at).toLocaleString(), item.filename || '—',
+        item.verdict ?? '—', defectTypes || '—', item.defect_count ?? '—', elapsed, backend]) {
+        row.insertCell().textContent = value;
+      }
+      const actions = row.insertCell();
+      const details = document.createElement('button');
+      details.textContent = '详情';
+      details.addEventListener('click', async () => {
+        const detailRequest = ++trialDetailRequest;
+        try {
+          const trial = await api('/api/detection-trials/' + item.id);
+          if (detailRequest !== trialDetailRequest || request !== trialHistoryRequest) return;
+          renderDetectionTrial(trial);
+          byId('trial-detail').showModal();
+        } catch (error) {
+          if (detailRequest === trialDetailRequest) notice(error.message);
+        }
+      });
+      const remove = document.createElement('button');
+      remove.className = 'danger';
+      remove.textContent = '删除';
+      remove.addEventListener('click', async () => {
+        if (!await confirmAction('删除试检记录', '确定删除这次试检记录及其检测图片？', '删除', true)) return;
+        remove.disabled = true;
+        try {
+          await api('/api/detection-trials/' + item.id, {method: 'DELETE'});
+          if (trialDetailId === item.id) clearTrialDetail();
+          if (byId('trial-camera').value === cameraId) await refreshTrialHistory();
+        } catch (error) {
+          notice(error.message);
+          remove.disabled = false;
+        }
+      });
+      actions.append(details, ' ', remove);
+      return row;
+    });
+    byId('trial-history').replaceChildren(...rows);
+    status.textContent = rows.length ? '' : '该相机暂无试检记录。';
+    table.hidden = !rows.length;
+    trialPage = history.page;
+    trialHistoryTotal = history.total;
+    byId('trial-page-summary').textContent = `第 ${trialPage} / ${history.pages} 页 · 共 ${history.total} 条`;
+    byId('trial-previous').disabled = trialPage <= 1;
+    byId('trial-next').disabled = trialPage >= history.pages;
+    byId('trial-pagination').hidden = !rows.length;
+    updateTrialBulkButton();
+  } catch (error) {
+    if (request === trialHistoryRequest) status.textContent = '读取试检记录失败：' + error.message;
+  }
+}
+async function refreshTrialChoices() {
+  const cameras = await api('/api/cameras', {signal: AbortSignal.timeout(10000)});
+  const camera = byId('trial-camera');
+  if (!trialBatchRunning) {
+    const selected = camera.value;
+    camera.replaceChildren(new Option('请选择相机', ''), ...cameras.map(c => new Option(c.name, c.id)));
+    camera.value = cameras.some(c => c.id === selected) ? selected : '';
+    if (camera.value !== selected) {
+      trialPage = 1;
+      clearTrialDetail();
+    }
+  }
+  await refreshTrialHistory();
+}
+on('trial-camera', 'change', async () => {
+  trialPage = 1;
+  clearTrialDetail();
+  byId('trial-status').textContent = '';
+  byId('trial-errors').hidden = true;
+  await refreshTrialHistory();
+});
+on('trial-previous', 'click', async () => {
+  trialPage--;
+  await refreshTrialHistory();
+});
+on('trial-next', 'click', async () => {
+  trialPage++;
+  await refreshTrialHistory();
+});
+on('trial-delete-all', 'click', async () => {
+  const camera = byId('trial-camera');
+  const cameraId = camera.value;
+  const cameraName = camera.selectedOptions[0].textContent;
+  if (!await confirmAction('全部删除试检记录',
+    `确定删除「${cameraName}」的全部试检记录及检测图片？`, '全部删除', true)) return;
+  trialBulkDeleting = true;
+  updateTrialBulkButton();
+  try {
+    const result = await api('/api/detection-trials?' + new URLSearchParams({camera_id: cameraId}), {method: 'DELETE'});
+    if (camera.value === cameraId) {
+      trialPage = 1;
+      clearTrialDetail();
+      await refreshTrialHistory();
+      byId('trial-status').textContent = `已删除 ${result.deleted} 条试检记录。`;
+    }
+  } finally {
+    trialBulkDeleting = false;
+    updateTrialBulkButton();
+  }
+});
+byId('trial-detail').addEventListener('close', () => {
+  if (!byId('trial-detail').open) clearTrialDetail();
+});
 function renderDetectionTrial(trial) {
   const results = byId('trial-results');
   results.replaceChildren();
-  byId('trial-status').textContent = trial.camera_name + ' · 采集组 ' + trial.group +
-    ' · 配置 ' + trial.requested_backend.toUpperCase();
+  trialDetailId = trial.id;
+  byId('trial-detail-summary').textContent = [trial.filename, new Date(trial.created_at).toLocaleString(),
+    trial.camera_name, '采集组 ' + trial.group, '配置 ' + trial.requested_backend.toUpperCase()]
+    .filter(Boolean).join(' · ');
+  const download = byId('trial-original-download');
+  download.hidden = !trial.original_file;
+  if (trial.original_file) {
+    download.href = '/api/detection-trials/' + encodeURIComponent(trial.id) + '/original';
+    download.download = trial.filename;
+  } else {
+    download.removeAttribute('href');
+  }
   for (const [variant, result] of Object.entries(trial.results)) {
     const panel = document.createElement('div');
     panel.style.minWidth = '0';
@@ -2216,7 +2428,20 @@ function renderDetectionTrial(trial) {
         .map(([key, label]) => label + ' ' + Number(defect[key].toPrecision(4)));
       item.textContent = (types[defect.type] ?? defect.type) + ' · (' + defect.x + ', ' + defect.y + ') · ' +
         defect.width + '×' + defect.height + ' px' + (measure.length ? ' · ' + measure.join(' · ') : '') + ' ';
-      appendImageLink(item, defect.image, '局部图 ' + (index + 1), true, defect.crop_mm);
+      if (defect.image) {
+        const crop = document.createElement('details');
+        const caption = document.createElement('summary');
+        caption.textContent = '局部图 ' + (index + 1);
+        const cropImage = document.createElement('img');
+        cropImage.alt = caption.textContent;
+        if (defect.crop_mm) caption.textContent += ' · ' + defect.crop_mm.map(value => value.toFixed(1)).join(' × ') + ' mm';
+        cropImage.style.cssText = 'display:block;max-width:100%;height:auto';
+        crop.append(caption, cropImage);
+        crop.addEventListener('toggle', () => {
+          if (crop.open && !cropImage.hasAttribute('src')) cropImage.src = defect.image;
+        });
+        item.append(crop);
+      }
       detections.append(item);
     });
     const snapshot = document.createElement('details');
@@ -2238,38 +2463,58 @@ function renderDetectionTrial(trial) {
 }
 on('detection-trial', 'submit', async () => {
   const button = byId('trial-submit');
-  if (button.disabled) return;
+  if (button.disabled || trialBatchRunning || trialBulkDeleting) return;
   if (!recipeForm.checkValidity()) {
     navigate('recipe-page');
     recipeForm.reportValidity();
     return;
   }
-  button.disabled = true;
-  byId('trial-history').disabled = true;
-  byId('trial-status').textContent = '试检中…';
+  const camera = byId('trial-camera');
+  const input = byId('trial-file');
+  const compare = byId('trial-compare');
+  const files = Array.from(input.files);
+  const query = new URLSearchParams({camera_id: camera.value, compare: compare.checked});
+  const headers = {'X-Detection-Thresholds': JSON.stringify(readRecipeParameters())};
+  const status = byId('trial-status');
+  const errors = byId('trial-errors');
+  errors.replaceChildren();
+  errors.hidden = true;
+  clearTrialDetail();
+  trialBatchRunning = true;
+  updateTrialBulkButton();
+  button.disabled = camera.disabled = input.disabled = compare.disabled = true;
+  let succeeded = 0;
   try {
-    const query = new URLSearchParams({camera_id:byId('trial-camera').value, compare:byId('trial-compare').checked});
-    const result = await api('/api/detection-trials?' + query, {method:'POST',
-      headers:{'X-Detection-Thresholds':JSON.stringify(readRecipeParameters())}, body:byId('trial-file').files[0]});
-    renderDetectionTrial(result);
-    await refreshTrialChoices();
-    byId('trial-history').value = result.id;
-  } catch (error) {
-    byId('trial-status').textContent = error.message;
+    for (const [index, file] of files.entries()) {
+      status.textContent = `正在试检 ${index + 1}/${files.length}：${file.name}`;
+      query.set('filename', file.name);
+      try {
+        await api('/api/detection-trials?' + query, {method: 'POST', headers, body: file});
+        succeeded++;
+      } catch (error) {
+        const item = document.createElement('li');
+        item.textContent = file.name + '：' + error.message;
+        errors.append(item);
+        errors.hidden = false;
+      }
+    }
+    const failed = files.length - succeeded;
+    status.textContent = `试检完成，成功 ${succeeded} 张，失败 ${failed} 张。`;
+    if (!failed) input.value = '';
+    trialPage = 1;
+    await refreshTrialHistory();
   } finally {
-    button.disabled = false;
-    byId('trial-history').disabled = false;
+    trialBatchRunning = false;
+    updateTrialBulkButton();
+    button.disabled = camera.disabled = input.disabled = compare.disabled = false;
   }
-});
-on('trial-history', 'change', async event => {
-  const id = event.target.value;
-  if (!id) return;
-  const result = await api('/api/detection-trials/' + encodeURIComponent(id));
-  if (event.target.value === id && !event.target.disabled) renderDetectionTrial(result);
 });
 function openDetectionTrial() {
   const id = 'detection-trial-page';
-  if (byId(id).hidden) return;
+  if (byId(id).hidden) {
+    clearTrialDetail();
+    return;
+  }
   refreshTrialChoices().then(() => finishPageLoad(id)).catch(error => {
     reportPageLoadError(id, error);
     notice(error.message);
@@ -2388,7 +2633,7 @@ on('previous-page', 'click', () => {
   return refresh();
 });
 on('next-page', 'click', () => {
-  if (!pageInfo || resultPage >= pageInfo.pages) return;
+  if (!pageInfo || byId('next-page').disabled) return;
   snapshot ??= pageInfo.through;
   resultPage++;
   return refresh();
@@ -2623,7 +2868,27 @@ function zoomImagePreview(factor) {
   setImagePreviewScale(Math.max(0.01, Math.min(8, scale * factor)));
 }
 
-function openImagePreview(url, title, cropMm) {
+let referencePreview = null;
+
+function showReferencePreview(images, index) {
+  const image = images[index];
+  if (!image) return;
+  openImagePreview(image.image, image.name, undefined, {images, index});
+}
+function moveReferencePreview(offset) {
+  if (referencePreview) showReferencePreview(referencePreview.images, referencePreview.index + offset);
+}
+on('image-preview-previous', 'click', () => moveReferencePreview(-1));
+on('image-preview-next', 'click', () => moveReferencePreview(1));
+
+function openImagePreview(url, title, cropMm, gallery = null) {
+  referencePreview = gallery;
+  byId('image-preview-navigation').hidden = !gallery;
+  if (gallery) {
+    byId('image-preview-position').textContent = `${gallery.index + 1} / ${gallery.images.length}`;
+    byId('image-preview-previous').disabled = gallery.index === 0;
+    byId('image-preview-next').disabled = gallery.index === gallery.images.length - 1;
+  }
   const dialog = byId('image-preview-dialog');
   const image = byId('image-preview-content');
   const status = byId('image-preview-status');
@@ -2647,6 +2912,8 @@ function openImagePreview(url, title, cropMm) {
   if (!dialog.open) dialog.showModal();
 }
 byId('image-preview-dialog').addEventListener('close', event => {
+  referencePreview = null;
+  byId('image-preview-navigation').hidden = true;
   const image = byId('image-preview-content');
   image.onload = image.onerror = null;
   image.removeAttribute('src');
