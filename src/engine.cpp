@@ -948,7 +948,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         cv::Mat delta, labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, tissue_roi,
+        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference, tissue_roi,
                                                     recipe.delta_e, recipe.stain_min_chroma,
                                                     result.trial_defect == 's' ? stages : no_stages),
                                          CudaPhase::stain_ccl);

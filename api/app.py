@@ -1523,10 +1523,8 @@ def validate_camera(config, *, check_reference=True):
     recipe = config.recipe
     if config.sensor_mode == "mono" and recipe.color_stain:
         raise HTTPException(422, "黑白相机的配方不能启用异色检测")
-    color = config.sensor_mode == "color" or (
-        config.sensor_mode == "auto" and config.pixel_format not in ("Auto", "Mono8"))
-    if color and (recipe.black_spot or recipe.hair or recipe.damage):
-        raise HTTPException(422, "本工位的彩色配方仅启用异色检测")
+    if virtual and config.sensor_mode == "color" and (recipe.black_spot or recipe.hair or recipe.damage):
+        raise HTTPException(422, "彩色线阵仿真仅支持异色检测")
     if recipe.color_stain and config.pixel_format == "Mono8" and not virtual:
         raise HTTPException(422, "异色检测需要 Bayer 或 RGB/BGR 彩色图像")
     sample = uses_sample_image(config)

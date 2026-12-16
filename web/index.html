@@ -1449,8 +1449,8 @@ function modeFields() {
   elements.continuous_position.disabled = !line || simulated;
   const sensor = cameraImageMode();
   elements.color_stain.disabled = sensor === 'mono';
-  for (const key of ['black_spot', 'hair', 'damage']) elements[key].disabled = sensor === 'color';
-  if (sensor === 'color') elements.color_stain.checked = true;
+  for (const key of ['black_spot', 'hair', 'damage']) elements[key].disabled = simulated && sensor === 'color';
+  if (simulated && sensor === 'color') elements.color_stain.checked = true;
   for (const option of elements.line_sample.options) {
     option.disabled = option.value === 'stained' ? sensor !== 'color'
       : ['contaminated', 'torn'].includes(option.value) && sensor === 'color';

@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string_view>
 #include <tuple>
 
@@ -362,25 +364,46 @@ __global__ void resize_evidence_crops(cv::cuda::PtrStepSz<unsigned char> source,
     }
 }
 
-__global__ void color_difference(cv::cuda::PtrStepSz<float3> color, cv::cuda::PtrStepSz<float3> reference,
+// A device shares one exact OpenCV float-Lab lookup across all detection workers.
+cv::cuda::GpuMat lab_palette() {
+    static std::mutex mutex;
+    static std::map<int, cv::cuda::GpuMat> palettes;
+    std::lock_guard<std::mutex> lock(mutex);
+    const int device = cv::cuda::getDevice();
+    auto existing = palettes.find(device);
+    if (existing != palettes.end()) return existing->second;
+
+    cv::cuda::GpuMat palette(4096, 4096, CV_32FC3);
+    cv::Mat bytes(16, 4096, CV_8UC3), normalized, lab;
+    for (int red = 0; red < 256; ++red) {
+        auto* pixels = bytes.ptr<cv::Vec3b>();
+        for (int green = 0; green < 256; ++green)
+            for (int blue = 0; blue < 256; ++blue)
+                pixels[green * 256 + blue] = cv::Vec3b(blue, green, red);
+        bytes.convertTo(normalized, CV_32F, 1.0 / 255);
+        cv::cvtColor(normalized, lab, cv::COLOR_BGR2Lab);
+        palette.rowRange(red * 16, red * 16 + 16).upload(lab);
+    }
+    palettes.emplace(device, palette);
+    return palette;
+}
+
+__global__ void color_difference(cv::cuda::PtrStepSz<unsigned char> frame, int channels,
+                                 cv::cuda::PtrStepSz<float3> palette, cv::cuda::PtrStepSz<float3> reference,
                                  cv::cuda::PtrStepSz<float> delta, cv::cuda::PtrStepSz<unsigned char> mask,
-                                 double threshold, double min_chroma, int* uncertain) {
+                                 double threshold, double min_chroma) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= color.cols || y >= color.rows) return;
-    const auto a = color(y, x), b = reference(y, x);
+    if (x >= reference.cols || y >= reference.rows) return;
+    const auto* pixel = frame.ptr(y) + x * channels;
+    const int index = (pixel[2] << 16) | (pixel[1] << 8) | pixel[0];
+    const auto a = palette(index >> 12, index & 4095), b = reference(y, x);
     const float l = a.x - b.x, u = a.y - b.y, v = a.z - b.z;
-    const float chroma = sqrtf(u * u + v * v);
-    const float distance = sqrtf(l * l + u * u + v * v);
-    const float value = chroma > min_chroma ? distance : 0;
+    const float chroma2 = __fadd_rn(__fmul_rn(u, u), __fmul_rn(v, v));
+    const float distance2 = __fadd_rn(__fadd_rn(__fmul_rn(l, l), __fmul_rn(u, u)), __fmul_rn(v, v));
+    const float value = chroma2 > min_chroma * min_chroma ? sqrtf(distance2) : 0;
     delta(y, x) = value;
-    mask(y, x) = value >= threshold ? 255 : 0;
-    // Each Lab value differed by at most 0.55 in the 8-bit palette check.
-    // A frame/reference difference can combine the errors of both conversions.
-    constexpr float lab_guard = 1.2f;
-    if ((chroma > min_chroma && fabs(distance - threshold) <= lab_guard) ||
-        (distance >= threshold - lab_guard && fabs(chroma - min_chroma) <= lab_guard))
-        atomicExch(uncertain, 1);
+    mask(y, x) = value >= static_cast<float>(threshold) ? 255 : 0;
 }
 
 dim3 grid_for(int width, int height) {
@@ -581,23 +604,17 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
                                             const ImageStageSink& stages) {
     if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
     start_phase(CudaPhase::stain_mask);
-    const auto convert = [&](const cv::Mat& source, cv::cuda::GpuMat& output, cv::cuda::HostMem& host) {
-        upload_pinned(source, input_, host, stream_);
-        input_.convertTo(residual_, CV_32F, 1.0 / 255, 0.0, stream_);
-        cv::cuda::cvtColor(residual_, output, cv::COLOR_BGR2Lab, 0, stream_);
-    };
+    if (palette_.empty()) palette_ = lab_palette();
     if (reference_image_.data != reference.data) {
-        convert(reference, reference_, host_reference_);
+        upload_pinned(reference, reference_, host_reference_, stream_);
         reference_image_ = reference;
     }
-    convert(frame, color_, host_input_);
+    upload_pinned(frame, input_, host_input_, stream_);
     mask_.create(frame.size(), CV_8UC1);
     delta_.create(frame.size(), CV_32FC1);
-    uncertain_.create(1, sizeof(int), CV_8UC1);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
-    check_cuda(cudaMemsetAsync(uncertain_.data, 0, sizeof(int), raw));
     color_difference<<<grid_for(frame.cols, frame.rows), dim3(32, 8), 0, raw>>>(
-        color_, reference_, delta_, mask_, threshold, min_chroma, reinterpret_cast<int*>(uncertain_.data));
+        input_, frame.channels(), palette_, reference_, delta_, mask_, threshold, min_chroma);
     check_cuda(cudaGetLastError());
     capture_stage(stages, "delta-e", delta_);
     if (!search_area.empty()) capture_stage(stages, "threshold", mask_);
@@ -657,11 +674,9 @@ void CudaDetection::enqueue_labels(const cv::cuda::GpuMat& mask, CudaPhase phase
     compact<<<slots_count / 256, 256, 0, raw>>>(slots, summaries, count);
     check_cuda(cudaGetLastError());
     if (profile) record_event(profile->summarized, raw);
-    output.count.create(1, sizeof(Count) + sizeof(int), CV_8UC1);
+    output.count.create(1, sizeof(Count), CV_8UC1);
     output.summaries.create(1, slots_count * sizeof(Summary), CV_8UC1);
     check_cuda(cudaMemcpyAsync(output.count.data, count, sizeof(Count), cudaMemcpyDeviceToHost, raw));
-    if (with_color) check_cuda(cudaMemcpyAsync(output.count.data + sizeof(Count), uncertain_.data, sizeof(int),
-                                             cudaMemcpyDeviceToHost, raw));
     check_cuda(cudaMemcpyAsync(output.summaries.data, summaries, slots_count * sizeof(Summary),
                                cudaMemcpyDeviceToHost, raw));
     end_phase(phase);
@@ -693,10 +708,7 @@ std::vector<MaskComponent> CudaDetection::read_labels(CudaPhase phase, bool defe
     const auto& output = label_output(phase, deferred);
     Count size{};
     std::memcpy(&size, output.count.data, sizeof(size));
-    int uncertain = 0;
-    if (phase == CudaPhase::stain_ccl) std::memcpy(&uncertain, output.count.data + sizeof(Count), sizeof(uncertain));
     if (size.overflow) throw CudaFrameFallback{"component_table_overflow"};
-    if (uncertain) throw CudaFrameFallback{"lab_threshold_uncertain"};
     const auto* packed = reinterpret_cast<const Summary*>(output.summaries.data);
     std::vector<MaskComponent> result;
     result.reserve(size.size);

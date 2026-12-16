@@ -111,8 +111,8 @@ private:
     cv::cuda::HostMem host_component_regions_, host_component_masks_;
     cv::cuda::HostMem host_component_point_regions_, host_component_point_counts_, host_component_points_;
     cv::cuda::HostMem evidence_crop_regions_, evidence_crops_;
-    cv::cuda::GpuMat last_pixel_, uncertain_;
-    cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, color_, reference_, delta_;
+    cv::cuda::GpuMat last_pixel_;
+    cv::cuda::GpuMat input_, luma_, mask_, residual_, roi_, roi_overlap_, observed_, palette_, reference_, delta_;
     cv::cuda::GpuMat blackhat_dilated_;
     cv::cuda::GpuMat slots_, summaries_, count_;
     cv::cuda::GpuMat component_regions_, component_masks_;
