@@ -136,7 +136,7 @@ label { display: grid; gap: 4px }
 .recipe-source[data-source="preset"] { color: var(--success); background: var(--success-bg) }
 .recipe-source[data-source="reference"] { color: var(--reference); background: var(--reference-bg) }
 .recipe-source[data-source="program"] { color: var(--badge-text); background: var(--badge-bg) }
-input, select, button { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--control-border); border-radius: 5px; padding: 6px 8px; min-width: 0 }
+input, select, button, #image-preview-download { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--control-border); border-radius: 5px; padding: 6px 8px; min-width: 0 }
 label[data-sdk-status="write"] { color: var(--success) }
 label[data-sdk-status="write"] > input,
 label[data-sdk-status="write"] > select { background: var(--write-bg); border-color: var(--write-border); color: var(--text) }
@@ -147,7 +147,8 @@ label[data-sdk-status="write"] .sdk-status::before { content: "↥"; font-size: 
 label[data-sdk-status="keep"] .sdk-status { color: var(--sdk-keep); background: var(--sdk-keep-bg) }
 label[data-sdk-status="keep"] .sdk-status::before { content: "○"; font-size: 12px }
 button { cursor: pointer }
-button:hover { background: var(--hover) }
+button:hover, #image-preview-download:hover { background: var(--hover) }
+#image-preview-download { text-decoration: none }
 button:disabled { opacity: .55; cursor: default }
 #camera-dialog, #layout-dialog, #confirm-dialog, #trial-detail { width: min(960px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto;
   padding: 18px; color: inherit; background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px }
@@ -165,7 +166,7 @@ button:disabled { opacity: .55; cursor: default }
 #image-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
 #image-preview-navigation { display: flex; align-items: center; gap: 8px }
 #image-preview-viewport { flex: 1; min-height: 0; overflow: auto; margin-top: 12px; container-type: size }
-#image-preview-stage { --ruler-height: 0px; position: relative; width: fit-content; max-width: 100%; margin: auto }
+#image-preview-stage { --ruler-height: 0px; position: relative; width: fit-content; margin: auto }
 #image-preview-stage.calibrated { --ruler-height: 23px; padding: var(--ruler-height) 0 0 48px }
 .image-ruler { position: absolute; color: inherit; font: 11px system-ui; pointer-events: none }
 .image-ruler span { position: absolute; white-space: nowrap }
@@ -173,12 +174,13 @@ button:disabled { opacity: .55; cursor: default }
 #image-ruler-y { left: 0; top: 23px; width: 48px; border-right: 1px solid }
 #image-ruler-x span { bottom: 0; border-left: 1px solid; padding: 0 2px 4px }
 #image-ruler-y span { right: 0; border-top: 1px solid; padding: 0 4px 0 0 }
-#image-preview-content { display: block; max-width: 100%; max-height: calc(100cqh - var(--ruler-height)); object-fit: contain; margin: auto }
+#image-preview-footprint { position: relative; overflow: hidden }
+#image-preview-plane { position: absolute; transform-origin: top left }
+#image-preview-content { display: block; width: 100%; height: 100% }
 #image-preview-content { cursor: grab; user-select: none }
 #image-preview-viewport.dragging, #image-preview-viewport.dragging #image-preview-content { cursor: grabbing }
-#image-preview-content.zoomed { max-width: none; max-height: none }
 #image-preview-content[hidden] { display: none }
-#image-preview-boxes { position: absolute; pointer-events: none }
+#image-preview-boxes { position: absolute; inset: 0; pointer-events: none }
 #image-preview-boxes span { position: absolute; box-sizing: border-box; border: 2px solid #ff3d37 }
 #camera-dialog-status, #layout-dialog-status { color: var(--warning) }
 .danger { color: var(--danger); border-color: var(--danger-border) }
@@ -245,6 +247,8 @@ a { color: var(--link) }
 .camera-switch[aria-checked="true"]::after { transform: translateX(var(--switch-offset, 20px)) }
 .camera-switch[data-dragging]::after { transition: none }
 .camera-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+.result-thumbnail { display:inline-flex; flex-direction:column; vertical-align:top; align-items:center; }
+.result-thumbnail img { object-fit:contain; }
 </style>
 </head>
 <body>
@@ -289,7 +293,6 @@ a { color: var(--link) }
     <div class="grid">
       <label>名称<input name="name" required maxlength="100"></label>
       <label>传输方式<select name="mode"><option value="gige">GigE Vision</option><option value="card">采集卡</option><option value="virtual_line">线阵仿真</option></select></label>
-      <label id="camera-sensor">检测成像<select name="sensor_mode"><option value="auto">随设备</option><option value="mono">黑白</option><option value="color">彩色</option></select></label>
       <label id="scan-row">扫描类型<select name="scan_type"><option value="area">面阵</option><option value="line">线阵</option></select></label>
       <label id="ip-row">GigE IP<input name="ip" placeholder="192.168.10.20"></label>
       <label data-hardware>相机序列号<input name="serial"></label>
@@ -298,13 +301,14 @@ a { color: var(--link) }
         <option>Auto</option><option>Mono8</option><option>BayerRG8</option><option>BayerBG8</option>
         <option>BayerGR8</option><option>BayerGB8</option><option>RGB8</option><option>BGR8</option><option>RGB8Packed</option><option>BGR8Packed</option>
       </select></label>
-      <label>标定 FOV 宽（mm）<input name="fov_width_mm" type="number" min="0.001" max="100000" step="any"></label>
+      <label>标定 FOV 宽（mm，需实测填写）<input name="fov_width_mm" type="number" min="0.001" max="100000" step="any"></label>
       <label>标定 FOV 高（mm，按相机像素间距自动计算）<input name="fov_height_mm" type="number" min="0.001" max="100000" step="any"></label>
       <label>工位排号<input name="station_row" type="number" min="0" max="99" value="0"></label>
       <label>横向原点 X（mm）<input name="position_x_mm" type="number" min="-1000000" max="1000000" step="any" value="0"></label>
       <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" min="-1000000" max="1000000" step="any" value="0"></label>
       <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required><small id="area-width-capability"></small></label>
       <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required><small id="area-height-capability"></small></label>
+      <label data-hardware>横向采集偏移 OffsetX（px）<input name="offset_x" type="number" min="0" max="32767" value="0" required></label>
       <label>单帧像素数（MP）<output id="camera-frame-pixels">未读取</output></label>
       <label id="area-pitch-x-row" data-area>物方横向间距（mm/px）<input id="area-pitch-x" readonly></label>
       <label id="area-pitch-y-row" data-area>物方纵向间距（mm/px）<input id="area-pitch-y" readonly></label>
@@ -411,15 +415,15 @@ a { color: var(--link) }
   <div class="row">
     <button id="mvs-start-all" type="button" disabled>启动全部组</button>
     <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
-    <label><input id="mvs-save-ok-original" type="checkbox">保存 OK 帧原图（下次启动生效）</label>
+    <label><input id="mvs-save-ok-original" type="checkbox">保存 OK 和 NG 帧原图（未勾选时仅保存 NG，下次启动生效）</label>
     <button id="mvs-capture-reference-samples" type="button">采集参考图</button>
     <span id="mvs-reference-capture-progress" role="status"></span>
   </div>
   <div id="mvs-group-actions"></div>
   <div class="row injection-options">
     <label>缺陷注入<select id="mvs-injection-mode">
-      <option value="off">不注入</option>
-      <option value="automatic" selected>自动注入</option>
+      <option value="off" selected>不注入</option>
+      <option value="automatic">自动注入</option>
       <option value="manual">手动注入</option>
     </select></label>
     <label id="mvs-injection-limits-field"><input id="mvs-injection-limits" type="checkbox">按缺陷检测配置生成</label>
@@ -474,7 +478,7 @@ a { color: var(--link) }
     </select></label>
   </div>
   <canvas id="mvs-map" width="720" height="170" style="display:block;width:100%;height:170px" role="img" aria-label="MVS 缺陷位置图，横轴为估算卷长，纵轴为幅宽。"></canvas>
-  <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>缺陷 / 工位坐标</th><th>检测计时</th><th>证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
+  <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>检测计时</th><th>原图</th><th>缺陷与证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
 </section>
 <section class="panel" id="service-management-page" aria-labelledby="service-management-title" data-page-loading hidden>
   <h2 id="service-management-title" tabindex="-1">服务管理</h2>
@@ -717,7 +721,7 @@ a { color: var(--link) }
 </section>
 <section class="panel" id="detection-trial-page" aria-labelledby="detection-trial-title" data-page-loading hidden>
   <h2 id="detection-trial-title" tabindex="-1">单图试检</h2>
-  <p class="recipe-note">使用<a href="#recipe-page">缺陷检测配置</a>中的当前参数（含未保存的修改）、所选相机的标定和参考图，以及所属采集组的 CPU/GPU 模式。</p>
+  <p class="recipe-note">使用<a href="#recipe-page">缺陷检测配置</a>中的当前参数（含未保存的修改）、所选相机的标定和参考图，以及所属采集组的 CPU/GPU 模式。待检图按上传尺寸检测；参考图按待检图尺寸缩放，毫米测量按整张图覆盖相机配置视野计算。</p>
   <p id="trial-threshold-status" role="status">正在读取全局检测参数…</p>
   <form id="detection-trial" class="row">
     <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
@@ -748,7 +752,7 @@ a { color: var(--link) }
       <form method="dialog"><button type="submit" autofocus>关闭</button></form>
     </div>
     <p id="trial-detail-summary"></p>
-    <p><a id="trial-original-download" download hidden>下载原图</a></p>
+    <p><button type="button" id="trial-rerun">再次检测</button> <a id="trial-original-download" download hidden>下载原图</a></p>
     <div id="trial-results" class="grid"></div>
   </dialog>
 </section>
@@ -758,7 +762,7 @@ a { color: var(--link) }
     <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option selected>NG</option><option value="INCOMPLETE">未完成</option></select>
     <button id="refresh">刷新</button><button id="clear-results" class="danger">清除全部历史</button></div>
   <p class="stats" id="stats"></p>
-  <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>检测计时</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
+  <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>检测计时</th><th>原图</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
   <div class="row" aria-label="结果分页">
     <button id="previous-page">上一页</button>
     <span id="page-summary" aria-live="polite"></span>
@@ -826,8 +830,11 @@ a { color: var(--link) }
     <button id="image-preview-original" type="button" disabled>原始比例</button>
     <button id="image-preview-enlarge" type="button" disabled>放大</button>
     <button id="image-preview-reduce" type="button" disabled>缩小</button>
+    <button id="image-preview-left" type="button" disabled>左转 90°</button>
+    <button id="image-preview-right" type="button" disabled>右转 90°</button>
     <output id="image-preview-scale"></output>
     <div id="image-preview-navigation" role="group" aria-label="参考图切换" hidden>
+      <a id="image-preview-download" download>下载原图</a>
       <button id="image-preview-previous" type="button">上一张</button>
       <output id="image-preview-position" aria-live="polite"></output>
       <button id="image-preview-next" type="button">下一张</button>
@@ -837,8 +844,12 @@ a { color: var(--link) }
     <div id="image-preview-stage">
       <div id="image-ruler-x" class="image-ruler" aria-label="横向标尺，毫米" hidden></div>
       <div id="image-ruler-y" class="image-ruler" aria-label="纵向标尺，毫米" hidden></div>
-      <img id="image-preview-content" alt="" draggable="false" hidden>
-      <div id="image-preview-boxes" aria-hidden="true" hidden></div>
+      <div id="image-preview-footprint">
+        <div id="image-preview-plane">
+          <img id="image-preview-content" alt="" draggable="false" hidden>
+          <div id="image-preview-boxes" aria-hidden="true" hidden></div>
+        </div>
+      </div>
     </div>
   </div>
 </dialog>
@@ -1065,7 +1076,9 @@ async function refreshReferenceSamples() {
       showReferencePreview(images, index);
     });
     const img = document.createElement('img');
-    img.src = image.image;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = image.image + '?thumbnail=true&v=' + image.sha256;
     img.alt = image.name;
     img.style.cssText = 'display:block;width:100%;height:180px;object-fit:contain';
     preview.append(img);
@@ -1233,15 +1246,18 @@ on('migration-import', 'submit', async event => {
     button.disabled = false;
   }
 });
+function cameraImageMode() {
+  const fields = cameraForm.elements;
+  if (fields.mode.value === 'virtual_line') return fields.line_view.value === 'color' ? 'color' : 'mono';
+  const format = fields.pixel_format.value;
+  if (format === 'Auto') return 'auto';
+  return format === 'Mono8' ? 'mono' : 'color';
+}
+
 function updateReferenceMeanGray() {
   const row = byId('edit-reference-mean-gray');
-  const fields = cameraForm.elements;
-  const sensor = fields.mode.value === 'virtual_line'
-    ? (fields.line_view.value === 'color' ? 'color' : 'mono')
-    : fields.sensor_mode.value;
-  const mono = sensor === 'mono' || (sensor === 'auto' &&
-    (fields.pixel_format.value === 'Mono8' ||
-      (fields.pixel_format.value === 'Auto' && row.dataset.channels === '1')));
+  const sensor = cameraImageMode();
+  const mono = sensor === 'mono' || (sensor === 'auto' && row.dataset.channels === '1');
   row.hidden = !mono || !row.textContent;
 }
 
@@ -1296,12 +1312,8 @@ function cameraReferenceTarget() {
   const line = virtual || fields.scan_type.value === 'line';
   const prefix = line ? 'line_' : 'area_';
   const [actualWidth, actualHeight] = cameraDialogTarget?.frame_size ?? [0, 0];
-  let color = fields.sensor_mode.value;
-  if (virtual) color = fields.line_view.value === 'color' ? 'color' : 'mono';
-  else if (fields.color_stain.checked) color = 'color';
-  else if (color === 'auto' && fields.pixel_format.value !== 'Auto') {
-    color = fields.pixel_format.value === 'Mono8' ? 'mono' : 'color';
-  }
+  const sensor = cameraImageMode();
+  const color = sensor === 'auto' && fields.color_stain.checked ? 'color' : sensor;
   return {
     width: Number(fields[prefix + 'width'].value) || actualWidth,
     height: Number(fields[prefix + 'height'].value) || actualHeight,
@@ -1325,12 +1337,13 @@ async function fitCameraReference(id, info = null) {
   }
   const sizeAdjustments = adjustments.length;
   if (info.bits !== 8) adjustments.push(info.bits + ' 位 → 8 位');
-  if (target.color === 'mono' && info.channels !== 1) adjustments.push('彩色 → 灰度');
+  if (target.color === 'mono' && info.channels !== 1) adjustments.push('彩色 → 8 位单通道灰度');
   if (target.color === 'color' && info.channels === 1) adjustments.push('灰度 → 三通道彩色格式，原图的真实颜色无法恢复');
   if (info.channels === 4) adjustments.push('去除透明通道');
   if (!adjustments.length) return {reference:id, ...info};
   const confirmed = (!needsConfirmation && adjustments.length === sizeAdjustments) || await confirmAction('适配参考图',
-    adjustments.join('；') + '。请确认处理后纸面仍与相机画面对齐。异色检测建议使用原始彩色良品图。',
+    adjustments.join('；') + '。请确认处理后纸面仍与相机画面对齐。' +
+      (target.color === 'color' ? '异色检测建议使用原始彩色良品图。' : ''),
     '确定并适配');
   return confirmed ? api(path + '/adapt', json('POST', target)) : null;
 }
@@ -1349,7 +1362,7 @@ function selectedDefectTypes() {
   return edit ? Object.fromEntries(Object.keys(types).map(key => [key, edit.recipe[key]])) : readDefectTypes();
 }
 
-const sdkFields = ['line_width', 'line_height', 'line_clock', 'line_rate',
+const sdkFields = ['offset_x', 'line_width', 'line_height', 'line_clock', 'line_rate',
   'pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height'];
 
 function updateSdkFields() {
@@ -1358,7 +1371,7 @@ function updateSdkFields() {
   const line = fields.scan_type.value === 'line';
   const internal = fields.line_clock.value === 'internal';
   const writes = {
-    line_width: line, line_height: line, line_clock: line && internal, line_rate: line && internal,
+    offset_x: true, line_width: line, line_height: line, line_clock: line && internal, line_rate: line && internal,
     pixel_format: fields.pixel_format.value !== '' && fields.pixel_format.value !== 'Auto',
     exposure_us: Number(fields.exposure_us.value) > 0,
     gain: fields.gain.value !== '' && Number(fields.gain.value) >= 0,
@@ -1412,7 +1425,6 @@ function modeFields() {
   byId('interface-row').hidden = mode !== 'card';
   byId('test-card-connection').hidden = mode !== 'card';
   byId('scan-row').hidden = simulated;
-  byId('camera-sensor').hidden = simulated;
   byId('tracking-row').hidden = !line || simulated;
   byId('virtual-line-fields').hidden = !line;
   byId('hardware-line-clock').hidden = !line || simulated;
@@ -1435,13 +1447,10 @@ function modeFields() {
   for (const field of ['line_width', 'line_height', 'line_pitch_mm']) elements[field].disabled = !line;
   elements.trigger_mode.disabled = elements.line_sample.disabled = elements.line_view.disabled = !simulated;
   elements.continuous_position.disabled = !line || simulated;
-  const format = elements.pixel_format.value;
-  const sensor = simulated ? (elements.line_view.value === 'color' ? 'color' : 'mono') :
-    (elements.sensor_mode.value === 'auto' && format !== 'Auto' ? (format === 'Mono8' ? 'mono' : 'color') :
-      elements.sensor_mode.value);
-  elements.color_stain.disabled = sensor === 'mono' || (!simulated && format === 'Mono8');
+  const sensor = cameraImageMode();
+  elements.color_stain.disabled = sensor === 'mono';
   for (const key of ['black_spot', 'hair', 'damage']) elements[key].disabled = sensor === 'color';
-  if (sensor === 'color' && !elements.color_stain.disabled) elements.color_stain.checked = true;
+  if (sensor === 'color') elements.color_stain.checked = true;
   for (const option of elements.line_sample.options) {
     option.disabled = option.value === 'stained' ? sensor !== 'color'
       : ['contaminated', 'torn'].includes(option.value) && sensor === 'color';
@@ -2011,6 +2020,76 @@ function refreshResultStats(camera) {
   return pendingResultStats;
 }
 
+function resultDisclosure(r) {
+  const disclosure = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = '展开详情';
+  disclosure.append(summary);
+  disclosure.addEventListener('toggle', () => {
+    summary.textContent = disclosure.open ? '收起详情' : '展开详情';
+    if (disclosure.open && disclosure.childElementCount === 1) {
+      const detail = document.createElement('div');
+      appendResultEvidence(detail, r);
+      disclosure.append(detail);
+    }
+  });
+  return disclosure;
+}
+
+function appendResultEvidence(detail, r) {
+  const loss = r.losses && Object.entries(r.losses)
+    .map(([key, count]) => `${lossLabels[key] ?? key} ${count}`).join(' · ');
+  const detailText = r.gpu_fallback_skipped
+    ? `GPU 回退告警：当前帧未检（${r.cuda_fallback ?? 'unknown'}）`
+    : loss || (r.reason === 'detection_failed' ? '检测失败' : r.reason);
+  detail.textContent = detailText || (r.defects.length ? '' : '—');
+  if (r.evidence_error || r.evidence_omitted || r.evidence_limit_exceeded) {
+    const note = document.createElement('div');
+    note.textContent = r.evidence_error ? (r.verdict === 'OK' ? 'OK 原图未能保存' : '部分缺陷图未能保存') :
+      `ROI 证据图省略 ${r.evidence_omitted ?? 0} 张`;
+    detail.append(note);
+  }
+  if (r.full_frame_image) {
+    const overview = document.createElement('div');
+    appendResultThumbnail(overview, r.full_frame_image, '整帧标注图');
+    detail.append(overview);
+  }
+  for (const defect of r.defects) {
+    const item = document.createElement('div');
+    const measures = [];
+    if (defect.diameter_mm != null) measures.push(`直径 ${defect.diameter_mm.toFixed(2)} mm`);
+    if (defect.length_mm != null) measures.push(`长度 ${defect.length_mm.toFixed(2)} mm`);
+    if (defect.area_mm2 != null) measures.push(`面积 ${defect.area_mm2.toFixed(2)} mm²`);
+    if (defect.delta_e != null) measures.push(`ΔE76 ${defect.delta_e.toFixed(2)}`);
+    item.textContent = `${types[defect.type] ?? defect.type} · ${measures.length ? measures.join(' · ') : defect.area + ' px²'}`;
+    const position = document.createElement('div');
+    position.className = 'defect-position';
+    const cx = (defect.x + defect.width / 2).toFixed(1);
+    const cy = (defect.y + defect.height / 2).toFixed(1);
+    position.textContent = `中心 (${cx}, ${cy}) px`;
+    if (defect.center_mm) position.textContent += ` · 帧内 X ${defect.center_mm[0].toFixed(2)} / Y ${defect.center_mm[1].toFixed(2)} mm`;
+    if (defect.cross_mm != null) {
+      const distance = document.createElement('div');
+      distance.className = 'defect-position';
+      distance.textContent = `工位横向 X ${defect.cross_mm.toFixed(2)} mm`;
+      if (defect.longitudinal_mm != null) {
+        const label = r.position_scope === 'host_estimate' ? '主机估算卷长' : r.position_scope === 'shared_roll' ? '共用卷长' : r.position_scope === 'simulation_session' ? '仿真卷长' : '会话估算卷长';
+        distance.textContent += ` · ${label} Y ${defect.longitudinal_mm.toFixed(2)} mm`;
+      }
+      item.append(distance);
+    }
+    if (defect.crop_mm) position.textContent += ` · 局部图 ${defect.crop_mm.map(n => n.toFixed(1)).join(' × ')} mm`;
+    item.append(position);
+    if (defect.image || defect.original_image) {
+      const evidence = document.createElement('div');
+      appendResultThumbnail(evidence, defect.original_image, '原图', defect.crop_mm);
+      appendResultThumbnail(evidence, defect.image, 'NG 局部图', defect.crop_mm);
+      item.append(evidence);
+    }
+    detail.append(item);
+  }
+}
+
 let pendingCameraRefresh = null;
 async function refresh() {
   const showResults = !byId('results-page').hidden;
@@ -2070,63 +2149,19 @@ async function refresh() {
       }
       cell(row, r.verdict === 'INCOMPLETE' ? '未完成' : r.verdict);
       appendDetectionTiming(cell(row, ''), r);
-      const loss = r.losses && Object.entries(r.losses)
-        .map(([key, count]) => `${lossLabels[key] ?? key} ${count}`).join(' · ');
-      const detailText = r.gpu_fallback_skipped
-        ? `GPU 回退告警：当前帧未检（${r.cuda_fallback ?? 'unknown'}）`
-        : loss || (r.reason === 'detection_failed' ? '检测失败' : r.reason);
-      const detail = cell(row, detailText ||
-        (r.defects.length ? '' : '—'));
-      if (r.evidence_error || r.evidence_omitted || r.evidence_limit_exceeded) {
-        const note = document.createElement('div');
-        note.textContent = r.evidence_error ? (r.verdict === 'OK' ? 'OK 原图未能保存' : '部分缺陷图未能保存') :
-          `ROI 证据图省略 ${r.evidence_omitted ?? 0} 张`;
-        detail.append(note);
+      const original = cell(row, '');
+      const frameImage = r.ng_original_image || r.ok_original_image;
+      if (frameImage) {
+        appendResultThumbnail(original, frameImage, '查看原图');
+        appendImageLink(original, frameImage + '?download=true', '下载原图');
+      } else {
+        original.textContent = r.verdict === 'OK' && r.evidence_error ? '原图保存失败' : '无原图';
       }
-      if (r.full_frame_image) {
-        const overview = document.createElement('div');
-        appendImageLink(overview, r.full_frame_image, '查看整帧标注图');
-        detail.append(overview);
+      if (r.verdict === 'OK') {
+        cell(row, '');
+        continue;
       }
-      if (r.ok_original_image) {
-        const original = document.createElement('div');
-        appendImageLink(original, r.ok_original_image, '查看原图', true);
-        appendImageLink(original, r.ok_original_image + '?download=true', '下载原图');
-        detail.append(original);
-      }
-      for (const defect of r.defects) {
-        const item = document.createElement('div');
-        const measures = [];
-        if (defect.diameter_mm != null) measures.push(`直径 ${defect.diameter_mm.toFixed(2)} mm`);
-        if (defect.length_mm != null) measures.push(`长度 ${defect.length_mm.toFixed(2)} mm`);
-        if (defect.area_mm2 != null) measures.push(`面积 ${defect.area_mm2.toFixed(2)} mm²`);
-        if (defect.delta_e != null) measures.push(`ΔE76 ${defect.delta_e.toFixed(2)}`);
-        item.textContent = `${types[defect.type] ?? defect.type} · ${measures.length ? measures.join(' · ') : defect.area + ' px²'}`;
-        const position = document.createElement('div');
-        position.className = 'defect-position';
-        const cx = (defect.x + defect.width / 2).toFixed(1);
-        const cy = (defect.y + defect.height / 2).toFixed(1);
-        position.textContent = `中心 (${cx}, ${cy}) px`;
-        if (defect.center_mm) position.textContent += ` · 帧内 X ${defect.center_mm[0].toFixed(2)} / Y ${defect.center_mm[1].toFixed(2)} mm`;
-        if (defect.cross_mm != null) {
-          const distance = document.createElement('div');
-          distance.className = 'defect-position';
-          distance.textContent = `工位横向 X ${defect.cross_mm.toFixed(2)} mm`;
-          if (defect.longitudinal_mm != null) {
-            const label = r.position_scope === 'host_estimate' ? '主机估算卷长' : r.position_scope === 'shared_roll' ? '共用卷长' : r.position_scope === 'simulation_session' ? '仿真卷长' : '会话估算卷长';
-            distance.textContent += ` · ${label} Y ${defect.longitudinal_mm.toFixed(2)} mm`;
-          }
-          item.append(distance);
-        }
-        if (defect.crop_mm) position.textContent += ` · 局部图 ${defect.crop_mm.map(n => n.toFixed(1)).join(' × ')} mm`;
-        item.append(position);
-        if (defect.image) {
-          const evidence = document.createElement('div');
-          appendImageLink(evidence, defect.image, '查看缺陷局部图', true, defect.crop_mm);
-          item.append(evidence);
-        }
-        detail.append(item);
-      }
+      cell(row, '').append(resultDisclosure(r));
     }
     renderedResults = displayKey;
   }
@@ -2137,7 +2172,7 @@ async function refresh() {
   finishPageLoad('results-page');
   refreshResultStats(camera);
 }
-for (const field of ['mode', 'scan_type', 'line_clock', 'sensor_mode', 'line_view', 'pixel_format']) cameraForm.elements[field].addEventListener('change', modeFields);
+for (const field of ['mode', 'scan_type', 'line_clock', 'line_view', 'pixel_format']) cameraForm.elements[field].addEventListener('change', modeFields);
 for (const field of ['pixel_format', 'exposure_us', 'gain', 'fps', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateSdkFields);
 for (const field of ['line_rate', 'line_height', 'line_pitch_mm']) cameraForm.elements[field].addEventListener('input', updateLinePeriod);
 for (const field of ['line_height', 'line_width', 'area_width', 'area_height', 'fov_width_mm']) cameraForm.elements[field].addEventListener('input', () => {
@@ -2236,7 +2271,6 @@ on('devices', 'change', () => {
     }
     const colorFormat = device.pixel_formats?.find(format => format !== 'Mono8');
     if (colorFormat || device.pixel_formats?.includes('Mono8')) {
-      fields.sensor_mode.value = colorFormat ? 'color' : 'mono';
       fields.pixel_format.value = colorFormat ?? 'Mono8';
     }
   }
@@ -2270,7 +2304,7 @@ async function saveCamera() {
     return;
   }
   body.use_captured_mean = cameraForm.elements.use_captured_mean.checked;
-  for (const key of ['fps','exposure_us','gain','area_width','area_height','line_width','line_height','line_rate','station_row','position_x_mm','position_y_mm']) {
+  for (const key of ['fps','exposure_us','gain','offset_x','area_width','area_height','line_width','line_height','line_rate','station_row','position_x_mm','position_y_mm']) {
     if (key in body) body[key] = Number(body[key]);
   }
   for (const key of ['fov_width_mm','fov_height_mm','line_pitch_mm']) body[key] = body[key] ? Number(body[key]) : null;
@@ -2410,7 +2444,14 @@ async function refreshTrialHistory() {
           remove.disabled = false;
         }
       });
-      actions.append(details, ' ', remove);
+      actions.append(details, ' ');
+      if (item.has_original) {
+        const rerun = document.createElement('button');
+        rerun.textContent = '再次检测';
+        rerun.onclick = () => runDetectionTrials(item);
+        actions.append(rerun, ' ');
+      }
+      actions.append(remove);
       return row;
     });
     byId('trial-history').replaceChildren(...rows);
@@ -2428,7 +2469,11 @@ async function refreshTrialHistory() {
   }
 }
 async function refreshTrialChoices() {
-  const cameras = await api('/api/cameras', {signal: AbortSignal.timeout(10000)});
+  const [cameras, {layouts}] = await Promise.all([
+    api('/api/cameras', {signal: AbortSignal.timeout(10000)}),
+    api('/api/camera-layouts', {signal: AbortSignal.timeout(10000)})
+  ]);
+  const layout = layouts.find(item => item.selected);
   const camera = byId('trial-camera');
   if (!trialBatchRunning) {
     const selected = camera.value;
@@ -2437,7 +2482,7 @@ async function refreshTrialChoices() {
       option.dataset.defectTypes = Object.keys(types).filter(type => c.recipe[type]).join(',');
       return option;
     }));
-    camera.value = cameras.some(c => c.id === selected) ? selected : '';
+    camera.value = layout?.cameras.find(id => cameras.some(c => c.id === id)) ?? '';
     updateTrialDefectTypes();
     if (camera.value !== selected) {
       trialPage = 1;
@@ -2581,6 +2626,8 @@ function renderDetectionTrial(trial) {
     trial.camera_name, types[trial.defect_type], '采集组 ' + trial.group, '配置 ' + trial.requested_backend.toUpperCase()]
     .filter(Boolean).join(' · ');
   const download = byId('trial-original-download');
+  byId('trial-rerun').hidden = !trial.original_file;
+  byId('trial-rerun').onclick = () => runDetectionTrials(trial);
   download.hidden = !trial.original_file;
   if (trial.original_file) {
     download.href = '/api/detection-trials/' + encodeURIComponent(trial.id) + '/original';
@@ -2704,7 +2751,8 @@ function renderDetectionTrial(trial) {
     results.append(panel);
   }
 }
-on('detection-trial', 'submit', async () => {
+on('detection-trial', 'submit', () => runDetectionTrials());
+async function runDetectionTrials(previous) {
   const button = byId('trial-submit');
   if (button.disabled || trialBatchRunning || trialBulkDeleting) return;
   if (!recipeForm.checkValidity()) {
@@ -2716,8 +2764,9 @@ on('detection-trial', 'submit', async () => {
   const input = byId('trial-file');
   const compare = byId('trial-compare');
   const defect = byId('trial-defect-type');
-  const files = Array.from(input.files);
+  const files = previous ? [{name: previous.filename}] : Array.from(input.files);
   const query = new URLSearchParams({camera_id: camera.value, compare: compare.checked});
+  if (previous) query.set('source_trial_id', previous.id);
   if (defect.value) query.set('defect_type', defect.value);
   const headers = {'X-Detection-Thresholds': JSON.stringify(readRecipeParameters())};
   const status = byId('trial-status');
@@ -2734,9 +2783,9 @@ on('detection-trial', 'submit', async () => {
       status.textContent = `正在试检 ${index + 1}/${files.length}：${file.name}`;
       query.set('filename', file.name);
       try {
-        const trial = await api('/api/detection-trials?' + query, {method: 'POST', headers, body: file});
+        const trial = await api('/api/detection-trials?' + query, {method: 'POST', headers, body: previous ? undefined : file});
         succeeded++;
-        if (files.length === 1 && defect.value && !byId('detection-trial-page').hidden) {
+        if (files.length === 1 && (previous || defect.value) && !byId('detection-trial-page').hidden) {
           renderDetectionTrial(trial);
           byId('trial-detail').showModal();
         }
@@ -2749,7 +2798,7 @@ on('detection-trial', 'submit', async () => {
     }
     const failed = files.length - succeeded;
     status.textContent = `试检完成，成功 ${succeeded} 张，失败 ${failed} 张。`;
-    if (!failed) input.value = '';
+    if (!failed && !previous) input.value = '';
     trialPage = 1;
     await refreshTrialHistory();
   } finally {
@@ -2757,7 +2806,7 @@ on('detection-trial', 'submit', async () => {
     updateTrialBulkButton();
     button.disabled = camera.disabled = input.disabled = compare.disabled = defect.disabled = false;
   }
-});
+}
 function openDetectionTrial() {
   const id = 'detection-trial-page';
   if (byId(id).hidden) {
@@ -3010,13 +3059,12 @@ function setImagePreviewScale(scale) {
   const view = viewport.getBoundingClientRect();
   const centerX = (view.left + viewport.clientWidth / 2 - before.left) / before.width;
   const centerY = (view.top + viewport.clientHeight / 2 - before.top) / before.height;
-  image.classList.add('zoomed');
-  image.style.width = image.naturalWidth * scale + 'px';
+  imagePreviewZoom = scale;
+  updateImagePreviewScale();
   const after = image.getBoundingClientRect();
   const newView = viewport.getBoundingClientRect();
   viewport.scrollLeft += after.left + centerX * after.width - newView.left - viewport.clientWidth / 2;
   viewport.scrollTop += after.top + centerY * after.height - newView.top - viewport.clientHeight / 2;
-  updateImagePreviewScale();
 }
 
 function drawImageRulers(cropMm, bounds) {
@@ -3052,30 +3100,47 @@ function drawImageRulers(cropMm, bounds) {
 }
 
 let imagePreviewCropMm;
+let imagePreviewTurns = 0;
+let imagePreviewZoom = null;
 
 function updateImagePreviewScale() {
   const image = byId('image-preview-content');
   const calibrated = !image.hidden && imagePreviewCropMm?.length === 2 &&
     imagePreviewCropMm.every(value => Number.isFinite(value) && value > 0);
-  const cropMm = calibrated ? imagePreviewCropMm : null;
+  const sideways = imagePreviewTurns % 2 === 1;
+  const cropMm = calibrated ? (sideways ? [...imagePreviewCropMm].reverse() : imagePreviewCropMm) : null;
   byId('image-preview-stage').classList.toggle('calibrated', calibrated);
-  const bounds = image.getBoundingClientRect();
+  const viewport = byId('image-preview-viewport');
+  const footprint = byId('image-preview-footprint');
+  const plane = byId('image-preview-plane');
+  const width = sideways ? image.naturalHeight : image.naturalWidth;
+  const height = sideways ? image.naturalWidth : image.naturalHeight;
+  const scale = image.hidden ? 0 : imagePreviewZoom ?? Math.max(0, Math.min(1,
+    (viewport.clientWidth - (calibrated ? 48 : 0)) / width,
+    (viewport.clientHeight - (calibrated ? 23 : 0)) / height));
+  footprint.style.width = width * scale + 'px';
+  footprint.style.height = height * scale + 'px';
+  plane.style.width = image.naturalWidth * scale + 'px';
+  plane.style.height = image.naturalHeight * scale + 'px';
+  plane.style.transform = 'rotate(' + imagePreviewTurns * 90 + 'deg) translate(' +
+    ['0,0', '0,-100%', '-100%,-100%', '-100%,0'][imagePreviewTurns] + ')';
   const boxes = byId('image-preview-boxes');
   boxes.hidden = image.hidden || !boxes.childElementCount;
-  if (!boxes.hidden) {
-    boxes.style.left = image.offsetLeft + 'px';
-    boxes.style.top = image.offsetTop + 'px';
-    boxes.style.width = bounds.width + 'px';
-    boxes.style.height = bounds.height + 'px';
-  }
-  drawImageRulers(cropMm, bounds);
-  const scale = bounds.width / image.naturalWidth;
+  drawImageRulers(cropMm, footprint.getBoundingClientRect());
+  byId('image-preview-left').disabled = byId('image-preview-right').disabled = image.hidden;
   const percentage = (scale * 100).toFixed(1).replace(/\.0$/, '') + '%';
   const dimensions = cropMm ? ' · ' + cropMm.map(value => Number(value.toPrecision(4))).join(' × ') + ' mm' : '';
   byId('image-preview-scale').textContent = image.hidden ? '' : percentage + dimensions;
   byId('image-preview-original').disabled = image.hidden;
   byId('image-preview-enlarge').disabled = image.hidden || scale >= 8;
   byId('image-preview-reduce').disabled = image.hidden || scale <= 0.01;
+}
+
+for (const [id, step] of [['image-preview-left', -1], ['image-preview-right', 1]]) {
+  on(id, 'click', () => {
+    imagePreviewTurns = (imagePreviewTurns + step + 4) % 4;
+    updateImagePreviewScale();
+  });
 }
 
 on('image-preview-original', 'click', () => setImagePreviewScale(1));
@@ -3121,7 +3186,7 @@ window.addEventListener('resize', () => {
 
 function zoomImagePreview(factor) {
   const image = byId('image-preview-content');
-  const scale = image.getBoundingClientRect().width / image.naturalWidth;
+  const scale = byId('image-preview-plane').getBoundingClientRect().width / (imagePreviewTurns % 2 ? image.naturalHeight : image.naturalWidth);
   setImagePreviewScale(Math.max(0.01, Math.min(8, scale * factor)));
 }
 
@@ -3142,6 +3207,7 @@ function openImagePreview(url, title, cropMm, gallery = null, boxes = []) {
   referencePreview = gallery;
   byId('image-preview-navigation').hidden = !gallery;
   if (gallery) {
+    byId('image-preview-download').href = url + '?download=true';
     byId('image-preview-position').textContent = `${gallery.index + 1} / ${gallery.images.length}`;
     byId('image-preview-previous').disabled = gallery.index === 0;
     byId('image-preview-next').disabled = gallery.index === gallery.images.length - 1;
@@ -3158,8 +3224,8 @@ function openImagePreview(url, title, cropMm, gallery = null, boxes = []) {
   heading.textContent = heading.title = title;
   image.hidden = true;
   imagePreviewCropMm = cropMm;
-  image.classList.remove('zoomed');
-  image.style.removeProperty('width');
+  imagePreviewTurns = 0;
+  imagePreviewZoom = null;
   updateImagePreviewScale();
   image.alt = title;
   status.textContent = '正在加载图片…';
@@ -3199,6 +3265,21 @@ function appendImageLink(cell, url, label, modal = false, cropMm) {
   }
   link.textContent = label;
   cell.append(link);
+  return link;
+}
+
+function appendResultThumbnail(container, url, label, cropMm) {
+  if (!url) return;
+  const image = document.createElement('img');
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  image.width = 96;
+  image.height = 64;
+  image.alt = '';
+  image.src = url + '?thumbnail=true';
+  const link = appendImageLink(container, url, label, true, cropMm);
+  link.className = 'result-thumbnail';
+  link.prepend(image);
 }
 
 function renderDemoGeometry(cameras, webWidth = cameras[0]?.web_width_mm ?? demoWorkcell) {
@@ -3851,25 +3932,24 @@ function renderMvsResults(status) {
   mvsMapStatus = status;
   drawMvsMap();
   const table = byId('mvs-results');
-  table.replaceChildren();
-  for (const result of status.results) {
-    const row = table.insertRow();
-    cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
-    cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
-    const details = cell(row, result.gpu_fallback_skipped
-      ? `GPU 回退告警：当前帧未检（${result.cuda_fallback ?? 'unknown'}）`
-      : result.reason || '');
-    appendDetectionTiming(cell(row, ''), result);
-    const evidence = cell(row, '');
-    if (result.full_frame_image) appendImageLink(evidence, result.full_frame_image, '整帧结果图', true);
-    for (const d of result.defects) {
-      const item = document.createElement('div');
-      item.textContent = (types[d.type] ?? d.type) + (d.cross_mm == null ? '' : ' · X ' + mvsNumber(d.cross_mm) +
-        (d.longitudinal_mm == null ? '' : ' / 估算 Y ' + mvsNumber(d.longitudinal_mm)) + ' mm');
-      details.append(item);
-      appendImageLink(evidence, d.image, '查看局部图', true, d.crop_mm);
+  const existing = new Map(Array.from(table.rows, row => [row.dataset.resultId, row]));
+  for (const [index, result] of status.results.entries()) {
+    const id = String(result.id);
+    let row = existing.get(id);
+    if (row) {
+      existing.delete(id);
+    } else {
+      row = document.createElement('tr');
+      row.dataset.resultId = id;
+      cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
+      cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
+      appendDetectionTiming(cell(row, ''), result);
+      appendResultThumbnail(cell(row, ''), result.ng_original_image || result.ok_original_image, '查看原图');
+      cell(row, '').append(resultDisclosure(result));
     }
+    if (table.rows[index] !== row) table.insertBefore(row, table.rows[index] ?? null);
   }
+  for (const row of existing.values()) row.remove();
 }
 
 function updateMvsResultActions() {

@@ -229,7 +229,8 @@ static void set_color_reference(Recipe& recipe, const cv::Mat& image) {
 }
 
 static Recipe recipe_from(char** args, char** physical = nullptr, double stain_area = 0,
-                          const char* detection_options = nullptr, bool load_reference = true) {
+                          const char* detection_options = nullptr, bool load_reference = true,
+                          cv::Size reference_size = {}) {
     Recipe recipe{args[0], std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3]),
                   std::stoi(args[4]), {}, {}};
     recipe.stain_area_mm2 = stain_area;
@@ -262,7 +263,9 @@ static Recipe recipe_from(char** args, char** physical = nullptr, double stain_a
         recipe.delta_e = std::stod(physical[3]);
     }
     if (load_reference && args[5][0] && (recipe.has('d') || recipe.has('s'))) {
-        const auto reference = cv::imread(args[5], cv::IMREAD_UNCHANGED);
+        auto reference = cv::imread(args[5], cv::IMREAD_UNCHANGED);
+        if (!reference.empty() && !reference_size.empty() && reference.size() != reference_size)
+            cv::resize(reference, reference, reference_size, 0, 0, cv::INTER_LINEAR);
         if (recipe.has('d')) recipe.reference_mask = silhouette(gray(reference));
         if (recipe.has('s')) set_color_reference(recipe, reference);
     }
@@ -444,8 +447,8 @@ struct Inspection {
     bool evidence_limit_exceeded = false;
     cv::Mat full_frame_result;
     std::string full_frame_filename;
-    std::shared_ptr<cv::Mat> ok_original;
-    std::string ok_original_filename;
+    std::shared_ptr<cv::Mat> frame_original;
+    std::string frame_original_filename;
     char trial_defect = '\0';
     std::vector<std::pair<std::string, cv::Mat>> trial_stages;
     std::map<std::string, int> trial_mask_pixels;
@@ -585,7 +588,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         throw std::runtime_error("Damage reference size differs from image size");
     auto* timing = result.timing ? &*result.timing : nullptr;
     cv::Mat observed;
-    const cv::Mat& search_area = tissue_roi.empty() ? recipe.reference_mask : tissue_roi;
+    // Only an explicit inspection ROI limits other detectors. Damage owns its reference silhouette.
     const bool dark = recipe.has('b') || recipe.has('h');
     const bool damage = recipe.has('d');
     const auto add_stage = [&](const char* name, const cv::Mat& pixels) {
@@ -678,7 +681,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     }
     const auto dark_mask = [&](const cv::Mat& kernel, const DarkPass& pass) -> const cv::cuda::GpuMat& {
         const bool trace = (pass.spots && result.trial_defect == 'b') || (pass.hairs && result.trial_defect == 'h');
-        return gpu->dark(*gpu_luma, kernel, search_area, observed, recipe.contrast,
+        return gpu->dark(*gpu_luma, kernel, tissue_roi, observed, recipe.contrast,
                          recipe.dark_close_radius, pass.phase == CudaPhase::hair_ccl, trace ? stages : no_stages);
     };
     const auto damage_mask = [&]() -> const cv::cuda::GpuMat& {
@@ -700,7 +703,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         ? engine_context->options.batch_component_masks.value_or(batch_component_masks_enabled)
         : batch_component_masks_enabled;
     const bool batch = use_batch && gpu && dark_count + damage > 1 &&
-                       search_area.empty() && !recipe.has('s') && (!damage || recipe.transmitted);
+                       tissue_roi.empty() && !recipe.has('s') && (!damage || recipe.transmitted);
     if (batch) {
         for (size_t i = 0; i < dark_count; ++i) {
             const auto& pass = dark_passes[i];
@@ -761,10 +764,10 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         {
             cv::Mat mask = dark_defect_mask(luma, kernel, recipe.contrast, result.used_fast_cpu_blackhat,
                                            trace ? stages : no_stages);
-            if (trace && (!search_area.empty() || recipe.dark_close_radius)) capture("threshold", mask);
-            if (!search_area.empty()) {
+            if (trace && (!tissue_roi.empty() || recipe.dark_close_radius)) capture("threshold", mask);
+            if (!tissue_roi.empty()) {
                 cv::Mat common, interior;
-                cv::bitwise_and(search_area, observed, common);
+                cv::bitwise_and(tissue_roi, observed, common);
                 cv::erode(common, interior, kernel);
                 cv::bitwise_and(mask, interior, mask);
                 if (trace && recipe.dark_close_radius) capture("roi-filtered", mask);
@@ -782,7 +785,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             const double diameter = 2 * std::sqrt(component.area * x_mm * y_mm / CV_PI);
             const bool spot_candidate = spots &&
                 (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : component.area >= recipe.min_area);
-            const double max_length = std::hypot(component.box.width - 1, component.box.height - 1) + 2;
+            const double max_length = 1 + (component.area - 1) * std::sqrt(2.0);
             const bool hair_candidate = hairs && max_length >= recipe.hair_min_aspect &&
                 (recipe.hair_mm > 0 || max_length >= recipe.hair_length);
             if (spot_candidate || hair_candidate) {
@@ -812,9 +815,8 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             const double diameter = 2 * std::sqrt(area * x_mm * y_mm / CV_PI);
             const bool spot_candidate = spots &&
                 (recipe.spot_mm > 0 ? diameter >= recipe.spot_mm : area >= recipe.min_area);
-            // The box diagonal bounds the rotated rectangle's long side. Leave
-            // an extra pixel for rounding in the floating-point geometry.
-            const double max_length = std::hypot(box.width - 1, box.height - 1) + 2;
+            // A curved 8-connected strand can be longer than its box diagonal.
+            const double max_length = 1 + (area - 1) * std::sqrt(2.0);
             const bool hair_candidate = hairs && max_length >= recipe.hair_min_aspect &&
                 (recipe.hair_mm > 0 || max_length >= recipe.hair_length);
             if (trace && result.trial_defect == 'b' && !spot_candidate) {
@@ -849,23 +851,47 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             const auto rect = cv::minAreaRect(points);
             const double length = std::max(rect.size.width, rect.size.height) + 1;
             const double width = std::min(rect.size.width, rect.size.height) + 1;
-            const bool hair_shape = length >= recipe.hair_min_aspect * width &&
-                width <= recipe.hair_max_width_px && hairs;
+            double hair_length = length, hair_width = width, curved_mm = 0;
+            if (hair_candidate && (length < recipe.hair_min_aspect * width || width > recipe.hair_max_width_px)
+                && area < 0.35 * length * width) {
+                if (component_pixels.empty()) {
+                    component_pixels = cv::Mat::zeros(box.size(), CV_8U);
+                    for (const auto& point : points) component_pixels.at<uchar>(point) = 255;
+                }
+                std::vector<std::vector<cv::Point>> contours;
+                cv::findContours(component_pixels, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+                if (contours.size() == 1 && contours.front().size() > 1) {
+                    // Both edges follow a thin strand. Half their perimeter estimates its arc length.
+                    const auto& contour = contours.front();
+                    hair_length = 1 + cv::arcLength(contour, true) / 2;
+                    hair_width = std::max(1.0, area / hair_length);
+                    if (calibrated) {
+                        auto previous = contour.back();
+                        for (const auto& point : contour) {
+                            curved_mm += 0.5 * std::hypot((point.x - previous.x) * x_mm,
+                                                         (point.y - previous.y) * y_mm);
+                            previous = point;
+                        }
+                    }
+                }
+            }
+            const bool hair_shape = hairs && hair_length >= recipe.hair_min_aspect * hair_width &&
+                hair_width <= recipe.hair_max_width_px;
             if (trace && result.trial_defect == 'h' && !hair_shape) {
-                if (length < recipe.hair_min_aspect * width)
-                    reject("hair_min_aspect", length / width, ">=", recipe.hair_min_aspect, box);
-                else reject("hair_max_width_px", width, "<=", recipe.hair_max_width_px, box);
+                if (hair_length < recipe.hair_min_aspect * hair_width)
+                    reject("hair_min_aspect", hair_length / hair_width, ">=", recipe.hair_min_aspect, box);
+                else reject("hair_max_width_px", hair_width, "<=", recipe.hair_max_width_px, box);
             }
             if (trace && result.trial_defect == 'b' && spot_candidate) {
-                if (hair_shape) reject("hair_shape", length / width, ">=", recipe.hair_min_aspect, box);
+                if (hair_shape) reject("hair_shape", hair_length / hair_width, ">=", recipe.hair_min_aspect, box);
                 else if (length >= recipe.spot_max_aspect * width)
                     reject("spot_max_aspect", length / width, "<", recipe.spot_max_aspect, box);
                 else if (recipe.spot_mm <= 0 && length > recipe.spot_max_length_px)
                     reject("spot_max_length_px", length, "<=", recipe.spot_max_length_px, box);
             }
             if (hair_shape) {
-                double measured = 0;
-                if (calibrated) {
+                double measured = curved_mm;
+                if (calibrated && curved_mm == 0) {
                     std::vector<cv::Point2f> physical;
                     physical.reserve(points.size());
                     for (const auto& point : points)
@@ -873,11 +899,11 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                     const auto dimensions = cv::minAreaRect(physical).size;
                     measured = std::max(dimensions.width, dimensions.height);
                 }
-                if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : length >= recipe.hair_length)
-                    record("hair", box, area, length, width, measured);
+                if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : hair_length >= recipe.hair_length)
+                    record("hair", box, area, hair_length, hair_width, measured);
                 else if (trace && result.trial_defect == 'h') {
                     if (recipe.hair_mm > 0) reject("hair_mm", measured, ">=", recipe.hair_mm, box);
-                    else reject("hair_length", length, ">=", recipe.hair_length, box);
+                    else reject("hair_length", hair_length, ">=", recipe.hair_length, box);
                 }
             } else if (length < recipe.spot_max_aspect * width &&
                        (recipe.spot_mm > 0 || length <= recipe.spot_max_length_px)) {
@@ -922,7 +948,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         cv::Mat delta, labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, search_area,
+        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference_image, tissue_roi,
                                                     recipe.delta_e, recipe.stain_min_chroma,
                                                     result.trial_defect == 's' ? stages : no_stages),
                                          CudaPhase::stain_ccl);
@@ -943,9 +969,9 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             cv::Mat mask = delta >= recipe.delta_e;
             if (result.trial_defect == 's') {
                 capture("delta-e", delta);
-                if (!search_area.empty()) capture("threshold", mask);
+                if (!tissue_roi.empty()) capture("threshold", mask);
             }
-            if (!search_area.empty()) cv::bitwise_and(mask, search_area, mask);
+            if (!tissue_roi.empty()) cv::bitwise_and(mask, tissue_roi, mask);
             if (result.trial_defect == 's') capture("candidate-mask", mask);
             components = cpu_components(mask, labels);
         }
@@ -985,7 +1011,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
 }
 
 static void inspect(Inspection& result, const cv::Mat& image, const Recipe& recipe,
-                    const cv::Mat& tissue_roi = {}, bool warmup = false) {
+                           const cv::Mat& tissue_roi = {}, bool warmup = false) {
     const auto start = Clock::now();
     result.used_cuda = false;
     result.used_fast_blackhat = false;
@@ -1134,8 +1160,9 @@ static void write_inspection(Inspection& result, const fs::path& output) {
     if (!result.full_frame_result.empty())
         result.full_frame_filename = write(result.full_frame_result,
                                            std::to_string(result.index) + "-full-frame");
-    if (result.ok_original)
-        result.ok_original_filename = write(*result.ok_original, std::to_string(result.index) + "-ok-original",
+    if (result.frame_original)
+        result.frame_original_filename = write(*result.frame_original, std::to_string(result.index) +
+                                               (result.defects.empty() ? "-ok-original" : "-ng-original"),
                                             ".png", {cv::IMWRITE_PNG_COMPRESSION, 1});
 }
 
@@ -1213,8 +1240,9 @@ static void publish_inspection(const Inspection& result) {
     if (result.evidence_limit_exceeded) json << ",\"evidence_limit_exceeded\":true";
     if (!result.full_frame_filename.empty())
         json << ",\"full_frame_image\":\"" << result.full_frame_filename << '"';
-    if (!result.ok_original_filename.empty())
-        json << ",\"ok_original_image\":\"" << result.ok_original_filename << '"';
+    if (!result.frame_original_filename.empty())
+        json << (result.defects.empty() ? ",\"ok_original_image\":\"" : ",\"ng_original_image\":\"")
+             << result.frame_original_filename << '"';
     if (!result.trial_stages.empty()) {
         json << ",\"stages\":[";
         for (size_t i = 0; i < result.trial_stages.size(); ++i)
@@ -1523,8 +1551,8 @@ private:
                 result.detect_error = true;
                 ++counters.detection_errors;
             }
-            if (save_ok_original_ && !result.detect_error && result.defects.empty())
-                result.ok_original = std::move(frame.image);
+            if (!result.detect_error && (save_ok_original_ || !result.defects.empty()))
+                result.frame_original = std::move(frame.image);
             else
                 frame.image.reset();
             counters.evidence_omitted += result.evidence_omitted;
@@ -1680,7 +1708,7 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
                           const fs::path& output, const std::string& asset,
                           const std::string& selection, Recipe recipe, Fov fov,
                           const std::string& view = "full", Placement placement = {}) {
-    if (width < 128 || width > 4096 || height < 128 || height > 8192 ||
+    if (width < 128 || width > 8192 || height < 128 || height > 8192 ||
         line_rate < 10 || line_rate > 100000)
         throw std::runtime_error("Invalid virtual line dimensions or line rate");
 
@@ -2130,6 +2158,7 @@ struct CameraScan {
     double speed = 0;
     long long epoch_ms = 0;
     int detectors = 1, writers = 1;
+    std::optional<int> offset_x = std::nullopt;
 };
 
 struct LineRateDiagnostics {
@@ -2145,13 +2174,22 @@ struct LineRateDiagnostics {
 
 static LineRateDiagnostics configure_scan(void* handle, const CameraScan& scan) {
     LineRateDiagnostics diagnostics;
+    MVCC_INTVALUE_EX offset{};
+    if (scan.offset_x) {
+        const int status = MV_CC_GetIntValueEx(handle, "OffsetX", &offset);
+        if (status != MV_OK && *scan.offset_x != 0) check(status, "Read OffsetX");
+        // A previous ROI can limit the maximum width until its offset is cleared.
+        if (status == MV_OK && offset.nCurValue != 0)
+            check(MV_CC_SetIntValueEx(handle, "OffsetX", 0), "Reset OffsetX");
+    }
+    if (scan.width > 0) check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
+    if (scan.offset_x && *scan.offset_x != 0)
+        check(MV_CC_SetIntValueEx(handle, "OffsetX", *scan.offset_x), "Set OffsetX");
     if (scan.mode == "area") {
-        if (scan.width > 0) check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
         if (scan.height > 0) check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
         check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Select continuous acquisition");
         return diagnostics;
     }
-    check(MV_CC_SetIntValueEx(handle, "Width", scan.width), "Set acquisition width");
     check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
     if (scan.mode == "line_device") return diagnostics;
     if (scan.mode != "line_internal") throw std::runtime_error("Invalid camera scan configuration");
@@ -2797,9 +2835,13 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
 static void capture_command(int argc, char** argv, const std::atomic_bool* cancelled = nullptr,
                             bool reference_only = false) {
     CameraScan scan;
+    std::optional<int> offset_x;
+    if (std::string_view(argv[argc - 1]).substr(0, 11) == "--offset-x=")
+        offset_x = std::stoi(argv[--argc] + 11);
     if (argc >= 23)
         scan = {argv[17], std::stoi(argv[18]), std::stoi(argv[19]), std::stoi(argv[20]),
                 {std::stod(argv[21]), std::stod(argv[22])}, {}};
+    scan.offset_x = offset_x;
     if (argc >= 31)
         scan.placement = {std::stod(argv[27]), std::stod(argv[28]), std::stoi(argv[29]),
                           std::stoi(argv[30]) != 0};
@@ -2875,7 +2917,7 @@ static void capture_group() {
                 result_route = route;
                 std::string error;
                 try {
-                    if (args.size() != 36 && args.size() != 37)
+                    if (args.size() != 36 && args.size() != 37 && args.size() != 38)
                         throw std::runtime_error("Invalid grouped capture arguments");
                     std::vector<char*> argv;
                     for (auto& value : args) argv.push_back(value.data());
@@ -3100,10 +3142,8 @@ static int engine_command(int argc, char** argv) {
                 if (image.empty() || image.depth() != CV_8U ||
                     (image.channels() != 1 && image.channels() != 3 && image.channels() != 4))
                     throw std::runtime_error("请上传 8 位灰度、三通道或四通道彩色待检图");
-                const int width = std::stoi(argv[18]), height = std::stoi(argv[19]), channels = std::stoi(argv[20]);
+                const int channels = std::stoi(argv[20]);
                 const std::string pixel_format = argv[21];
-                if ((width && image.cols != width) || (height && image.rows != height))
-                    throw std::runtime_error("待检图尺寸与相机配置不同，请使用相机原分辨率的图像");
                 if (channels == 1 && image.channels() > 1)
                     image = gray(image);
                 else if (channels == 3) {
@@ -3118,7 +3158,8 @@ static int engine_command(int argc, char** argv) {
             result.size = image.size();
             if (argc >= 16) result.fov = {std::stod(argv[10]), std::stod(argv[11])};
             const auto recipe = recipe_from(argv + 4, argc >= 16 ? argv + 12 : nullptr,
-                                            argc >= 17 ? std::stod(argv[16]) : 0, argc >= 18 ? argv[17] : nullptr);
+                                            argc >= 17 ? std::stod(argv[16]) : 0, argc >= 18 ? argv[17] : nullptr,
+                                            true, trial ? image.size() : cv::Size{});
             if (trial && argc == 23) {
                 const std::string_view selected = argv[22];
                 if (selected.size() != 1 || std::string_view("bhds").find(selected.front()) == std::string_view::npos ||
@@ -3127,6 +3168,8 @@ static int engine_command(int argc, char** argv) {
                 result.trial_defect = selected.front();
             }
             inspect(result, image, recipe);
+            if (!trial && !result.detect_error && !result.defects.empty())
+                result.frame_original = std::make_shared<cv::Mat>(image);
             write_inspection(result, argv[3]);
             if (trial) {
                 if (result.trial_defect && !result.detect_error) {
@@ -3164,7 +3207,8 @@ static int engine_command(int argc, char** argv) {
             capture(args, {}, {}, nullptr, false, "", true);
         } else if ((command == "capture" || command == "capture-reference") &&
                    (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 33 ||
-                    argc == 35 || argc == 36 || argc == 37)) {
+                    argc == 35 || argc == 36 || argc == 37 ||
+                    ((argc == 34 || argc == 38) && std::string_view(argv[argc - 1]).substr(0, 11) == "--offset-x="))) {
             capture_command(argc, argv, engine_context ? engine_context->cancelled : nullptr,
                             command == "capture-reference");
         } else if (command == "capture-group" && argc == 2) {

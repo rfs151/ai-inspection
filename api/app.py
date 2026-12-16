@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+from io import BytesIO
 from ipaddress import IPv4Address
 import json
 from http.client import HTTPException as HttpProtocolError
@@ -28,6 +29,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
+from PIL import Image
 from pydantic import BaseModel, Field, conint, constr, field_validator
 from starlette.background import BackgroundTask
 
@@ -256,6 +258,7 @@ class CameraConfig(BaseModel):
     simulation_source: Literal["reference", "white_tissue"] = "reference"
     simulation_sample: str = Field(default=TISSUE_SAMPLE.name, min_length=1, max_length=255)
     use_captured_mean: bool = False
+    offset_x: int = Field(default=0, ge=0, le=32767)
     area_width: int = Field(default=0, ge=0, le=32768)
     area_height: int = Field(default=0, ge=0, le=32768)
     line_width: int = Field(default=1024, ge=128, le=16384)
@@ -282,6 +285,12 @@ class CameraConfig(BaseModel):
     fov_width_mm: float | None = Field(default=None, gt=0, le=100000)
     fov_height_mm: float | None = Field(default=None, gt=0, le=100000)
     recipe: Recipe = Field(default_factory=Recipe)
+
+    @field_validator("sensor_mode")
+    @classmethod
+    def follow_device_format(cls, value, info):
+        # Older hardware configurations may still specify a manual imaging mode.
+        return value if info.data.get("mode") == "virtual_line" else "auto"
 
     @field_validator("name", "serial", "ip", "interface", mode="before")
     @classmethod
@@ -510,6 +519,8 @@ def result_row(row):
     legacy_image = result.pop("evidence", "")
     if result.get("full_frame_image"):
         result["full_frame_image"] = f"/api/results/{row['id']}/full-frame-image"
+    if result.get("ng_original_image"):
+        result["ng_original_image"] = f"/api/results/{row['id']}/ng-original"
     if result.get("ok_original_image"):
         result["ok_original_image"] = f"/api/results/{row['id']}/ok-original"
     for index, defect in enumerate(result["defects"]):
@@ -714,6 +725,8 @@ class CameraRun:
                 command += list(map(str, (speed_mm_s, self.mvs_batch.epoch_ms,
                                           settings.effective_detect_threads, settings.writer_threads)))
         command.extend((str(cfg.recipe.stain_area_mm2), detection_options(cfg.recipe)))
+        if command[0] == "capture":
+            command.append(f"--offset-x={cfg.offset_x}")
         if self.demo and "sensor_mode" in self.demo[0]:
             command.append(self.demo[0]["sensor_mode"])
         job = {"id": self.camera_id, "name": cfg.name, "revision": self.revision, "config": cfg.dict(),
@@ -1235,7 +1248,7 @@ def sync_demo_mvs(settings: DemoConfig):
                 simulation_sample=previous.simulation_sample if previous else TISSUE_SAMPLE.name,
                 area_width=width, area_height=height,
                 pixel_format="Mono8" if mono else next(p for p in device["pixel_formats"] if p != "Mono8"),
-                sensor_mode="mono" if mono else "color", fps=fps,
+                fps=fps,
                 fov_width_mm=camera["fov_width_mm"], fov_height_mm=camera["fov_height_mm"] * height_scale,
                 station_row=camera["row"], position_x_mm=camera["x_mm"], position_y_mm=camera["offset_mm"],
                 recipe=recipe,
@@ -1498,8 +1511,8 @@ def line_transport_speed(config):
 
 def validate_camera(config, *, check_reference=True):
     virtual = config.mode == "virtual_line"
-    if virtual and config.line_width > 4096:
-        raise HTTPException(422, "线阵仿真的行宽最大为 4096 px")
+    if virtual and config.line_width > 8192:
+        raise HTTPException(422, "线阵仿真的行宽最大为 8192 px")
     if virtual:
         config.scan_type = "line"
         config.sensor_mode = "color" if config.line_view == "color" else "mono"
@@ -2661,6 +2674,7 @@ def capture_reference(camera_id: str, layout_id: str | None = None):
             sample = Path(directory) / "frame.png"
             # Keep the normal SDK parameter positions. The reference command never uses a detection recipe.
             args = hardware_capture_args(config, ["", "0", "0", "0", "0", ""], reference_only=True)
+            args.append(f"--offset-x={config.offset_x}")
             args[0], args[6] = "capture-reference", str(sample)
             try:
                 result = engine_command(args, 20, group)
@@ -2936,14 +2950,39 @@ def current_reference_sample_mean(camera_number: int):
             "image": f"/api/reference-samples/{camera_number}/image/mean/current.png"}
 
 
+thumbnail_slots = threading.BoundedSemaphore(2)
+
+
+@lru_cache(maxsize=128)
+def reference_thumbnail(path, digest):
+    # The digest invalidates cached previews when current.png is replaced.
+    return encode_thumbnail(path, (640, 360))
+
+
+def encode_thumbnail(source, size):
+    try:
+        with thumbnail_slots, Image.open(source) as image:
+            image.thumbnail(size, Image.Resampling.LANCZOS)
+            output = BytesIO()
+            image.convert("RGB").save(output, "JPEG", quality=85)
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "无法生成图片缩略图") from exc
+
+
 @app.get("/api/reference-samples/{camera_number}/image/{relative_path:path}")
-def reference_sample_image(camera_number: int, relative_path: str, download: bool = False):
+def reference_sample_image(camera_number: int, relative_path: str, download: bool = False,
+                           thumbnail: bool = False, v: str = ""):
     directory = reference_sample_directory(camera_number).resolve()
     candidate = directory / relative_path
     if candidate.is_symlink(): raise HTTPException(404, "参考样图不存在")
     path = candidate.resolve()
     if directory not in path.parents or not path.is_file() or path.suffix.lower() not in SAMPLE_IMAGE_SUFFIXES:
         raise HTTPException(404, "参考样图不存在")
+    if thumbnail and not download:
+        digest = file_sha256(path)
+        cache = "private, max-age=86400" if v == digest else "no-store"
+        return Response(reference_thumbnail(path, digest), media_type="image/jpeg", headers={"Cache-Control": cache})
     return serve_image_file(path, download)
 
 
@@ -3108,6 +3147,7 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
 
 @app.post("/api/detection-trials")
 async def detection_trial(request: Request, camera_id: str, compare: bool = False, filename: str = "",
+                          source_trial_id: str | None = None,
                           defect_type: Literal["", "black_spot", "hair", "damage", "color_stain"] = ""):
     try:
         thresholds = DetectionThresholds.parse_raw(request.headers.get("X-Detection-Thresholds", ""))
@@ -3150,7 +3190,17 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
     source = directory / "input"
     try:
         directory.mkdir()
-        await write_upload(request, source)
+        if source_trial_id is None:
+            await write_upload(request, source)
+        else:
+            previous, original = trial_original_path(source_trial_id)
+            if previous["camera_id"] != camera_id:
+                raise HTTPException(422, "请选择原记录的相机再次检测")
+            filename = previous["filename"]
+            try:
+                os.link(original, source)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "试检原图不存在") from exc
         observations = {}
         for variant, (recipe, args) in commands.items():
             target = directory / variant
@@ -3217,6 +3267,7 @@ def detection_trial_history(camera_id: str | None = None, page: int = Query(1, g
         page = min(page, pages)
         rows = db.execute(f"""SELECT id, created_at, json_extract(result, '$.camera_name') AS camera_name,
                                      json_extract(result, '$.filename') AS filename,
+                                     json_extract(result, '$.original_file') IS NOT NULL AS has_original,
                                      json_extract(result, '$.results.current.verdict') AS verdict,
                                      json_extract(result, '$.results.current.elapsed_ms') AS elapsed_ms,
                                      json_extract(result, '$.results.current.detection_backend') AS detection_backend,
@@ -3279,8 +3330,7 @@ def saved_detection_trial(trial_id: str):
     return {**json.loads(row["result"]), "created_at": row["created_at"]}
 
 
-@app.get("/api/detection-trials/{trial_id}/original")
-def detection_trial_original(trial_id: str):
+def trial_original_path(trial_id: str):
     if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
         raise HTTPException(404, "试检原图不存在")
     trial = saved_detection_trial(trial_id)
@@ -3290,6 +3340,12 @@ def detection_trial_original(trial_id: str):
     path = DATA / "trials" / trial_id / "original" / stored_name
     if not path.is_file():
         raise HTTPException(404, "试检原图不存在")
+    return trial, path
+
+
+@app.get("/api/detection-trials/{trial_id}/original")
+def detection_trial_original(trial_id: str):
+    trial, path = trial_original_path(trial_id)
     return FileResponse(path, filename=trial["filename"], media_type="application/octet-stream")
 
 
@@ -3429,7 +3485,7 @@ def cleanup_evidence(stop):
                 after = row["rowid"]
                 run_id, name = row["run_id"], row["name"]
                 if re.fullmatch(r"[0-9a-f]{32}", run_id) and re.fullmatch(
-                    r"[0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-ok-original\.png)", name
+                    r"[0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-(?:ng|ok)-original\.png)", name
                 ):
                     try:
                         (DATA / "runs" / run_id / name).unlink(missing_ok=True)
@@ -3461,6 +3517,7 @@ def clear_result_batch(db, scope, after, through, stop):
             ("inspections", "json_extract(result, '$.evidence')"),
             ("inspections", "json_extract(result, '$.full_frame_image')"),
             ("inspections", "json_extract(result, '$.ok_original_image')"),
+            ("inspections", "json_extract(result, '$.ng_original_image')"),
             ("inspections, json_each(inspections.result, '$.defects') AS defect",
              "json_extract(defect.value, '$.image')"),
             ("inspections, json_each(inspections.result, '$.defects') AS defect",
@@ -3546,10 +3603,16 @@ def inspection_stats(camera_id: str):
             "ng_rate": counts["NG"] / max(1, counts["OK"] + counts["NG"])}
 
 
+def result_thumbnail(source):
+    return Response(encode_thumbnail(source, (192, 128)), media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=3600"})
+
+
 @app.get("/api/results/{result_id}/image")
 @app.get("/api/results/{result_id}/image/{defect_index}")
 @app.get("/api/results/{result_id}/image/{defect_index}/{variant}")
-def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "original"] = "marked"):
+def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "original"] = "marked",
+             thumbnail: bool = False):
     with closing(connect_db()) as db:
         row = db.execute("SELECT run_id, result FROM inspections WHERE id=?", (result_id,)).fetchone()
     if row is None:
@@ -3565,6 +3628,8 @@ def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "
     if name and re.fullmatch(pattern, name):
         path = directory / name
         if path.is_file():
+            if thumbnail:
+                return result_thumbnail(path)
             return FileResponse(path, media_type="image/jpeg")
 
     # Earlier rows only have an annotated full-frame file. Crop it when requested.
@@ -3573,12 +3638,13 @@ def evidence(result_id: int, defect_index: int = 0, variant: Literal["marked", "
         box = [str(defect[key]) for key in ("x", "y", "width", "height")]
         result = engine_command(["crop-evidence", str(directory / legacy), *box], 5)
         if result.get("binary_hex"):
-            return Response(bytes.fromhex(result["binary_hex"]), media_type="image/jpeg")
+            data = bytes.fromhex(result["binary_hex"])
+            return result_thumbnail(BytesIO(data)) if thumbnail else Response(data, media_type="image/jpeg")
     raise HTTPException(404, "缺陷局部图不存在")
 
 
 @app.get("/api/results/{result_id}/full-frame-image")
-def full_frame_evidence(result_id: int):
+def full_frame_evidence(result_id: int, thumbnail: bool = False):
     with closing(connect_db()) as db:
         row = db.execute("SELECT run_id, result FROM inspections WHERE id=?", (result_id,)).fetchone()
     if row is None:
@@ -3589,21 +3655,32 @@ def full_frame_evidence(result_id: int):
     path = DATA / "runs" / row["run_id"] / filename
     if not path.is_file():
         raise HTTPException(404, "整帧检测图不存在")
-    return FileResponse(path, media_type="image/jpeg")
+    return result_thumbnail(path) if thumbnail else FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/api/results/{result_id}/ok-original")
-def ok_original_image(result_id: int, download: bool = False):
+def ok_original_image(result_id: int, download: bool = False, thumbnail: bool = False):
+    return frame_original_response(result_id, "OK", download, thumbnail)
+
+
+@app.get("/api/results/{result_id}/ng-original")
+def ng_original_image(result_id: int, download: bool = False, thumbnail: bool = False):
+    return frame_original_response(result_id, "NG", download, thumbnail)
+
+
+def frame_original_response(result_id, verdict, download, thumbnail):
     with closing(connect_db()) as db:
         row = db.execute("""
-            SELECT run_id, json_extract(result, '$.ok_original_image') AS filename
-            FROM inspections WHERE id=? AND verdict='OK'
-        """, (result_id,)).fetchone()
-    if row is None or not re.fullmatch(r"[0-9]+-ok-original\.png", row["filename"] or ""):
-        raise HTTPException(404, "OK 原图不存在")
+            SELECT run_id, json_extract(result, ?) AS filename
+            FROM inspections WHERE id=? AND verdict=?
+        """, (f"$.{verdict.lower()}_original_image", result_id, verdict)).fetchone()
+    if row is None or not re.fullmatch(rf"[0-9]+-{verdict.lower()}-original\.png", row["filename"] or ""):
+        raise HTTPException(404, f"{verdict} 原图不存在")
     path = DATA / "runs" / row["run_id"] / row["filename"]
     if not path.is_file():
-        raise HTTPException(404, "OK 原图不存在")
+        raise HTTPException(404, f"{verdict} 原图不存在")
+    if thumbnail and not download:
+        return result_thumbnail(path)
     return FileResponse(path, media_type="image/png", filename=path.name,
                         content_disposition_type="attachment" if download else "inline")
 
