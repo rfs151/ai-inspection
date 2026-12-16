@@ -2052,6 +2052,10 @@ static Device identify(const MV_CC_DEVICE_INFO& info) {
         const auto& d = info.SpecialInfo.stCMLInfo;
         return {"card", field(d.chSerialNumber), "", field(d.chInterfaceID), field(d.chModelName)};
     }
+    if (info.nTLayerType == MV_GENTL_XOF_DEVICE) {
+        const auto& d = info.SpecialInfo.stXoFInfo;
+        return {"card", field(d.chSerialNumber), "", field(d.chInterfaceID), field(d.chModelName)};
+    }
     const auto& d = info.SpecialInfo.stGigEInfo;
     const unsigned ip = d.nCurrentIp;
     return {"gige", field(d.chSerialNumber),
@@ -2460,7 +2464,7 @@ private:
 
 static void capture(char** args, const Recipe& recipe, const CameraScan& scan = {},
                     const std::atomic_bool* cancelled = nullptr, bool reference_only = false,
-                    const char* reference_path = "") {
+                    const char* reference_path = "", bool connection_test = false) {
     const std::string mode = args[0], serial = args[1], address = args[2], interface = args[3];
     const bool sample_mode = mode == "virtual-gige-sample";
     const std::string pixel = args[4];
@@ -2469,8 +2473,9 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     const auto exposure = std::stof(args[7]);
     const auto gain = std::stof(args[8]);
     unsigned int types = MV_GIGE_DEVICE | MV_VIR_GIGE_DEVICE;
-    if (mode == "card") types = MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE;
-    if (mode == "discover") types |= MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE;
+    constexpr unsigned int card_types = MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE | MV_GENTL_XOF_DEVICE;
+    if (mode == "card") types = card_types;
+    if (mode == "discover") types |= card_types;
     const auto stopping = [&] { return stopped || (cancelled && cancelled->load()); };
     static std::mutex open_mutex;
     std::optional<Mvs> sdk;
@@ -2511,6 +2516,11 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     check(MV_CC_CreateHandle(&camera.handle, selected), "Create camera handle");
     check(MV_CC_OpenDevice(camera.handle, MV_ACCESS_Exclusive), "Open camera");
     camera.open = true;
+    if (connection_test) {
+        camera.close();
+        send_result("{\"connected\":true}");
+        return;
+    }
     const auto line_rate_diagnostics = configure_scan(camera.handle, scan);
     std::string line_rate_json;
     if (scan.mode == "line_internal") {
@@ -2532,7 +2542,16 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
             ",\"resulting_fps_rc\":" + sdk_code(line_rate_diagnostics.frame_status) + "}";
     }
     const bool virtual_device = is_virtual_gige(*selected);
-    if (pixel != "Auto") check(MV_CC_SetEnumValueByString(camera.handle, "PixelFormat", pixel.c_str()), "Set pixel format");
+    if (pixel != "Auto") {
+        int status = MV_CC_SetEnumValueByString(camera.handle, "PixelFormat", pixel.c_str());
+        // MVS may expose the same packed RGB/BGR format under either symbolic name.
+        if (status != MV_OK && (pixel == "RGB8" || pixel == "BGR8" ||
+                                pixel == "RGB8Packed" || pixel == "BGR8Packed")) {
+            const auto format = pixel.front() == 'R' ? PixelType_Gvsp_RGB8_Packed : PixelType_Gvsp_BGR8_Packed;
+            status = MV_CC_SetEnumValue(camera.handle, "PixelFormat", format);
+        }
+        check(status, "Set pixel format");
+    }
     if (exposure > 0) {
         check(MV_CC_SetEnumValueByString(camera.handle, "ExposureAuto", "Off"), "Disable auto exposure");
         check(MV_CC_SetFloatValue(camera.handle, "ExposureTime", exposure), "Set exposure");
@@ -3137,6 +3156,12 @@ static int engine_command(int argc, char** argv) {
             char* args[] = {mode.data(), empty.data(), empty.data(), empty.data(), empty.data(),
                             empty.data(), zero.data(), zero.data(), zero.data()};
             capture(args, {});
+        } else if (command == "test-card-connection" && argc == 4) {
+            if (!*argv[2] || !*argv[3]) throw std::runtime_error("Camera serial and interface are required");
+            std::string mode = "card", zero = "0", empty;
+            char* args[] = {mode.data(), argv[2], empty.data(), argv[3], empty.data(),
+                            empty.data(), zero.data(), zero.data(), zero.data()};
+            capture(args, {}, {}, nullptr, false, "", true);
         } else if ((command == "capture" || command == "capture-reference") &&
                    (argc == 17 || argc == 23 || argc == 31 || argc == 32 || argc == 33 ||
                     argc == 35 || argc == 36 || argc == 37)) {

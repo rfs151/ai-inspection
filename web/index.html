@@ -283,7 +283,7 @@ a { color: var(--link) }
   <dialog id="camera-dialog" aria-labelledby="camera-dialog-title">
     <h2 id="camera-dialog-title">相机配置</h2>
     <p id="camera-dialog-status" role="status" hidden></p>
-  <div class="row"><button id="discover" type="button">发现设备</button><select id="devices" aria-label="发现的设备"><option value="">请选择已发现的设备</option></select></div>
+  <div class="row"><button id="discover" type="button">发现设备</button><select id="devices" aria-label="发现的设备"><option value="">请选择已发现的设备</option></select><button id="test-card-connection" type="button" hidden>测试连接</button></div>
   <form id="camera">
     <p id="sdk-hint">高亮参数会在启动实体相机采集时通过 SDK 下发。</p>
     <div class="grid">
@@ -301,8 +301,8 @@ a { color: var(--link) }
       <label>标定 FOV 宽（mm）<input name="fov_width_mm" type="number" min="0.001" max="100000" step="any"></label>
       <label>标定 FOV 高（mm，按相机像素间距自动计算）<input name="fov_height_mm" type="number" min="0.001" max="100000" step="any"></label>
       <label>工位排号<input name="station_row" type="number" min="0" max="99" value="0"></label>
-      <label>横向原点 X（mm）<input name="position_x_mm" type="number" step="any" value="0"></label>
-      <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" step="any" value="0"></label>
+      <label>横向原点 X（mm）<input name="position_x_mm" type="number" min="-1000000" max="1000000" step="any" value="0"></label>
+      <label>纵向原点 Y（mm）<input name="position_y_mm" type="number" min="-1000000" max="1000000" step="any" value="0"></label>
       <label data-area>面阵宽（px，0 保留设备值）<input name="area_width" type="number" min="0" max="32768" value="0" required><small id="area-width-capability"></small></label>
       <label data-area>面阵高（px，0 保留设备值）<input name="area_height" type="number" min="0" max="32768" value="0" required><small id="area-height-capability"></small></label>
       <label>单帧像素数（MP）<output id="camera-frame-pixels">未读取</output></label>
@@ -1410,6 +1410,7 @@ function modeFields() {
   const internal = simulated || elements.line_clock.value === 'internal';
   byId('ip-row').hidden = mode !== 'gige';
   byId('interface-row').hidden = mode !== 'card';
+  byId('test-card-connection').hidden = mode !== 'card';
   byId('scan-row').hidden = simulated;
   byId('camera-sensor').hidden = simulated;
   byId('tracking-row').hidden = !line || simulated;
@@ -1684,6 +1685,7 @@ function openCameraDialog(config = null) {
   devices = [];
   byId('devices').replaceChildren(new Option('请选择已发现的设备', ''));
   byId('discover').disabled = false;
+  byId('test-card-connection').disabled = false;
   byId('camera-dialog-title').textContent = config ? '编辑相机 · ' + config.name : '新增相机';
   cameraDialogNotice();
   byId('upload-reference').disabled = false;
@@ -1897,6 +1899,16 @@ function cameraEnableSwitch(target, camera) {
   });
 }
 
+const testingCards = new Set();
+
+function testCardConnection({interface: cardInterface, serial}) {
+  return api('/api/devices/test-card-connection', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({interface: cardInterface, serial})
+  });
+}
+
 function renderCameraConfigs(cameras) {
   byId('camera-config-empty').hidden = cameras.length > 0;
   byId('camera-config-list').hidden = !cameras.length;
@@ -1925,6 +1937,24 @@ function renderCameraConfigs(cameras) {
     actions.className = 'row';
     cell(row, '').append(actions);
     button(actions, '编辑', () => openCameraDialog(c)).disabled = c.state !== 'stopped' || deletingCameras.has(c.id);
+    if (c.mode === 'card') {
+      const test = button(actions, testingCards.has(c.id) ? '测试中…' : '测试连接', async () => {
+        testingCards.add(c.id);
+        test.disabled = true;
+        test.textContent = '测试中…';
+        try {
+          await testCardConnection(c);
+          notice('「' + c.name + '」连接成功');
+        } catch (error) {
+          notice('「' + c.name + '」连接失败 · ' + error.message);
+        } finally {
+          testingCards.delete(c.id);
+          test.disabled = false;
+          test.textContent = '测试连接';
+        }
+      });
+      test.disabled = c.state !== 'stopped' || deletingCameras.has(c.id) || testingCards.has(c.id);
+    }
     const remove = button(actions, '删除', async () => {
       if (!await confirmAction('删除相机', '删除「' + c.name + '」后，历史检测记录会保留，布局绑定会清除。若该相机属于当前采集布局，系统会取消该布局的选用。', '删除', true)) return;
       deletingCameras.add(c.id);
@@ -2117,6 +2147,31 @@ for (const field of ['line_height', 'line_width', 'area_width', 'area_height', '
   updateCameraFramePixels();
 });
 for (const field of ['fov_height_mm', 'area_width', 'area_height']) cameraForm.elements[field].addEventListener('input', updateAreaPitch);
+on('test-card-connection', 'click', async () => {
+  const version = cameraDialogVersion;
+  const test = byId('test-card-connection');
+  const binding = {
+    interface: cameraForm.elements.interface.value.trim(),
+    serial: cameraForm.elements.serial.value.trim()
+  };
+  if (!binding.interface || !binding.serial) {
+    cameraDialogNotice('请填写采集卡接口 ID 和相机序列号');
+    return;
+  }
+  test.disabled = true;
+  const label = binding.interface + ' / ' + binding.serial;
+  cameraDialogNotice('正在测试连接 · ' + label);
+  try {
+    await testCardConnection(binding);
+    if (version === cameraDialogVersion && cameraDialog.open) cameraDialogNotice('连接成功 · ' + label);
+  } catch (error) {
+    if (version === cameraDialogVersion && cameraDialog.open) {
+      cameraDialogNotice('连接失败 · ' + label + ' · ' + error.message);
+    }
+  } finally {
+    if (version === cameraDialogVersion) test.disabled = false;
+  }
+});
 on('discover', 'click', async () => {
   const version = cameraDialogVersion;
   const discover = byId('discover');
@@ -2206,6 +2261,14 @@ async function saveCamera() {
   if (cameraSaving) return;
   const target = cameraDialogTarget;
   const body = Object.fromEntries(new FormData(cameraForm));
+  for (const key of ['name', 'serial', 'ip', 'interface']) {
+    if (key in body) body[key] = cameraForm.elements[key].value = body[key].trim();
+  }
+  if (!body.name) {
+    cameraDialogNotice('请填写相机名称');
+    cameraForm.elements.name.focus();
+    return;
+  }
   body.use_captured_mean = cameraForm.elements.use_captured_mean.checked;
   for (const key of ['fps','exposure_us','gain','area_width','area_height','line_width','line_height','line_rate','station_row','position_x_mm','position_y_mm']) {
     if (key in body) body[key] = Number(body[key]);

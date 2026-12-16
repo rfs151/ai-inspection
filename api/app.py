@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field, conint, constr
+from pydantic import BaseModel, Field, conint, constr, field_validator
 from starlette.background import BackgroundTask
 
 from .collector_groups import current_deployment, has_group_config, migrate_layout_collectors, parse_groups, selected_layout
@@ -282,6 +282,13 @@ class CameraConfig(BaseModel):
     fov_width_mm: float | None = Field(default=None, gt=0, le=100000)
     fov_height_mm: float | None = Field(default=None, gt=0, le=100000)
     recipe: Recipe = Field(default_factory=Recipe)
+
+    @field_validator("name", "serial", "ip", "interface", mode="before")
+    @classmethod
+    def trim_camera_text(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 class DefectInjectionRequest(BaseModel):
@@ -571,24 +578,24 @@ def engine_command(args, timeout, group=None, **fields):
                 raise
 
 
-def local_engine_command(args, timeout):
-    """Run device enumeration in a short-lived local engine, independent of collectors."""
+def local_engine_command(args, timeout, operation="设备枚举"):
+    """Run a device command in a short-lived local engine, independent of collectors."""
     if not ENGINE.is_file():
         raise HTTPException(503, "检测引擎不存在，请先编译")
     try:
         process = subprocess.run([str(ENGINE), *args], cwd=ROOT, timeout=timeout,
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
     except subprocess.TimeoutExpired as exc:
-        raise HTTPException(504, "设备枚举超时") from exc
+        raise HTTPException(504, f"{operation}超时") from exc
     except OSError as exc:
         raise HTTPException(503, "无法启动本机检测引擎") from exc
     if process.returncode:
         diagnostic = process.stderr.strip().splitlines()
-        raise HTTPException(503, diagnostic[-1] if diagnostic else "设备枚举失败")
+        raise HTTPException(503, diagnostic[-1] if diagnostic else f"{operation}失败")
     try:
         return json.loads(process.stdout)
     except ValueError as exc:
-        raise HTTPException(502, "设备枚举结果格式无效") from exc
+        raise HTTPException(502, f"{operation}结果格式无效") from exc
 
 
 def validate_detection_backend(settings, group):
@@ -1402,6 +1409,25 @@ def device_matches(device, camera):
     )
 
 
+class CardConnectionBinding(BaseModel):
+    interface: str = Field(max_length=128)
+    serial: str = Field(max_length=128)
+
+
+@app.post("/api/devices/test-card-connection")
+def test_card_connection(binding: CardConnectionBinding):
+    interface, serial = binding.interface.strip(), binding.serial.strip()
+    if not interface or not serial or "\x00" in interface or "\x00" in serial:
+        raise HTTPException(422, "请填写有效的采集卡接口 ID 和相机序列号")
+    with camera_action_lock:
+        with jobs_lock:
+            if any(run.is_active() and run.config.mode == "card"
+                   and run.config.interface == interface and run.config.serial == serial
+                   for run in runs.values()):
+                raise HTTPException(409, "相机正在采集，请停止采集后再测试连接")
+        return local_engine_command(["test-card-connection", serial, interface], 20, "连接测试")
+
+
 @app.get("/api/devices/discovered")
 def discover():
     with jobs_lock, closing(connect_db()) as db:
@@ -1565,10 +1591,10 @@ def save_camera(config, camera_id=None, revision=None):
                 other = json.loads(row["config"])
                 if other["mode"] != config.mode:
                     continue
-                same_serial = config.serial and config.serial == other["serial"]
-                same_ip = config.ip and config.ip == other["ip"]
+                same_serial = config.serial and config.serial == other["serial"].strip()
+                same_ip = config.ip and config.ip == other["ip"].strip()
                 same_binding = ((same_serial or same_ip) if config.mode == "gige"
-                                else (same_serial and config.interface == other["interface"]))
+                                else (same_serial and config.interface == other["interface"].strip()))
                 if same_binding:
                     raise HTTPException(409, "该相机已绑定到其他配置")
             if camera_id is None:
@@ -1582,11 +1608,9 @@ def save_camera(config, camera_id=None, revision=None):
                     require_layout_scan_compatibility(db, camera_id, config.scan_type)
                 layout = load_layout(db)
                 if layout and camera_id in layout["cameras"]:
+                    if config.mode == "virtual_line":
+                        raise HTTPException(409, "请先解除此相机在当前布局中的绑定，再改为线阵仿真")
                     camera_group(camera_id, layout, config)
-                    role = next(row["sensor_mode"] for row in layout["rows"] if camera_id in row["cameras"])
-                    if (config.mode == "virtual_line" or config.sensor_mode not in ("auto", role)
-                            or (role == "color" and config.pixel_format == "Mono8")):
-                        raise HTTPException(409, "此相机正在已选用布局中，请先取消选用布局")
                 cursor = db.execute("""UPDATE cameras SET config=?, revision=revision+1,
                                     enabled=CASE WHEN json_extract(config, '$.mode') <> ? THEN 0 ELSE enabled END
                                     WHERE id=? AND revision=? AND archived=0""",
