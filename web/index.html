@@ -905,11 +905,12 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   <p id="trial-threshold-status" role="status">正在读取全局检测参数…</p>
   <form id="detection-trial" class="row">
     <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
-    <label>中间图的缺陷类型<select id="trial-defect-type"><option value="">常规试检</option></select></label>
+    <label>试检项目<select id="trial-defect-type"><option value="">相机已启用的全部项目</option></select></label>
     <label>待检图片<input type="file" id="trial-file" accept="image/*" multiple required></label>
     <label><input id="trial-compare" type="checkbox">与已保存参数对照</label>
     <button id="trial-submit" type="submit" disabled>开始试检</button>
   </form>
+  <p class="recipe-note">选择单项时只检测该项目，并生成对应的中间图。</p>
   <p id="trial-status" role="status"></p>
   <ul id="trial-errors" hidden></ul>
   <div class="reference-samples-heading">
@@ -2832,7 +2833,8 @@ function updateTrialDefectTypes() {
   const select = byId('trial-defect-type');
   const selected = select.value;
   const enabled = (byId('trial-camera').selectedOptions[0]?.dataset.defectTypes || '').split(',').filter(Boolean);
-  select.replaceChildren(new Option('常规试检', ''), ...enabled.map(type => new Option(types[type], type)));
+  select.replaceChildren(new Option('相机已启用的全部项目', ''),
+    ...enabled.map(type => new Option(types[type], type)));
   select.value = enabled.includes(selected) ? selected : '';
 }
 on('trial-camera', 'change', async () => {

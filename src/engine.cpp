@@ -3035,16 +3035,16 @@ static int engine_command(int argc, char** argv) {
                 if (image.empty() || image.depth() != CV_8U ||
                     (image.channels() != 1 && image.channels() != 3 && image.channels() != 4))
                     throw std::runtime_error("请上传 8 位灰度、三通道或四通道彩色待检图");
-                const int channels = std::stoi(argv[20]);
+                const bool detect_color_stain = std::string_view(argv[4]).find('s') != std::string_view::npos;
                 const std::string pixel_format = argv[21];
-                if (channels == 1 && image.channels() > 1)
+                if (!detect_color_stain && image.channels() > 1) {
                     image = gray(image);
-                else if (channels == 3) {
+                } else if (detect_color_stain) {
+                    if (image.channels() == 1)
+                        throw std::runtime_error("异色脏污检测不支持 Mono8 灰度待检图，请上传彩色图片");
                     if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2BGR);
                     if (pixel_format == "BayerRG8") image = bayer_rg8_input(image);
                 }
-                if (channels && image.channels() != channels)
-                    throw std::runtime_error("待检图的黑白或彩色通道与相机配置不同");
             }
             Inspection result;
             result.index = result.frame = 1;

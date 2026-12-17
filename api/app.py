@@ -3246,9 +3246,12 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
                ("cpu_fast_blackhat", "fast_blackhat", "fused_fast_blackhat", "batch_ccl", "batch_component_masks",
                 "gpu_evidence_crop", "gpu_geometry", "profile",
                 "profile_ccl", "max_evidence_images", "save_full_frame_on_evidence_limit", "skip_on_fallback")}
+    trial_recipe = config.recipe
+    if defect_type:
+        trial_recipe = trial_recipe.copy(update={name: name == defect_type for name in DEFECT_TYPES})
     commands = {}
     for variant, values in variants.items():
-        recipe = config.recipe.copy(update=values.dict())
+        recipe = trial_recipe.copy(update=values.dict())
         validate_metric(recipe, *fov)
         commands[variant] = (recipe, recipe_args(recipe))
     if not replay_slots.acquire(blocking=False):
