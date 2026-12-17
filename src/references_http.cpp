@@ -554,6 +554,32 @@ void register_reference_routes(Server& server, const fs::path& data, const fs::p
     });
     server.Post(R"(/api/reference-samples/([0-9]{1,9})/upload)", [data](const auto& request, auto& response) {
         json_route(response, [&] {
+            if (request.is_multipart_form_data()) {
+                const auto& files = request.form.files;
+                if (files.size() < 2 || files.size() > 500 || files.size() != request.form.get_file_count("images"))
+                    throw ApiError(422, "请选择 2–500 张参考图");
+                cv::Mat mean;
+                std::vector<unsigned char> png;
+                try {
+                    mean = mean_reference_images(files, [](const auto& part) {
+                        const auto& bytes = part.second.content;
+                        if (bytes.size() > 24 * 1024 * 1024) throw ApiError(413, "单张图片大小上限为 24 MiB");
+                        if (bytes.empty()) throw ApiError(422, "参考图文件为空");
+                        cv::Mat buffer(1, static_cast<int>(bytes.size()), CV_8U, const_cast<char*>(bytes.data()));
+                        return cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
+                    });
+                    if (!cv::imencode(".png", mean, png, {cv::IMWRITE_PNG_COMPRESSION, 1}))
+                        throw std::runtime_error("无法生成均值图");
+                } catch (const ApiError&) {
+                    throw;
+                } catch (const std::exception& error) {
+                    throw ApiError(422, error.what());
+                }
+                const auto directory = camera_samples(data, request.matches[1].str());
+                const bool activate = !request.has_param("activate") || flag(request, "activate");
+                return publish_camera_sample(data, directory, mean, reinterpret_cast<const char*>(png.data()),
+                                             png.size(), activate, true);
+            }
             if (request.body.empty()) throw ApiError(422, "请上传图片");
             if (request.body.size() > 24 * 1024 * 1024) throw ApiError(413, "图片大小上限为 24 MiB");
             const auto directory = camera_samples(data, request.matches[1].str());

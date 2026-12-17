@@ -824,10 +824,10 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
       <button id="reference-samples-toggle-view" type="button">列表显示</button>
     </div>
   </div>
-  <p>按相机编号保存采集样图。均值处理的结果保存在均值子目录中，并作为当前生效参考图；更换时旧结果会加上 # 前缀保留。</p>
+  <p>可一次上传多张尺寸、位深和通道数相同的图片，生成一张均值参考图。均值处理的结果保存在均值子目录中，并作为当前生效参考图；更换时旧结果会加上 # 前缀保留。</p>
   <div class="row">
     <label>相机<select id="reference-samples-camera"></select></label>
-    <input type="file" id="reference-samples-upload-file" accept="image/*" hidden>
+    <input type="file" id="reference-samples-upload-file" accept="image/*" multiple hidden>
     <button id="reference-samples-upload" type="button">上传参考图</button>
     <button id="reference-samples-refresh" type="button">刷新</button>
   </div>
@@ -919,7 +919,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   </div>
   <p id="trial-history-status" role="status">请选择相机。</p>
   <div id="trial-history-table" class="scroll" hidden>
-    <table><thead><tr><th>试检时间</th><th>上传文件名</th><th>判定</th><th>缺陷类型</th><th>缺陷数</th><th>耗时</th><th>检测后端</th><th>操作</th></tr></thead>
+    <table><thead><tr><th>试检时间</th><th>上传文件名</th><th>试检项目</th><th>判定</th><th>缺陷类型</th><th>缺陷数</th><th>耗时</th><th>检测后端</th><th>操作</th></tr></thead>
       <tbody id="trial-history"></tbody></table>
   </div>
   <div id="trial-pagination" class="row" aria-label="试检历史分页" hidden>
@@ -1493,12 +1493,28 @@ on('reference-samples-mean', 'click', async () => {
 });
 on('reference-samples-upload', 'click', () => { byId('reference-samples-upload-file').value = ''; byId('reference-samples-upload-file').click(); });
 on('reference-samples-upload-file', 'change', async event => {
-  const file = event.target.files[0], number = referenceSamplesCamera.value;
-  if (!file) return;
+  const files = Array.from(event.target.files), number = referenceSamplesCamera.value;
+  if (!files.length) return;
   if (!number) throw new Error('请先选择相机');
-  byId('reference-samples-status').textContent = '正在上传并设为当前参考图…';
-  await api('/api/reference-samples/' + encodeURIComponent(number) + '/upload', {method:'POST', body:file});
-  await refreshReferenceSamples();
+  const status = byId('reference-samples-status'), button = byId('reference-samples-upload');
+  let body = files[0];
+  if (files.length > 1) {
+    body = new FormData();
+    for (const file of files) body.append('images', file);
+  }
+  button.disabled = true;
+  status.textContent = files.length > 1 ? `正在上传 ${files.length} 张图片并生成均值参考图…` : '正在上传参考图…';
+  try {
+    await api('/api/reference-samples/' + encodeURIComponent(number) + '/upload', {method:'POST', body});
+    if (files.length > 1 && number === referenceSamplesCamera.value) {
+      document.querySelector('[name="reference-samples-view"][value="mean"]').checked = true;
+      updateReferenceSampleActions();
+    }
+    await refreshReferenceSamples();
+  } catch (error) {
+    status.textContent = error.message;
+    throw error;
+  } finally { button.disabled = false; }
 });
 function openReferenceSamples() {
   if (byId('reference-samples-page').hidden) return;
@@ -2747,10 +2763,13 @@ async function refreshTrialHistory() {
       const row = document.createElement('tr');
       const defectTypes = item.defect_types?.map(type => types[type] ?? type).join('、');
       const elapsed = Number.isFinite(item.elapsed_ms) ? item.elapsed_ms.toFixed(2) + ' ms' : '—';
-      const backend = item.detection_backend === 'gpu_skipped' ? 'GPU 跳过' :
-        item.detection_backend?.toUpperCase() || '—';
+      const backend = item.detection_backend === 'gpu_skipped' ? 'GPU 回退后跳过' :
+        item.detection_backend === 'cpu' && item.requested_backend === 'gpu'
+          ? 'CPU 回退' + (item.cuda_fallback ? ' · ' + item.cuda_fallback : '')
+          : item.detection_backend?.toUpperCase() || '—';
       for (const value of [new Date(item.created_at).toLocaleString(), item.filename || '—',
-        item.verdict ?? '—', defectTypes || '—', item.defect_count ?? '—', elapsed, backend]) {
+        types[item.trial_project] || '相机已启用的全部项目', item.verdict ?? '—', defectTypes || '—',
+        item.defect_count ?? '—', elapsed, backend]) {
         row.insertCell().textContent = value;
       }
       const actions = row.insertCell();
@@ -3137,7 +3156,6 @@ async function runDetectionTrials(previous) {
     }
     const failed = files.length - succeeded;
     status.textContent = `试检完成，成功 ${succeeded} 张，失败 ${failed} 张。`;
-    if (!failed && !previous) input.value = '';
     trialPage = 1;
     await refreshTrialHistory();
   } finally {

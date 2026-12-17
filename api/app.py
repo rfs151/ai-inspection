@@ -3338,10 +3338,13 @@ def detection_trial_history(camera_id: str | None = None, page: int = Query(1, g
         page = min(page, pages)
         rows = db.execute(f"""SELECT id, created_at, json_extract(result, '$.camera_name') AS camera_name,
                                      json_extract(result, '$.filename') AS filename,
+                                     json_extract(result, '$.defect_type') AS trial_project,
+                                     json_extract(result, '$.requested_backend') AS requested_backend,
                                      json_extract(result, '$.original_file') IS NOT NULL AS has_original,
                                      json_extract(result, '$.results.current.verdict') AS verdict,
                                      json_extract(result, '$.results.current.elapsed_ms') AS elapsed_ms,
                                      json_extract(result, '$.results.current.detection_backend') AS detection_backend,
+                                     json_extract(result, '$.results.current.cuda_fallback') AS cuda_fallback,
                                      json_array_length(result, '$.results.current.defects') AS defect_count,
                                      (SELECT json_group_array(DISTINCT json_extract(defect.value, '$.type'))
                                       FROM json_each(result, '$.results.current.defects') AS defect

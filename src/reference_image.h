@@ -56,15 +56,18 @@ inline cv::Mat adapt_reference_pixels(cv::Mat image, int width, int height, std:
     return adapted;
 }
 
-inline cv::Mat mean_reference_images(const std::vector<std::filesystem::path>& files)
+template<class Images, class Decode>
+inline cv::Mat mean_reference_images(const Images& files, Decode decode)
 {
     if (files.empty()) throw std::runtime_error("没有可用于均值处理的参考样图");
     cv::Mat sum;
     cv::Size size;
     int type = -1;
-    for (const auto& path : files) {
-        const auto image = cv::imread(path.string(), cv::IMREAD_UNCHANGED);
-        if (image.empty() || image.depth() != CV_8U) throw std::runtime_error("参考样图须为可解码的 8 位图像");
+    for (const auto& file : files) {
+        const cv::Mat image = decode(file);
+        if (image.empty() || (image.depth() != CV_8U && image.depth() != CV_16U) ||
+            (image.channels() != 1 && image.channels() != 3 && image.channels() != 4))
+            throw std::runtime_error("参考样图须为可解码的 8 位或 16 位灰度或彩色图像");
         if (sum.empty()) {
             size = image.size();
             type = image.type();
@@ -72,11 +75,16 @@ inline cv::Mat mean_reference_images(const std::vector<std::filesystem::path>& f
         } else if (image.size() != size || image.type() != type) {
             throw std::runtime_error("所有参考样图必须具有相同的尺寸和色彩格式");
         }
-        cv::Mat converted;
-        image.convertTo(converted, sum.type());
-        sum += converted;
+        cv::add(sum, image, sum, cv::noArray(), CV_64F);
     }
     cv::Mat mean;
     sum.convertTo(mean, type, 1.0 / files.size());
     return mean;
+}
+
+inline cv::Mat mean_reference_images(const std::vector<std::filesystem::path>& files)
+{
+    return mean_reference_images(files, [](const auto& path) {
+        return cv::imread(path.string(), cv::IMREAD_UNCHANGED);
+    });
 }

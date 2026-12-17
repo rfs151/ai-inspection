@@ -28,7 +28,11 @@ void upload_pinned(const cv::Mat& src, cv::cuda::GpuMat& dst, cv::cuda::HostMem&
     dst.upload(memory, stream);
 }
 
-constexpr int slots_count = 8192;
+// Damage and stain masks can contain far more than a few thousand isolated
+// regions. Keep enough room for noisy production frames while bounding the
+// per-pixel linear-probe work in summarize().
+constexpr int slots_count = 65536;
+constexpr int max_summary_probes = 512;
 
 struct Summary {
     int label, area, reverse_x, reverse_y, max_x, max_y;
@@ -293,8 +297,11 @@ __global__ void summarize(cv::cuda::PtrStepSz<int> labels, cv::cuda::PtrStepSz<f
     if (x >= labels.cols || y >= labels.rows) return;
     const int label = labels(y, x);
     if (label == 0) return;
-    unsigned slot = (unsigned(label) * 2654435761u) >> 19;
-    for (int probe = 0; probe < 64; ++probe, slot = (slot + 1) & (slots_count - 1)) {
+    // Hash into the full 65536-slot table. The previous 13-bit shift left
+    // every initial bucket in the first 8192 slots, creating long clusters
+    // and false overflow even when most of the enlarged table was empty.
+    unsigned slot = (unsigned(label) * 2654435761u) >> 16;
+    for (int probe = 0; probe < max_summary_probes; ++probe, slot = (slot + 1) & (slots_count - 1)) {
         auto& summary = slots[slot];
         const int current = atomicCAS(&summary.label, 0, label);
         if (current != 0 && current != label) continue;
