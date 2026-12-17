@@ -2000,7 +2000,21 @@ static bool is_virtual_gige(const MV_CC_DEVICE_INFO& info) {
            (info.nTLayerType == MV_GIGE_DEVICE && info.SpecialInfo.stGigEInfo.nGenTLType == 1);
 }
 
+#ifdef MV_GENTL_VIR_DEVICE
+static bool is_virtual_xof(const MV_CC_DEVICE_INFO& info) {
+    return info.nTLayerType == MV_GENTL_VIR_DEVICE && field(info.SpecialInfo.stVirInfo.chTLType) == "VIRTLXoF";
+}
+#else
+static bool is_virtual_xof(const MV_CC_DEVICE_INFO&) { return false; }
+#endif
+
 static Device identify(const MV_CC_DEVICE_INFO& info) {
+#ifdef MV_GENTL_VIR_DEVICE
+    if (is_virtual_xof(info)) {
+        const auto& d = info.SpecialInfo.stVirInfo;
+        return {"card", field(d.chSerialNumber), "", field(d.chInterfaceID), field(d.chModelName)};
+    }
+#endif
     if (info.nTLayerType == MV_GENTL_CXP_DEVICE) {
         const auto& d = info.SpecialInfo.stCXPInfo;
         return {"card", field(d.chSerialNumber), "", field(d.chInterfaceID), field(d.chModelName)};
@@ -2035,7 +2049,7 @@ static void append_dimensions(std::ostream& result, MV_CC_DEVICE_INFO* device) {
     if (status == MV_OK) {
         status = MV_CC_OpenDevice(camera.handle, MV_ACCESS_Monitor);
         // Some virtual devices only implement the default access mode.
-        if (status != MV_OK && is_virtual_gige(*device))
+        if (status != MV_OK && (is_virtual_gige(*device) || is_virtual_xof(*device)))
             status = MV_CC_OpenDevice(camera.handle);
     }
     if (status != MV_OK) {
@@ -2057,7 +2071,7 @@ static void append_dimensions(std::ostream& result, MV_CC_DEVICE_INFO* device) {
             }
         }
     }
-    if (is_virtual_gige(*device)) {
+    if (is_virtual_gige(*device) || is_virtual_xof(*device)) {
         MVCC_ENUMVALUE formats{};
         if (MV_CC_GetEnumValue(camera.handle, "PixelFormat", &formats) == MV_OK) {
             result << ",\"pixel_formats\":[";
@@ -2101,7 +2115,7 @@ struct LineRateDiagnostics {
     double frame_rate = 0;
 };
 
-static LineRateDiagnostics configure_scan(void* handle, const CameraScan& scan) {
+static LineRateDiagnostics configure_scan(void* handle, const CameraScan& scan, bool virtual_xof) {
     LineRateDiagnostics diagnostics;
     MVCC_INTVALUE_EX offset{};
     if (scan.offset_x) {
@@ -2119,7 +2133,10 @@ static LineRateDiagnostics configure_scan(void* handle, const CameraScan& scan) 
         check(MV_CC_SetEnumValueByString(handle, "TriggerMode", "Off"), "Select continuous acquisition");
         return diagnostics;
     }
-    check(MV_CC_SetIntValueEx(handle, "Height", scan.height), "Set acquisition height");
+    // Virtual XoF may supply the frame height at the grabber instead of the camera.
+    const int height_status = MV_CC_SetIntValueEx(handle, "Height", scan.height);
+    if (!virtual_xof || static_cast<unsigned>(height_status) != MV_E_GC_ACCESS)
+        check(height_status, "Set acquisition height");
     if (scan.mode == "line_device") return diagnostics;
     if (scan.mode != "line_internal") throw std::runtime_error("Invalid camera scan configuration");
     check(MV_CC_SetEnumValueByString(handle, "TriggerSelector", "LineStart"), "Select line trigger");
@@ -2158,11 +2175,12 @@ static LineRateDiagnostics configure_scan(void* handle, const CameraScan& scan) 
     return diagnostics;
 }
 
-static cv::Mat camera_warmup_image(void* handle) {
+static cv::Mat camera_warmup_image(void* handle, int grabber_height) {
     MVCC_INTVALUE_EX width{}, height{};
     MVCC_ENUMVALUE pixel{};
+    if (MV_CC_GetIntValueEx(handle, "Height", &height) != MV_OK)
+        height.nCurValue = grabber_height;
     if (MV_CC_GetIntValueEx(handle, "Width", &width) != MV_OK ||
-        MV_CC_GetIntValueEx(handle, "Height", &height) != MV_OK ||
         MV_CC_GetEnumValue(handle, "PixelFormat", &pixel) != MV_OK ||
         width.nCurValue <= 0 || height.nCurValue <= 0 ||
         uint64_t(width.nCurValue) > max_image_pixels / uint64_t(height.nCurValue))
@@ -2443,6 +2461,9 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     constexpr unsigned int card_types = MV_GENTL_CXP_DEVICE | MV_GENTL_CAMERALINK_DEVICE | MV_GENTL_XOF_DEVICE;
     if (mode == "card") types = card_types;
     if (mode == "discover") types |= card_types;
+#ifdef MV_GENTL_VIR_DEVICE
+    if (mode == "card" || mode == "discover") types |= MV_GENTL_VIR_DEVICE;
+#endif
     const auto stopping = [&] { return stopped || (cancelled && cancelled->load()); };
     static std::mutex open_mutex;
     std::optional<Mvs> sdk;
@@ -2457,12 +2478,15 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     if (mode == "discover") discovered << '[';
     for (unsigned i = 0; i < list.nDeviceNum; ++i) {
         auto* device = list.pDeviceInfo[i];
+#ifdef MV_GENTL_VIR_DEVICE
+        if (device->nTLayerType == MV_GENTL_VIR_DEVICE && !is_virtual_xof(*device)) continue;
+#endif
         const auto id = identify(*device);
         if (mode == "discover") {
             discovered << (first ? "" : ",") << "{\"mode\":" << quote(id.mode) << ",\"serial\":" << quote(id.serial)
                       << ",\"ip\":" << quote(id.address) << ",\"interface\":" << quote(id.interface)
                        << ",\"model\":" << quote(id.model)
-                       << ",\"mvs_virtual\":" << (is_virtual_gige(*device) ? "true" : "false");
+                       << ",\"mvs_virtual\":" << ((is_virtual_gige(*device) || is_virtual_xof(*device)) ? "true" : "false");
             append_dimensions(discovered, device);
             discovered << '}';
             first = false;
@@ -2488,7 +2512,8 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         send_result("{\"connected\":true}");
         return;
     }
-    const auto line_rate_diagnostics = configure_scan(camera.handle, scan);
+    const bool virtual_xof = is_virtual_xof(*selected);
+    const auto line_rate_diagnostics = configure_scan(camera.handle, scan, virtual_xof);
     std::string line_rate_json;
     if (scan.mode == "line_internal") {
         auto sdk_code = [](int code) {
@@ -2599,7 +2624,9 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     const bool use_warmup = engine_context ? engine_context->options.warmup.value_or(default_warmup) : default_warmup;
     if (!reference_only && use_warmup) {
         try {
-            warmup = tissue ? tissue->clean : simulation ? simulation->clean() : camera_warmup_image(camera.handle);
+            const int grabber_height = virtual_xof && scan.mode != "area" ? scan.height : 0;
+            warmup = tissue ? tissue->clean : simulation ? simulation->clean() :
+                     camera_warmup_image(camera.handle, grabber_height);
             if (warmup.empty()) std::cerr << "Detection warmup skipped: camera dimensions or pixel format unavailable\n";
         } catch (const cv::Exception& error) {
             std::cerr << "Detection warmup image unavailable: " << error.what() << '\n';
@@ -2621,7 +2648,11 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     // Release the SDK connection before draining queued detections and evidence.
     struct CloseBeforeDrain {
         Camera& camera;
-        ~CloseBeforeDrain() { camera.close(); }
+        ~CloseBeforeDrain() {
+            // MVS virtual cameras update a shared connection registry on open and close.
+            std::lock_guard lock(open_mutex);
+            camera.close();
+        }
     } close_before_drain{camera};
     if (stopping()) return;
     const auto warmup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - warmup_started).count();
@@ -2699,6 +2730,9 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                 counters.lost_packets += info.nLostPacket;
                 continue;
             }
+            if (virtual_xof && scan.mode != "area" && scan.height > 0 && info.nHeight != scan.height)
+                throw std::runtime_error("虚拟 XoF 采集卡实际帧高为 " + std::to_string(info.nHeight) +
+                                         " 行，请调整相机配置");
             const uint64_t source_size = info.nFrameLenEx ? info.nFrameLenEx : info.nFrameLen;
             const auto size = uint64_t(info.nWidth) * info.nHeight;
             if (!size || !frame.pBufAddr || source_size > std::numeric_limits<unsigned int>::max() ||
@@ -2743,7 +2777,10 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
         if (!reference_only && engine_context && engine_context->save_reference_sample)
             engine_context->save_reference_sample(*image, frame_number);
         if (reference_only) {
-            camera.close();
+            {
+                std::lock_guard lock(open_mutex);
+                camera.close();
+            }
             if (!cv::imwrite(output.string(), *image, {cv::IMWRITE_PNG_COMPRESSION, 1}))
                 throw std::runtime_error("无法写入参考图");
             send_result("{\"width\":" + std::to_string(image->cols) +
