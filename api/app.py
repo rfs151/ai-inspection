@@ -1525,8 +1525,8 @@ def line_transport_speed(config):
 
 def validate_camera(config, *, check_reference=True):
     virtual = config.mode == "virtual_line"
-    if virtual and config.line_width > 8192:
-        raise HTTPException(422, "线阵仿真的行宽最大为 8192 px")
+    if virtual and config.line_width > 16384:
+        raise HTTPException(422, "线阵仿真的行宽最大为 16384 px")
     if virtual:
         config.scan_type = "line"
         config.sensor_mode = "color" if config.line_view == "color" else "mono"

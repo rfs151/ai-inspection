@@ -1601,7 +1601,7 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
                           const fs::path& output, const std::string& asset,
                           const std::string& selection, Recipe recipe, Fov fov,
                           const std::string& view = "full", Placement placement = {}) {
-    if (width < 128 || width > 8192 || height < 128 || height > 8192 ||
+    if (width < 128 || width > 16384 || height < 128 || height > 8192 ||
         line_rate < 10 || line_rate > 100000)
         throw std::runtime_error("Invalid virtual line dimensions or line rate");
 
