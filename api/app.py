@@ -1826,19 +1826,41 @@ def list_camera_layouts():
     return {"layouts": layouts, "cameras": cameras}
 
 
-def save_camera_layout(config, layout_id=None):
-    global mvs_batch
-    with camera_action_lock(), jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
-        old = load_layout(db, layout_id) if layout_id else None
-        if layout_id and old is None:
-            raise HTTPException(404, "布局不存在")
-        validate_layout(config, hardware_rows(db), require_complete=bool(old and old["selected"]))
-        if old and old["selected"]:
-            require_idle_mvs()
-            if old["capture_groups"] != config.capture_groups:
-                require_collectors_stopped()
-        if not config.name.strip():
-            raise HTTPException(422, "请输入布局名称")
+def save_camera_layout(config, layout_id=None, stop_collectors=False):
+    if not config.name.strip():
+        raise HTTPException(422, "请输入布局名称")
+    with camera_action_lock():
+        with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
+            old = load_layout(db, layout_id) if layout_id else None
+            if layout_id and old is None:
+                raise HTTPException(404, "布局不存在")
+            selected = bool(old and old["selected"])
+            if stop_collectors and not selected:
+                raise HTTPException(409, "当前布局已变化，请刷新后重试")
+            validate_layout(config, hardware_rows(db), require_complete=selected)
+            needs_stop = selected and (
+                any(run.mvs_batch and run.is_active() for run in runs.values())
+                or (old["capture_groups"] != config.capture_groups and collectors_running())
+            )
+            if not needs_stop:
+                return write_camera_layout(db, config, layout_id, selected)
+            if not stop_collectors:
+                raise HTTPException(409, "保存此布局需要停止当前布局的采集进程",
+                                    headers={"X-Layout-Stop-Required": "1"})
+
+        # ctl takes the collector lock itself. Keep the camera action lock across both steps.
+        run_layout_collector_command("stop", layout_id)
+        refresh_engine_state()
+        with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
+            if load_layout(db) != old:
+                raise HTTPException(409, "布局已变化，请刷新后重试")
+            require_collectors_stopped()
+            validate_layout(config, hardware_rows(db), require_complete=True)
+            return write_camera_layout(db, config, layout_id, True)
+
+
+def write_camera_layout(db, config, layout_id, selected):
+    with db:
         parameters = config.json(exclude={"name"})
         fields = (config.name.strip(), "custom", json.dumps(config.cameras), parameters)
         if layout_id:
@@ -1846,7 +1868,7 @@ def save_camera_layout(config, layout_id=None):
         else:
             layout_id = uuid4().hex
             db.execute("INSERT INTO camera_layouts(id,name,profile,cameras,parameters) VALUES(?,?,?,?,?)", (layout_id, *fields))
-        if old and old["selected"]:
+        if selected:
             reset_mvs_batch(db)
         return load_layout(db, layout_id)
 
@@ -1857,8 +1879,8 @@ def create_camera_layout(config: CameraLayout):
 
 
 @app.put("/api/camera-layouts/{layout_id}")
-def update_camera_layout(layout_id: str, config: CameraLayout):
-    return save_camera_layout(config, layout_id)
+def update_camera_layout(layout_id: str, config: CameraLayout, stop_collectors: bool = False):
+    return save_camera_layout(config, layout_id, stop_collectors)
 
 
 @app.delete("/api/camera-layouts/{layout_id}", status_code=204)
@@ -2367,17 +2389,36 @@ def mvs_virtual_producer_in_use():
     return False
 
 
+def is_virtual_gige_trial(config):
+    if config.mode != "gige":
+        return False
+    if config.mvs_demo_slot:
+        return True
+    if not re.fullmatch(r"Vir[0-9]+", config.serial):
+        return False
+    try:
+        section = f"[{config.serial}]".encode("ascii")
+        original, _ = read_mvs_virtual_config()
+        return section in original.splitlines()
+    except OSError:
+        return False
+
+
+def read_mvs_virtual_config():
+    with os.fdopen(os.open(MVS_VIRTUAL_CONFIG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise OSError("MVS virtual configuration is not a regular file")
+        return source.read(), metadata
+
+
 def check_mvs_virtual_access(pending, recover_access):
     serials = {config.serial for _, config in pending
                if config.mode == "gige" and re.fullmatch(r"Vir[0-9]+", config.serial)}
     if not serials:
         return []
     try:
-        with os.fdopen(os.open(MVS_VIRTUAL_CONFIG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-            metadata = os.fstat(source.fileno())
-            if not stat.S_ISREG(metadata.st_mode):
-                raise OSError("MVS virtual configuration is not a regular file")
-            original = source.read()
+        original, metadata = read_mvs_virtual_config()
     except FileNotFoundError:
         return []
     except OSError as exc:
@@ -2970,7 +3011,7 @@ def validate_camera_reference_info(config, camera_id, info):
         raise HTTPException(422, "参考图尺寸与相机目标帧尺寸不同，请先确认裁剪或补齐")
     if info["bits"] != 8 or info["channels"] not in (1, 3) or (
             required_channels is not None and info["channels"] != required_channels):
-        raise HTTPException(422, "参考图须转换成相机模式对应的 8 位灰度或彩色图，请先确认转换")
+        raise HTTPException(422, "参考图须转换成相机模式对应的 8 位灰度图或 24 位彩色图（每通道 8 位），请先确认转换")
 
 
 @app.get("/api/references/{reference}")
@@ -3215,8 +3256,10 @@ async def replay(request: Request, black_spot: bool = True, hair: bool = True, d
 
 @app.post("/api/detection-trials")
 async def detection_trial(request: Request, camera_id: str, compare: bool = False, filename: str = "",
-                          source_trial_id: str | None = None,
+                          source_trial_id: str | None = None, warmup: bool = True,
+                          repeats: int = Query(3, ge=1, le=100),
                           defect_type: Literal["", "black_spot", "hair", "damage", "color_stain"] = ""):
+    started = time.perf_counter()
     try:
         thresholds = DetectionThresholds.parse_raw(request.headers.get("X-Detection-Thresholds", ""))
     except ValueError as exc:
@@ -3249,11 +3292,14 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
     trial_recipe = config.recipe
     if defect_type:
         trial_recipe = trial_recipe.copy(update={name: name == defect_type for name in DEFECT_TYPES})
+    transmitted = trial_recipe.damage and is_virtual_gige_trial(config)
     commands = {}
     for variant, values in variants.items():
         recipe = trial_recipe.copy(update=values.dict())
         validate_metric(recipe, *fov)
-        commands[variant] = (recipe, recipe_args(recipe))
+        skip_reference = transmitted and not recipe.color_stain
+        effective = recipe.copy(update={"reference": ""}) if skip_reference else recipe
+        commands[variant] = (recipe, recipe_args(effective, virtual=skip_reference))
     if not replay_slots.acquire(blocking=False):
         raise HTTPException(429, "图片试检任务繁忙，请稍后重试")
     trial_id = uuid4().hex
@@ -3282,7 +3328,9 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
                     *physical_args(recipe), str(recipe.stain_area_mm2), detection_options(recipe),
                     str(width), str(height), str(channels), config.pixel_format,
                     *([DEFECT_TYPES[defect_type]] if defect_type else []),
-                ], 60, group, gpu=profile.detection_backend == "gpu", detection_options=options)
+                    str(int(warmup)), str(repeats),
+                ], 60 + repeats * 5, group, gpu=profile.detection_backend == "gpu",
+                    detection_options=options, transmitted=transmitted)
             except HTTPException as exc:
                 if defect_type and exc.status_code == 422 and exc.detail in (
                     "Invalid command or engine built without MVS", "Engine command failed"
@@ -3291,6 +3339,12 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
                 if exc.status_code == 422 and exc.detail == "不支持该引擎命令":
                     raise HTTPException(409, f"请更新并重启采集组 {group} 的 C++ 进程以使用单图试检") from exc
                 raise
+            samples = result.get("algorithm_samples_ms", [])
+            if samples and len(samples) == repeats:
+                result["algorithm_mean_ms"] = sum(samples) / repeats
+                result["algorithm_p95_ms"] = sorted(samples)[(95 * repeats + 99) // 100 - 1]
+            elif result["verdict"] != "INCOMPLETE":
+                raise HTTPException(409, f"请先更新采集组 {group} 以支持重复试检")
             base = f"/api/detection-trials/{trial_id}/{variant}"
             for index, defect in enumerate(result["defects"]):
                 defect["image"] = f"{base}/image/{index}" if defect.get("image") else None
@@ -3309,7 +3363,7 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
         original_dir.mkdir()
         source.rename(original_dir / stored_name)
         trial = {"id": trial_id, "camera_id": camera_id, "camera_name": config.name, "filename": filename,
-                 "defect_type": defect_type,
+                 "defect_type": defect_type, "warmup": warmup, "repeats": repeats, "transmitted": transmitted,
                  "original_file": stored_name,
                  "camera_revision": row["revision"], "layout_id": layout["id"] if layout else None,
                  "group": group, "requested_backend": profile.detection_backend, "detection_options": options,
@@ -3318,6 +3372,9 @@ async def detection_trial(request: Request, camera_id: str, compare: bool = Fals
             created = db.execute("""INSERT INTO detection_trials VALUES (
                 ?, strftime('%Y-%m-%dT%H:%M:%f+00:00','now'), ?) RETURNING created_at""",
                                  (trial_id, json.dumps(trial))).fetchone()[0]
+            trial["response_ms"] = (time.perf_counter() - started) * 1000
+            db.execute("UPDATE detection_trials SET result=json_set(result, '$.response_ms', ?) WHERE id=?",
+                       (trial["response_ms"], trial_id))
         return {**trial, "created_at": created}
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)
@@ -3342,6 +3399,9 @@ def detection_trial_history(camera_id: str | None = None, page: int = Query(1, g
                                      json_extract(result, '$.requested_backend') AS requested_backend,
                                      json_extract(result, '$.original_file') IS NOT NULL AS has_original,
                                      json_extract(result, '$.results.current.verdict') AS verdict,
+                                     json_extract(result, '$.response_ms') AS response_ms,
+                                     json_extract(result, '$.results.current.algorithm_mean_ms') AS algorithm_mean_ms,
+                                     json_extract(result, '$.results.current.algorithm_p95_ms') AS algorithm_p95_ms,
                                      json_extract(result, '$.results.current.elapsed_ms') AS elapsed_ms,
                                      json_extract(result, '$.results.current.detection_backend') AS detection_backend,
                                      json_extract(result, '$.results.current.cuda_fallback') AS cuda_fallback,

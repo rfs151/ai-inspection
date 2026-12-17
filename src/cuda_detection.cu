@@ -483,12 +483,18 @@ void CudaDetection::read_profile(CudaTimings& timings, CudaLabelTimings* label_t
     }
 }
 
-const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame) {
+const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame, CudaDetection* color) {
     host_input_.create(frame.size(), frame.type());
     frame.copyTo(host_input_.createMatHeader());
     start_phase(CudaPhase::upload);
     input_.upload(host_input_, stream_);
     end_phase(CudaPhase::upload);
+    if (color) {
+        if (!uploaded_) uploaded_.emplace(cv::cuda::Event::DISABLE_TIMING);
+        uploaded_->record(stream_);
+        color->stream_.waitEvent(*uploaded_);
+        color->input_ = input_;
+    }
     if (frame.channels() == 1) return input_;
     start_phase(CudaPhase::grayscale);
     cv::cuda::cvtColor(input_, luma_, frame.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY, 0, stream_);
@@ -607,7 +613,7 @@ const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, cons
 }
 
 const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
-                                            const cv::Mat& search_area, double threshold, double min_chroma,
+                                            const cv::Mat& search_area, double threshold, double min_chroma, bool shared_input,
                                             const ImageStageSink& stages) {
     if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
     start_phase(CudaPhase::stain_mask);
@@ -616,7 +622,7 @@ const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat
         upload_pinned(reference, reference_, host_reference_, stream_);
         reference_image_ = reference;
     }
-    upload_pinned(frame, input_, host_input_, stream_);
+    if (!shared_input) upload_pinned(frame, input_, host_input_, stream_);
     mask_.create(frame.size(), CV_8UC1);
     delta_.create(frame.size(), CV_32FC1);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
@@ -706,6 +712,10 @@ void CudaDetection::finish_label_batch() {
 
 std::vector<MaskComponent> CudaDetection::label(const cv::cuda::GpuMat& mask, CudaPhase phase) {
     enqueue_labels(mask, phase, false);
+    return finish_labels(phase);
+}
+
+std::vector<MaskComponent> CudaDetection::finish_labels(CudaPhase phase) {
     const double wait = wait_for_labels();
     if (profiling_labels_) label_events_[label_index(phase)].wait = wait;
     return read_labels(phase, false);

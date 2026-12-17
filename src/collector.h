@@ -44,6 +44,7 @@ struct EngineContext {
     std::function<void(const cv::Mat&, std::uint64_t)> save_reference_sample;
     const std::atomic_bool* cancelled = nullptr;
     int cuda = -1;
+    bool trial_transmitted = false;
     DetectionOptions options;
     PipelineLimits limits;
 };

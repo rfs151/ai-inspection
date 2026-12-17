@@ -907,10 +907,12 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
     <label>相机<select id="trial-camera" required><option value="">请选择相机</option></select></label>
     <label>试检项目<select id="trial-defect-type"><option value="">相机已启用的全部项目</option></select></label>
     <label>待检图片<input type="file" id="trial-file" accept="image/*" multiple required></label>
+    <label><input id="trial-warmup" type="checkbox" checked>预热 1 次</label>
+    <label>正式检测次数<input id="trial-repeats" type="number" min="1" max="100" step="1" value="3" required></label>
     <label><input id="trial-compare" type="checkbox">与已保存参数对照</label>
     <button id="trial-submit" type="submit" disabled>开始试检</button>
   </form>
-  <p class="recipe-note">选择单项时只检测该项目，并生成对应的中间图。</p>
+  <p class="recipe-note">纯算法均值和 P95 只统计正式检测，排除预热和出图。选择单项时生成中间图。总响应耗时包含读图、全部检测和结果保存。</p>
   <p id="trial-status" role="status"></p>
   <ul id="trial-errors" hidden></ul>
   <div class="reference-samples-heading">
@@ -919,7 +921,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   </div>
   <p id="trial-history-status" role="status">请选择相机。</p>
   <div id="trial-history-table" class="scroll" hidden>
-    <table><thead><tr><th>试检时间</th><th>上传文件名</th><th>试检项目</th><th>判定</th><th>缺陷类型</th><th>缺陷数</th><th>耗时</th><th>检测后端</th><th>操作</th></tr></thead>
+    <table><thead><tr><th>试检时间</th><th>上传文件名</th><th>试检项目</th><th>判定</th><th>缺陷类型</th><th>缺陷数</th><th>纯算法均值 / P95</th><th>总响应耗时</th><th>检测后端</th><th>操作</th></tr></thead>
       <tbody id="trial-history"></tbody></table>
   </div>
   <div id="trial-pagination" class="row" aria-label="试检历史分页" hidden>
@@ -1309,7 +1311,8 @@ async function api(path, options) {
   }
   if (!response.ok) {
     const message = typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail);
-    throw Object.assign(new Error(message), {status: response.status});
+    throw Object.assign(new Error(message), {status: response.status,
+      layoutStopRequired: response.headers.get('X-Layout-Stop-Required') === '1'});
   }
   return result;
 }
@@ -1611,10 +1614,15 @@ function updateReferenceMeanGray() {
   row.hidden = !mono || !row.textContent;
 }
 
+function imageDepthLabel({bits, channels}) {
+  if (channels === 1) return `${bits} 位灰度（Mono${bits}）`;
+  const alpha = channels === 4 ? '，含透明通道' : '';
+  return `${bits * channels} 位彩色（${bits} 位 × ${channels} 通道${alpha}）`;
+}
+
 function showReferenceInfo(info, pending = false) {
   byId('reference-status').textContent = '参考图 · ' + info.width + ' × ' + info.height + ' · ' +
-    info.format + ' · ' + info.bits + ' 位' + (info.channels === 1 ? '灰度' : '彩色') +
-    (info.channels === 4 ? '（含透明通道）' : '') + (pending ? '，请保存相机配置' : '');
+    info.format + ' · ' + imageDepthLabel(info) + (pending ? '，请保存相机配置' : '');
   byId('edit-reference-name').textContent = info.original_name || info.name || reference;
   byId('edit-reference-path').textContent = info.path ?? '';
   byId('edit-reference-hash').textContent = info.sha256 || '';
@@ -1686,9 +1694,9 @@ async function fitCameraReference(id, info = null) {
     }
   }
   const sizeAdjustments = adjustments.length;
-  if (info.bits !== 8) adjustments.push(info.bits + ' 位 → 8 位');
+  if (info.bits !== 8) adjustments.push('每通道 ' + info.bits + ' 位 → 8 位');
   if (target.color === 'mono' && info.channels !== 1) adjustments.push('彩色 → 8 位单通道灰度');
-  if (target.color === 'color' && info.channels === 1) adjustments.push('灰度 → 三通道彩色格式，原图的真实颜色无法恢复');
+  if (target.color === 'color' && info.channels === 1) adjustments.push('灰度 → 24 位彩色（8 位 × 3 通道），原图的真实颜色无法恢复');
   if (info.channels === 4) adjustments.push('去除透明通道');
   if (!adjustments.length) return {reference:id, ...info};
   const confirmed = (!needsConfirmation && adjustments.length === sizeAdjustments) || await confirmAction('适配参考图',
@@ -2002,8 +2010,7 @@ async function loadCameraSampleImage() {
   try {
     const info = await api(path);
     if (!current()) return;
-    const pixels = ({1:'灰度', 3:'彩色（3 通道）', 4:'彩色（含透明通道）'})[info.channels] ?? info.channels + ' 通道';
-    status.textContent = info.width + ' × ' + info.height + ' px · ' + info.format + ' · ' + info.bits + ' 位' + pixels;
+    status.textContent = info.width + ' × ' + info.height + ' px · ' + info.format + ' · ' + imageDepthLabel(info);
     byId('camera-sample-path').textContent = info.path;
     preview.href = path + '/image';
     download.href = preview.href + '?download=true';
@@ -2762,14 +2769,17 @@ async function refreshTrialHistory() {
     const rows = history.items.map(item => {
       const row = document.createElement('tr');
       const defectTypes = item.defect_types?.map(type => types[type] ?? type).join('、');
-      const elapsed = Number.isFinite(item.elapsed_ms) ? item.elapsed_ms.toFixed(2) + ' ms' : '—';
+      const elapsed = Number.isFinite(item.algorithm_mean_ms)
+        ? `${item.algorithm_mean_ms.toFixed(2)} / ${item.algorithm_p95_ms.toFixed(2)} ms`
+        : Number.isFinite(item.elapsed_ms) ? `单次 ${item.elapsed_ms.toFixed(2)} ms` : '—';
+      const response = Number.isFinite(item.response_ms) ? item.response_ms.toFixed(2) + ' ms' : '—';
       const backend = item.detection_backend === 'gpu_skipped' ? 'GPU 回退后跳过' :
         item.detection_backend === 'cpu' && item.requested_backend === 'gpu'
           ? 'CPU 回退' + (item.cuda_fallback ? ' · ' + item.cuda_fallback : '')
           : item.detection_backend?.toUpperCase() || '—';
       for (const value of [new Date(item.created_at).toLocaleString(), item.filename || '—',
         types[item.trial_project] || '相机已启用的全部项目', item.verdict ?? '—', defectTypes || '—',
-        item.defect_count ?? '—', elapsed, backend]) {
+        item.defect_count ?? '—', elapsed, response, backend]) {
         row.insertCell().textContent = value;
       }
       const actions = row.insertCell();
@@ -2981,7 +2991,9 @@ function renderDetectionTrial(trial) {
   results.replaceChildren();
   trialDetailId = trial.id;
   byId('trial-detail-summary').textContent = [trial.filename, new Date(trial.created_at).toLocaleString(),
-    trial.camera_name, types[trial.defect_type], '采集组 ' + trial.group, '配置 ' + trial.requested_backend.toUpperCase()]
+    trial.camera_name, types[trial.defect_type],
+    trial.repeats && `${trial.warmup ? '预热 1 次' : '未预热'} · 正式检测 ${trial.repeats} 次`,
+    Number.isFinite(trial.response_ms) && `总响应耗时 ${trial.response_ms.toFixed(2)} ms`, '采集组 ' + trial.group, '配置 ' + trial.requested_backend.toUpperCase()]
     .filter(Boolean).join(' · ');
   const download = byId('trial-original-download');
   byId('trial-rerun').hidden = !trial.original_file;
@@ -2999,12 +3011,18 @@ function renderDetectionTrial(trial) {
     panel.style.minWidth = '0';
     const heading = document.createElement('h3');
     heading.textContent = (variant === 'saved' ? '已保存参数' : '试检时的当前参数') +
-      ' · ' + result.verdict + ' · ' + result.elapsed_ms.toFixed(2) + ' ms';
+      ' · ' + result.verdict;
+    if (Number.isFinite(result.algorithm_mean_ms)) {
+      heading.textContent += ` · 纯算法均值 ${result.algorithm_mean_ms.toFixed(2)} ms · P95 ${result.algorithm_p95_ms.toFixed(2)} ms`;
+    }
     const backend = document.createElement('p');
     backend.textContent = '实际后端 ' + result.detection_backend.toUpperCase() +
       (result.cuda_fallback ? ' · CPU 回退原因 ' + result.cuda_fallback : '');
     const timing = document.createElement('div');
     appendDetectionTiming(timing, result);
+    if (result.algorithm_samples_ms) {
+      timing.firstElementChild.textContent = `正式检测（ms） ${result.algorithm_samples_ms.map(ms => ms.toFixed(2)).join('、')} · 另计出图检测 ${result.elapsed_ms.toFixed(2)} ms`;
+    }
     const preview = document.createElement('div');
     preview.style.position = 'relative';
     const image = document.createElement('img');
@@ -3123,7 +3141,11 @@ async function runDetectionTrials(previous) {
   const compare = byId('trial-compare');
   const defect = byId('trial-defect-type');
   const files = previous ? [{name: previous.filename}] : Array.from(input.files);
-  const query = new URLSearchParams({camera_id: camera.value, compare: compare.checked});
+  const repeats = byId('trial-repeats');
+  const warmup = byId('trial-warmup');
+  if (!repeats.reportValidity()) return;
+  const query = new URLSearchParams({camera_id: camera.value, compare: compare.checked,
+    warmup: warmup.checked, repeats: repeats.value});
   if (previous) query.set('source_trial_id', previous.id);
   if (defect.value) query.set('defect_type', defect.value);
   const headers = {'X-Detection-Thresholds': JSON.stringify(readRecipeParameters())};
@@ -3134,7 +3156,7 @@ async function runDetectionTrials(previous) {
   clearTrialDetail();
   trialBatchRunning = true;
   updateTrialBulkButton();
-  button.disabled = camera.disabled = input.disabled = compare.disabled = defect.disabled = true;
+  button.disabled = camera.disabled = input.disabled = compare.disabled = defect.disabled = warmup.disabled = repeats.disabled = true;
   let succeeded = 0;
   try {
     for (const [index, file] of files.entries()) {
@@ -3161,7 +3183,7 @@ async function runDetectionTrials(previous) {
   } finally {
     trialBatchRunning = false;
     updateTrialBulkButton();
-    button.disabled = camera.disabled = input.disabled = compare.disabled = defect.disabled = false;
+    button.disabled = camera.disabled = input.disabled = compare.disabled = defect.disabled = warmup.disabled = repeats.disabled = false;
   }
 }
 function openDetectionTrial() {
@@ -5219,9 +5241,19 @@ on('layout-form', 'submit', async () => {
         !Object.hasOwn(savedLayouts.find(layout => layout.id === id) ?? {}, 'capture_groups')) {
       throw new Error('当前服务版本不支持采集组，请更新服务后重试。');
     }
-    const saved = await api('/api/camera-layouts' + (id ? '/' + id : ''), {
-      ...json(id ? 'PUT' : 'POST', body), signal:AbortSignal.timeout(10000)
-    });
+    const path = '/api/camera-layouts' + (id ? '/' + id : '');
+    let saved;
+    try {
+      saved = await api(path, {...json(id ? 'PUT' : 'POST', body), signal:AbortSignal.timeout(10000)});
+    } catch (error) {
+      if (!id || !error.layoutStopRequired) throw error;
+      const confirmed = await confirmAction('停止采集并保存布局',
+        '将停止当前布局的所有采集进程，正在进行的检测会中断。保存后需手动启动采集进程。',
+        '停止并保存', true);
+      if (!confirmed) return;
+      layoutDialogNotice('正在停止采集进程并保存布局…');
+      saved = await api(path + '?stop_collectors=true', json('PUT', body));
+    }
     if (Object.entries(body.capture_groups).some(([camera, group]) => saved.capture_groups?.[camera] !== group)) {
       throw new Error('服务未保存采集组，请刷新核对当前布局后重试。');
     }

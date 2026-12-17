@@ -911,6 +911,7 @@ private:
         if (name == "trial-replay") {
             context.cuda = cJSON_IsTrue(get(command, "gpu")) ? 1 : 0;
             context.options = detection_options(command);
+            context.trial_transmitted = cJSON_IsTrue(get(command, "transmitted"));
         }
         context.emit = [&](const std::string& line) { payload = line; };
         try {

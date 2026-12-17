@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -211,11 +212,12 @@ static Recipe recipe_from(char** args, char** physical = nullptr, double stain_a
         recipe.damage_mm2 = std::stod(physical[2]);
         recipe.delta_e = std::stod(physical[3]);
     }
+    recipe.transmitted = recipe.has('d') && engine_context && engine_context->trial_transmitted;
     if (load_reference && args[5][0] && (recipe.has('d') || recipe.has('s'))) {
         auto reference = cv::imread(args[5], cv::IMREAD_UNCHANGED);
         if (!reference.empty() && !reference_size.empty() && reference.size() != reference_size)
             cv::resize(reference, reference, reference_size, 0, 0, cv::INTER_LINEAR);
-        if (recipe.has('d')) recipe.reference_mask = silhouette(gray(reference));
+        if (recipe.has('d') && !recipe.transmitted) recipe.reference_mask = silhouette(gray(reference));
         if (recipe.has('s')) set_color_reference(recipe, reference);
     }
     return recipe;
@@ -319,6 +321,8 @@ struct Inspection {
     std::optional<double> roll_y_mm;
     std::optional<int64_t> captured_at_ms;
     double elapsed_ms = 0;
+    bool algorithm_only = false;
+    std::vector<double> algorithm_samples;
     std::optional<double> capture_queue_wait_ms;
     std::optional<DetectionTiming> timing;
     const char* sample_kind = nullptr;
@@ -456,11 +460,17 @@ static bool default_skip_on_gpu_fallback() {
 }
 
 static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe& recipe,
-                          const cv::Mat& tissue_roi, CudaDetection* gpu) {
+                          const cv::Mat& tissue_roi, CudaDetection* gpu, CudaDetection* color_gpu = nullptr) {
+#ifndef WITH_OPENCV_CUDA
+    (void)color_gpu;
+#endif
     if (image.empty() || image.depth() != CV_8U)
         throw std::runtime_error("Expected a nonempty 8-bit image");
     const bool needs_silhouette = (recipe.has('d') && !recipe.transmitted) || !tissue_roi.empty();
-    const auto luma = !gpu || needs_silhouette ? gray(image) : cv::Mat{};
+    const bool grayscale = recipe.has('b') || recipe.has('h') || recipe.has('d');
+    const auto luma = (!gpu && grayscale) || needs_silhouette ? gray(image) : cv::Mat{};
+    if (recipe.has('s') && (recipe.color_reference.size() != image.size() || image.channels() < 3))
+        throw std::runtime_error("Expected a color image and matching color reference");
     const bool calibrated = result.fov.valid();
     if (!calibrated && ((recipe.has('b') && recipe.spot_mm > 0) ||
                         (recipe.has('h') && recipe.hair_mm > 0) ||
@@ -545,6 +555,32 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
             capture("observed-silhouette", observed);
         } else observed = silhouette(luma);
     }
+    cv::Mat delta, labels_color;
+    const auto cpu_stain = [&] {
+        const cv::Mat difference = lab(image) - recipe.color_reference;
+        delta.create(image.size(), CV_32F);
+        for (int y = 0; y < image.rows; ++y) {
+            const auto* diff = difference.ptr<cv::Vec3f>(y);
+            auto* row = delta.ptr<float>(y);
+            for (int x = 0; x < image.cols; ++x) {
+                const auto& v = diff[x];
+                const double chroma = v[1] * v[1] + v[2] * v[2];
+                row[x] = chroma > recipe.stain_min_chroma * recipe.stain_min_chroma ? std::sqrt(v.dot(v)) : 0;
+            }
+        }
+        cv::Mat mask = delta >= recipe.delta_e;
+        if (result.trial_defect == 's') {
+            capture("delta-e", delta);
+            if (!tissue_roi.empty()) capture("threshold", mask);
+        }
+        if (!tissue_roi.empty()) cv::bitwise_and(mask, tissue_roi, mask);
+        if (result.trial_defect == 's') capture("candidate-mask", mask);
+        return cpu_components(mask, labels_color);
+    };
+    std::future<std::vector<MaskComponent>> color_task;
+    if (!gpu && grayscale && recipe.has('s'))
+        color_task = std::async(std::launch::async, cpu_stain);
+
     struct DarkPass {
         int size;
         bool spots, hairs;
@@ -567,10 +603,18 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         }
     }
 #ifdef WITH_OPENCV_CUDA
+    const auto stain_mask = [&](CudaDetection& detector) -> const cv::cuda::GpuMat& {
+        return detector.stain(image, recipe.color_reference, tissue_roi, recipe.delta_e,
+                              recipe.stain_min_chroma, color_gpu != nullptr,
+                              result.trial_defect == 's' ? stages : no_stages);
+    };
     const cv::cuda::GpuMat* gpu_luma = nullptr;
     if (gpu && (dark || damage)) {
         const DetectionTimer timer(timing ? &timing->host_input : nullptr);
-        gpu_luma = &gpu->gray(image);
+        gpu_luma = &gpu->gray(image, color_gpu);
+    }
+    if (color_gpu) {
+        color_gpu->enqueue_labels(stain_mask(*color_gpu), CudaPhase::stain_ccl, false);
     }
     const auto dark_mask = [&](const cv::Mat& kernel, const DarkPass& pass) -> const cv::cuda::GpuMat& {
         const bool trace = (pass.spots && result.trial_defect == 'b') || (pass.hairs && result.trial_defect == 'h');
@@ -613,6 +657,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     std::vector<size_t> pending_gpu_crops;
     auto record = [&](const char* kind, cv::Rect box, int area, double length, double width,
                       double measured_mm = 0, double delta = 0) {
+        if (result.algorithm_only) return;
         const DetectionTimer timer(timing ? &timing->host_evidence_crop : nullptr);
         const auto region = defect_crop_region(image, box, result.fov);
         Defect defect{kind, box, area, length, width, {}, region, {}, measured_mm, delta};
@@ -836,38 +881,14 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
         }
     }
     if (recipe.has('s')) {
-        if (recipe.color_reference.size() != image.size())
-            throw std::runtime_error("Color reference size differs from image size");
-        cv::Mat delta, labels;
         std::vector<MaskComponent> components;
 #ifdef WITH_OPENCV_CUDA
-        if (gpu) components = gpu->label(gpu->stain(image, recipe.color_reference, tissue_roi,
-                                                    recipe.delta_e, recipe.stain_min_chroma,
-                                                    result.trial_defect == 's' ? stages : no_stages),
-                                         CudaPhase::stain_ccl);
+        if (color_gpu) components = color_gpu->finish_labels(CudaPhase::stain_ccl);
+        else if (gpu) components = gpu->label(stain_mask(*gpu), CudaPhase::stain_ccl);
         else
 #endif
-        {
-            const cv::Mat difference = lab(image) - recipe.color_reference;
-            delta.create(image.size(), CV_32F);
-            for (int y = 0; y < image.rows; ++y) {
-                const auto* diff = difference.ptr<cv::Vec3f>(y);
-                auto* row = delta.ptr<float>(y);
-                for (int x = 0; x < image.cols; ++x) {
-                    const auto& v = diff[x];
-                    const double chroma = v[1] * v[1] + v[2] * v[2];
-                    row[x] = chroma > recipe.stain_min_chroma * recipe.stain_min_chroma ? std::sqrt(v.dot(v)) : 0;
-                }
-            }
-            cv::Mat mask = delta >= recipe.delta_e;
-            if (result.trial_defect == 's') {
-                capture("delta-e", delta);
-                if (!tissue_roi.empty()) capture("threshold", mask);
-            }
-            if (!tissue_roi.empty()) cv::bitwise_and(mask, tissue_roi, mask);
-            if (result.trial_defect == 's') capture("candidate-mask", mask);
-            components = cpu_components(mask, labels);
-        }
+        if (color_task.valid()) components = color_task.get();
+        else components = cpu_stain();
         if (result.trial_defect == 's') capture_components(components);
         for (const auto& component : components) {
             const auto& box = component.box;
@@ -878,7 +899,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 continue;
             }
             double maximum = component.maximum;
-            if (!gpu) cv::minMaxLoc(delta(box), nullptr, &maximum, nullptr, nullptr, labels(box) == component.label);
+            if (!gpu) cv::minMaxLoc(delta(box), nullptr, &maximum, nullptr, nullptr, labels_color(box) == component.label);
             record("color_stain", box, component.area, std::max(box.width, box.height),
                    std::min(box.width, box.height), area_mm2, maximum);
         }
@@ -942,20 +963,27 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
         const DetectionTimer timer(result.timing ? &result.timing->host_cuda_attempt : nullptr);
         try {
             thread_local CudaDetection gpu;
+            thread_local std::optional<CudaDetection> color;
+            const bool mixed = recipe.has('s') && (recipe.has('b') || recipe.has('h') || recipe.has('d'));
+            if (mixed && !color) color.emplace();
+            if (!mixed) color.reset();
+            if (color) color->begin_profile(profile, profile_labels);
             if (result.timing && profile_labels) result.timing->labels.emplace();
             gpu.begin_profile(profile, profile_labels);
             try {
-                inspect_frame(result, image, recipe, tissue_roi, &gpu);
+                inspect_frame(result, image, recipe, tissue_roi, &gpu, color ? &*color : nullptr);
                 if (warmup) gpu.drain();
                 if (result.timing) {
                     auto& timing = *result.timing;
                     gpu.read_profile(timing.cuda, timing.labels ? &*timing.labels : nullptr);
+                    if (color) color->read_profile(timing.cuda, timing.labels ? &*timing.labels : nullptr);
                     timing.host_label_batch_wait = gpu.batch_wait_ms();
                 }
                 result.used_fast_blackhat = gpu.used_fast_blackhat();
                 result.used_fused_fast_blackhat = gpu.used_fused_fast_blackhat();
             } catch (...) {
                 gpu.drain();
+                if (color) color->drain();
                 throw;
             }
             result.used_cuda = true;
@@ -1065,6 +1093,14 @@ static void publish_inspection(const Inspection& result) {
     json << std::setprecision(10) << "{\"verdict\":\"" << verdict << "\",\"frame\":" << result.frame
          << ",\"width\":" << result.size.width << ",\"height\":" << result.size.height
          << ",\"elapsed_ms\":" << result.elapsed_ms;
+    if (!result.algorithm_samples.empty()) {
+        json << R"(,"algorithm_samples_ms":[)";
+        for (size_t i = 0; i < result.algorithm_samples.size(); ++i) {
+            if (i) json << ',';
+            json << result.algorithm_samples[i];
+        }
+        json << ']';
+    }
     if (result.capture_queue_wait_ms)
         json << ",\"capture_queue_wait_ms\":" << *result.capture_queue_wait_ms;
     if (result.placement.row) {
@@ -2572,8 +2608,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
     opening.unlock();
     int detectors = scan.detectors;
 #ifdef WITH_OPENCV_CUDA
-    // A grouped camera owns one detector and one CUDA stream. Other cameras
-    // still run their capture, detection and writing on separate threads.
+    // One worker per GPU camera schedules both streams for mixed recipes.
     if (cancelled && gpu_mode) detectors = 1;
 #endif
     const auto warmup_started = Clock::now();
@@ -3028,7 +3063,7 @@ static int engine_command(int argc, char** argv) {
                           argc >= 25 ? Placement{std::stod(argv[22]), std::stod(argv[23]), std::stoi(argv[24])}
                                      : Placement{});
         } else if ((command == "replay" && (argc == 10 || argc == 16 || argc == 17 || argc == 18)) ||
-                   (command == "trial-replay" && (argc == 22 || argc == 23))) {
+                   (command == "trial-replay" && argc >= 22 && argc <= 25)) {
             const bool trial = command == "trial-replay";
             auto image = cv::imread(argv[2], cv::IMREAD_UNCHANGED);
             if (trial) {
@@ -3053,14 +3088,33 @@ static int engine_command(int argc, char** argv) {
             const auto recipe = recipe_from(argv + 4, argc >= 16 ? argv + 12 : nullptr,
                                             argc >= 17 ? std::stod(argv[16]) : 0, argc >= 18 ? argv[17] : nullptr,
                                             true, trial ? image.size() : cv::Size{});
-            if (trial && argc == 23) {
+            if (trial && (argc == 23 || argc == 25)) {
                 const std::string_view selected = argv[22];
                 if (selected.size() != 1 || std::string_view("bhds").find(selected.front()) == std::string_view::npos ||
                     !recipe.has(selected.front()))
                     throw std::runtime_error("试检缺陷类型未启用或无效");
                 result.trial_defect = selected.front();
             }
-            inspect(result, image, recipe);
+            if (trial && argc >= 24) {
+                const bool preheat = std::stoi(argv[argc - 2]) != 0;
+                const int repeats = std::stoi(argv[argc - 1]);
+                if (repeats < 1 || repeats > 100) throw std::runtime_error("试检次数须为 1 到 100");
+                for (int i = preheat ? -1 : 0; i < repeats; ++i) {
+                    Inspection sample;
+                    sample.size = result.size;
+                    sample.fov = result.fov;
+                    sample.algorithm_only = true;
+                    inspect(sample, image, recipe);
+                    if (sample.detect_error) {
+                        result = std::move(sample);
+                        result.index = result.frame = 1;
+                        break;
+                    }
+                    if (i >= 0) result.algorithm_samples.push_back(sample.elapsed_ms);
+                }
+            }
+            // Generate evidence and diagnostic images once outside the benchmark.
+            if (!result.detect_error) inspect(result, image, recipe);
             if (!trial && !result.detect_error && !result.defects.empty())
                 result.frame_original = std::make_shared<cv::Mat>(image);
             write_inspection(result, argv[3]);

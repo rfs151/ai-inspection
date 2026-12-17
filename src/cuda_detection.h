@@ -37,6 +37,7 @@ struct MaskComponent {
 #ifdef WITH_OPENCV_CUDA
 #include <opencv2/core/cuda.hpp>
 #include <cuda_runtime_api.h>
+#include <optional>
 #include <opencv2/cudafilters.hpp>
 
 struct CudaFrameFallback {
@@ -59,9 +60,10 @@ public:
                                    const cv::Mat& observed, bool transmitted, int min_gray,
                                    const ImageStageSink& stages = {});
     const cv::cuda::GpuMat& stain(const cv::Mat& frame, const cv::Mat& reference,
-                                  const cv::Mat& search_area, double threshold, double min_chroma,
+                                  const cv::Mat& search_area, double threshold, double min_chroma, bool shared_input,
                                   const ImageStageSink& stages = {});
-    const cv::cuda::GpuMat& gray(const cv::Mat& frame);
+    const cv::cuda::GpuMat& gray(const cv::Mat& frame, CudaDetection* color = nullptr);
+    std::vector<MaskComponent> finish_labels(CudaPhase phase);
     std::vector<MaskComponent> label(const cv::cuda::GpuMat& mask, CudaPhase phase);
     void enqueue_labels(const cv::cuda::GpuMat& mask, CudaPhase phase, bool deferred);
     void finish_label_batch();
@@ -105,6 +107,7 @@ private:
     double batch_wait_ms_ = 0;
 
     // Owned by the detector thread. Buffers remain valid until its stream drains.
+    std::optional<cv::cuda::Event> uploaded_;
     mutable cv::cuda::Stream stream_{cudaStreamNonBlocking};
     cv::cuda::HostMem host_input_, host_reference_, host_roi_, host_observed_;
     mutable cv::cuda::HostMem host_labels_;
