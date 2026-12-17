@@ -2203,11 +2203,10 @@ public:
             throw std::runtime_error("仿真参考图须为 8 位灰度或彩色图，请先在设备配置中适配");
         surface_ = mask_.empty() ? cv::Rect({}, clean_.size()) : cv::boundingRect(mask_);
         if (surface_.empty()) return;
-        if (clean_.channels() == 1) {
-            if (recipe.has('b')) add('b', "black_spot", 0.27, 0.27, {5, 5});
-            if (recipe.has('h')) add('h', "hair", 5.5, 0, {48, 1});
-            if (recipe.has('d')) add('d', "damage", 1.8, 1.7, {25, 30});
-        } else if (recipe.has('s')) {
+        if (recipe.has('b')) add('b', "black_spot", 0.27, 0.27, {5, 5});
+        if (recipe.has('h')) add('h', "hair", 5.5, 0, {48, 1});
+        if (recipe.has('d')) add('d', "damage", 1.8, 1.7, {25, 30});
+        if (clean_.channels() == 3 && recipe.has('s')) {
             add('s', "color_stain", 3, 2, {36, 24});
         }
     }
