@@ -4,7 +4,7 @@
 
 ## 启动
 
-需要 C++17、CMake、OpenCV C++ 开发包、SQLite 3.35+、cJSON 和 Python 3.10+。Ubuntu 可安装 `libsqlite3-dev` 和 `libcjson-dev`。连接海康设备时在构建前安装 MVS SDK，默认目录为 `/opt/MVS`。没有 SDK 时可构建纯回放版本。
+需要 C++17、CMake、OpenCV C++ 开发包、SQLite 3.35+、cJSON 和 Python 3.10+。Ubuntu 可安装 `libsqlite3-dev`、`libcjson-dev` 和 `libssl-dev`。首次配置会下载固定版本的 cpp-httplib。连接海康设备时在构建前安装 MVS SDK，默认目录为 `/opt/MVS`。没有 SDK 时可构建纯回放版本。
 
 ```bash
 ./ctl.sh build
@@ -15,6 +15,34 @@ python3 -m pip install -r requirements.txt   # 也可使用已经装好 FastAPI�
 默认监听 `0.0.0.0:8100`。本机打开 http://127.0.0.1:8100，局域网设备用宿主机的局域网 IP 访问。WSL 2 镜像网络可使用 Windows 的局域网 IP，NAT 模式需要在 Windows 转发端口。
 
 `./ctl.sh start` 在前台运行 Web 服务，按 Ctrl+C 停止 Web。`./ctl.sh daemon` 在后台启动 Web，`./ctl.sh restart` 重启 Web，`./ctl.sh status` 查看 Web 状态，`./ctl.sh stop` 停止 Web。后台启动会等待健康检查，Web 日志写入数据目录下的 `uvicorn.log`。自定义端口时给 Web 命令传相同的 `PORT`。
+
+### Ubuntu 独立采集检测窗口
+
+在 Ubuntu 图形桌面安装 `pkg-config` 和 `libwebkit2gtk-4.1-dev` 后构建窗口。安装已编译的窗口时，运行库为 `libwebkit2gtk-4.1-0`。
+
+```bash
+./ctl.sh build-window
+./ctl.sh daemon
+./ctl.sh window
+```
+
+窗口连接本机 Web 端口，在 Ubuntu 桌面和 WSLg 上使用 WebKitGTK。`./ctl.sh window` 打开带菜单的完整工作台，`./ctl.sh window detection` 打开精简采集窗口。自定义端口时运行 `PORT=8200 ./ctl.sh window`。也可用浏览器访问 `/detection`。WSL 下窗口使用软件渲染，采集引擎可继续使用 CUDA。
+
+完整工作台默认进入发布模式。发布模式采用顶部菜单和底部采集操作栏，默认显示采集检测、检测结果、运行记录和系统管理。在「系统管理」可以配置发布模式菜单，设置保存在当前服务的 SQLite 数据库。切换到调试模式后可在当前会话查看全部菜单。系统管理在两种模式下均可打开。Ubuntu 和 WSLg 的 WebView 使用无系统标题栏窗口，右上角可切换全屏和关闭窗口。
+
+发布模式的采集页提供全部组启停、本卷统计和最近 NG 整帧图。检测分析可切换最近 1、5 或 10 分钟，包含判定饼图、每 10 秒堆叠柱状图和按相机汇总表。图表的时间范围覆盖所选时段内的 MVS 采集记录，NG 率以 OK 与 NG 的合计为分母。底栏显示相机连接、PLC 状态和当前日期、星期、时间。点击缩略图可查看整帧定位框和缺陷 ROI。调试模式保留详细的采集页。在「相机布局」表格通过状态滑块启用或停用布局，切换活动布局前会提示确认。
+
+「运行记录」可按类别和级别筛选。日志保存在数据目录的 `operations.sqlite3`，记录 Web 和采集组启停、检测启停、告警、配置修改和 PLC 通讯。PLC 判定写入按短时段合计，故障与恢复单独记录。
+
+### PLC 剔除
+
+在调试模式打开「PLC 剔除」，添加 PLC 连接和点位组，并将点位组关联到连接。Ubuntu 上安装 `libmodbus-dev` 后重新构建可测试 Modbus TCP 或 RTU，西门子 S7 需要系统可加载 `libsnap7.so`。从本机工作台可测试连接和读取可读点位。
+
+启用连接并在其点位组配置一个可写的「OK/NG 结果」点后，可以开启按帧自动输出。各采集组对完成检测的 MVS 帧逐帧向该点写入 OK = 1、NG = 0，未完成的检测帧不写入。输出使用同一个结果点，PLC 程序应按实际采集频率读取并处理连续相同判定。通讯故障时页面显示未写入帧数和错误，恢复后继续输出新帧。
+
+C++ Web 进程内嵌完整工作台和采集窗口的 HTML。独立窗口显示当前布局、采集组和相机状态，支持启动或停止全部组及指定组。窗口关闭后，采集任务继续运行。C++ 通过本机 Unix 套接字查询和控制采集组，启动所需的相机参数、配方和 CUDA 校验复用本地 FastAPI 的内部配置接口。其余管理功能由完整工作台提供。服务运行在无图形界面的 Ubuntu 主机时只需构建和启动 Web。
+
+检测结果查询与清理、统计、证据图、检测阈值、内置样图和参考图管理由 C++ Web 处理。相机与布局配置、采集启动配置、参考图实拍、回放与试检、仿真和服务管理仍经 FastAPI，因此正常启动仍需安装 `requirements.txt`。
 
 ## 按采集组部署
 

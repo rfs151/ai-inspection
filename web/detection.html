@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>采集检测</title>
+<style>
+:root { color-scheme: dark; font: 15px system-ui, sans-serif; background: #111821; color: #e8edf3 }
+body { max-width: 1180px; margin: auto; padding: 24px }
+header, .bar, .group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+header { justify-content: space-between; margin-bottom: 16px }
+h1 { margin: 0; font-size: 26px }
+h2 { margin: 0; font-size: 17px }
+p { line-height: 1.5 }
+a { color: #9ce7d6 }
+section { background: #18232f; border: 1px solid #354555; border-radius: 8px; padding: 16px; margin-top: 12px }
+.group { min-height: 40px }
+.group h2 { min-width: 90px }
+.group span { flex: 1; color: #bdc9d6 }
+button { font: inherit; background: #233343; border: 1px solid #537295; border-radius: 5px; color: inherit; padding: 7px 12px }
+button.primary { background: #204746; border-color: #57d2c3 }
+button:enabled { cursor: pointer }
+button:disabled { opacity: .48 }
+button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #9ce7d6; outline-offset: 3px }
+#layout { margin: 0 0 12px; color: #bdc9d6 }
+#notice { margin-bottom: 0; color: #ffcf85 }
+#notice:empty { display: none }
+.scroll { overflow-x: auto }
+table { width: 100%; border-collapse: collapse; text-align: left }
+th, td { padding: 9px 8px; border-top: 1px solid #354555 }
+th { color: #bdc9d6; white-space: nowrap }
+td.state[data-state="capturing"] { color: #a9f5e8 }
+td.state[data-state="unavailable"] { color: #ffcf85 }
+[hidden] { display: none !important }
+input[type="checkbox"] {
+  appearance: none; -webkit-appearance: none; position: relative; vertical-align: middle;
+  width: 44px; height: 24px; padding: 0; margin: 0; border: 1px solid #72829a;
+  border-radius: 999px; background: #43515e; touch-action: pan-y;
+}
+input[type="checkbox"]::after {
+  content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+  border-radius: 50%; background: #f2f6fa; transform: translateX(var(--switch-offset, 0px)); transition: transform .12s ease;
+}
+input[type="checkbox"]:checked { background: #237b64 }
+input[type="checkbox"]:checked::after { transform: translateX(var(--switch-offset, 20px)) }
+input[type="checkbox"][data-dragging]::after { transition: none }
+input[type="checkbox"]:disabled { opacity: .55 }
+</style>
+</head>
+<body>
+<header>
+  <h1>采集检测</h1>
+  <div class="bar">
+    <a href="/" target="_blank" rel="noopener">打开完整工作台</a>
+    <button type="button" data-window-fullscreen hidden>全屏</button>
+    <button type="button" data-window-close hidden>关闭</button>
+  </div>
+</header>
+<section aria-label="采集操作">
+  <p id="layout">正在读取采集状态…</p>
+  <div class="bar">
+    <button class="primary" type="button" id="start" disabled>启动全部组</button>
+    <button type="button" id="stop" disabled>停止全部组</button>
+    <label><input type="checkbox" id="save-original"> 启动后保存 OK 和 NG 帧原图</label>
+  </div>
+  <p id="notice" role="status"></p>
+</section>
+<div id="groups"></div>
+<section aria-labelledby="camera-heading">
+  <h2 id="camera-heading">相机状态</h2>
+  <p id="empty" hidden>当前布局没有可显示的相机。可在完整工作台配置相机和布局。</p>
+  <div class="scroll" id="camera-table" hidden>
+    <table>
+      <thead><tr><th>相机</th><th>采集组</th><th>状态</th><th>采集帧</th><th>帧率</th><th>异常</th></tr></thead>
+      <tbody id="cameras"></tbody>
+    </table>
+  </div>
+</section>
+<script type="module">
+const byId = id => document.getElementById(id);
+const states = {
+  stopped: '已停止', stopping: '正在停止', connecting: '启动中', capturing: '采集中',
+  reconnecting: '重连中', waiting_trigger: '等待触发', assembling: '正在组帧'
+};
+let snapshot;
+let operating = false;
+let pollRunning = false;
+let connectionError = '';
+let actionNotice = '';
+
+async function api(path, options) {
+  const response = await fetch('/api/detection/' + path, options);
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.detail || '采集服务请求失败');
+  return body;
+}
+
+function button(text, action, group) {
+  const control = document.createElement('button');
+  control.type = 'button';
+  control.textContent = text;
+  control.onclick = () => operate(action, group);
+  return control;
+}
+
+function updateControls() {
+  const ready = snapshot && !operating && !connectionError;
+  const cameras = snapshot?.cameras ?? [];
+  const canStart = members => ready && !snapshot.missing_cameras &&
+    !members.some(camera => camera.state === 'stopping' || (snapshot.layout_id && !camera.enabled)) &&
+    members.some(camera => camera.enabled && camera.state === 'stopped') &&
+    members.every(camera => !camera.enabled || camera.online);
+  const canStop = members => ready && members.some(camera =>
+    camera.online && camera.enabled && !['stopped', 'stopping'].includes(camera.state));
+  byId('start').disabled = !canStart(cameras);
+  byId('stop').disabled = !canStop(cameras);
+  byId('save-original').disabled = operating;
+  for (const element of byId('groups').children) {
+    const members = cameras.filter(camera => camera.group === Number(element.dataset.group));
+    element.querySelector('.primary').disabled = !canStart(members);
+    element.querySelector('button:last-child').disabled = !canStop(members);
+  }
+  byId('notice').textContent = connectionError || actionNotice;
+}
+
+function render() {
+  const {layout_name, missing_cameras, groups, cameras} = snapshot;
+  byId('layout').textContent = (layout_name ? '当前布局 · ' + layout_name : '当前未选择布局') +
+    (missing_cameras ? ' · ' + missing_cameras + ' 个相机位未配置' : '');
+  const groupList = byId('groups');
+  const existing = new Map(Array.from(groupList.children, element => [Number(element.dataset.group), element]));
+  for (const group of groups) {
+    let row = existing.get(group.group);
+    if (!row) {
+      row = document.createElement('section');
+      row.className = 'group';
+      row.dataset.group = group.group;
+      const title = document.createElement('h2');
+      title.textContent = '采集组 ' + group.group;
+      const start = button('启动组', 'start', group.group);
+      start.className = 'primary';
+      row.append(title, document.createElement('span'), start, button('停止组', 'stop', group.group));
+      groupList.append(row);
+    }
+    existing.delete(group.group);
+    row.querySelector('span').textContent = group.error || '进程在线 · PID ' + group.pid;
+  }
+  for (const row of existing.values()) row.remove();
+
+  byId('empty').hidden = cameras.length > 0;
+  byId('camera-table').hidden = cameras.length === 0;
+  byId('cameras').replaceChildren(...cameras.map(camera => {
+    const row = document.createElement('tr');
+    const state = !camera.enabled ? '未启用' : !camera.online ? '组进程不可用' :
+      camera.access_blocked ? '等待释放连接' : states[camera.state] || camera.state || '—';
+    const fps = camera.actual_fps == null ? '—' : Number(camera.actual_fps).toFixed(2);
+    const values = ['#' + camera.number + ' · ' + camera.name, camera.group ?? '—',
+      state, camera.frame ?? '—', fps, camera.error || '—'];
+    for (const value of values) row.insertCell().textContent = value;
+    row.cells[2].className = 'state';
+    row.cells[2].dataset.state = camera.enabled && !camera.online ? 'unavailable' : camera.state;
+    return row;
+  }));
+}
+
+async function refresh() {
+  if (pollRunning) return;
+  pollRunning = true;
+  try {
+    snapshot = await api('status', {cache: 'no-store', signal: AbortSignal.timeout(10000)});
+    connectionError = '';
+    render();
+  } catch (error) {
+    connectionError = error.name === 'TimeoutError' ? '采集状态查询超时，正在重试。' : '读取采集状态失败 · ' + error.message;
+    if (!snapshot) byId('layout').textContent = '采集状态暂不可用';
+  } finally {
+    pollRunning = false;
+    updateControls();
+  }
+}
+
+async function operate(action, group) {
+  if (operating || !snapshot || connectionError) return;
+  operating = true;
+  actionNotice = action === 'start' ? '正在启动检测…' : '正在停止检测…';
+  updateControls();
+  try {
+    const result = await api('action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action, group, layout_id: snapshot.layout_id,
+        save_ok_original: byId('save-original').checked})
+    });
+    actionNotice = result.recovery_required?.length
+      ? '请在完整工作台解除 MVS 虚拟相机残留连接后再启动：' + result.recovery_required.join('、')
+      : action === 'start' ? '已向 ' + result.count + ' 台相机发出启动指令'
+        : '已向 ' + result.count + ' 台相机发出停止指令';
+  } catch (error) {
+    actionNotice = error.message;
+  } finally {
+    await refresh();
+    operating = false;
+    updateControls();
+  }
+}
+
+byId('start').onclick = () => operate('start');
+byId('stop').onclick = () => operate('stop');
+refresh();
+setInterval(() => { if (!document.hidden && !operating) refresh(); }, 2000);
+</script>
+<script type="module" src="/ui-controls.js"></script>
+</body>
+</html>

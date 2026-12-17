@@ -24,7 +24,9 @@ def find_service(root, *, port=None, socket=None):
                 legacy = socket.name == "native.sock" and uvicorn and args[3] == "api.app:app" and option(args, "--uds", None) == str(socket.with_name("api.sock"))
                 matches = args[1:3] == ["collector", str(socket)] or legacy
             else:
-                matches = (uvicorn and args[3] in ("api.web:app", "api.app:app")
+                web = args[1:3] == ["-m", "api.native_web"] or (
+                    uvicorn and args[3] in ("api.web:app", "api.app:app"))
+                matches = (web
                            and not option(args, "--uds", None) and int(option(args, "--port", "8000")) == port)
             if matches:
                 services.append((proc, args))

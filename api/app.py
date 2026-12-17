@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import hmac
 from io import BytesIO
 from ipaddress import IPv4Address
 import json
@@ -141,6 +142,7 @@ class CameraLayout(LayoutGeometry):
 class CameraLayoutSelection(BaseModel):
     layout_id: str | None = None
     switch_from: str | None = None
+    expected_layout_id: str | None = None
 
 
 class MvsWorkcellSettings(BaseModel):
@@ -688,7 +690,7 @@ class CameraRun:
         self.pid, self.session = snapshot["pid"], snapshot["session"]
         self.requested_threads = snapshot.get("requested_threads", self.requested_threads)
 
-    def start(self):
+    def specification(self):
         cfg = self.config
         virtual = cfg.mode == "virtual_line"
         sample = uses_sample_image(cfg) and not self.demo
@@ -755,7 +757,10 @@ class CameraRun:
                     "save_full_frame_on_evidence_limit", "skip_on_fallback", "save_ok_original")
             }
             job["collection_settings"] = self.collection.dict()
-        self.update(collector_rpc("start", group=self.group, job=job))
+        return job
+
+    def start(self):
+        self.update(collector_rpc("start", group=self.group, job=self.specification()))
 
     def request_stop(self):
         if self.active:
@@ -785,8 +790,17 @@ group_supports_warmup_options = {}
 group_supports_save_ok_original = {}
 demo_workers = []
 jobs_lock = threading.Lock()
-camera_action_lock = threading.Lock()
 replay_slots = threading.BoundedSemaphore(2)
+
+
+@contextmanager
+def camera_action_lock():
+    directory = worker_socket(DATA).parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "camera-actions.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        refresh_engine_state()
+        yield
 
 
 def batch_from_snapshot(spec, roll=None):
@@ -1109,7 +1123,7 @@ def import_configuration(snapshot: ConfigurationMigration):
     sections = [key for key in ("devices", "layouts", "collection", "detection") if getattr(snapshot, key) is not None]
     if not sections:
         raise HTTPException(422, "导入文件未包含可迁移配置")
-    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
+    with camera_action_lock(), jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
         if any(key in sections for key in ("devices", "layouts", "collection")):
             require_collectors_stopped()
         warnings = import_migration_devices(db, snapshot.devices) if snapshot.devices is not None else []
@@ -1432,7 +1446,7 @@ def test_card_connection(binding: CardConnectionBinding):
     interface, serial = binding.interface.strip(), binding.serial.strip()
     if not interface or not serial or "\x00" in interface or "\x00" in serial:
         raise HTTPException(422, "请填写有效的采集卡接口 ID 和相机序列号")
-    with camera_action_lock:
+    with camera_action_lock():
         with jobs_lock:
             if any(run.is_active() and run.config.mode == "card"
                    and run.config.interface == interface and run.config.serial == serial
@@ -1561,7 +1575,7 @@ def save_camera(config, camera_id=None, revision=None):
     config.mvs_demo_slot = None
     selected_mean_target = None
     try:
-        with jobs_lock, closing(connect_db()) as db, db:
+        with camera_action_lock(), jobs_lock, closing(connect_db()) as db, db:
             config.recipe = config.recipe.copy(update=detection_thresholds(db).dict())
             run = runs.get(camera_id)
             records = db.execute("SELECT * FROM cameras WHERE archived=0").fetchall()
@@ -1652,7 +1666,7 @@ def update_camera(camera_id: str, config: CameraConfig, revision: int):
 @app.delete("/api/cameras/{camera_id}", status_code=204)
 def delete_camera(camera_id: str, revision: int):
     global mvs_batch
-    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db:
+    with camera_action_lock(), jobs_lock, collector_control_lock(), closing(connect_db()) as db:
         row = db.execute("SELECT revision FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "相机不存在")
@@ -1683,7 +1697,7 @@ def delete_camera(camera_id: str, revision: int):
 
 @app.patch("/api/cameras/{camera_id}/enabled")
 def enable_camera(camera_id: str, settings: CameraEnable):
-    with jobs_lock, closing(connect_db()) as db, db:
+    with camera_action_lock(), jobs_lock, closing(connect_db()) as db, db:
         row = db.execute("SELECT * FROM cameras WHERE id=? AND archived=0", (camera_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "相机不存在")
@@ -1814,7 +1828,7 @@ def list_camera_layouts():
 
 def save_camera_layout(config, layout_id=None):
     global mvs_batch
-    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
+    with camera_action_lock(), jobs_lock, collector_control_lock(), closing(connect_db()) as db, db:
         old = load_layout(db, layout_id) if layout_id else None
         if layout_id and old is None:
             raise HTTPException(404, "布局不存在")
@@ -1850,7 +1864,7 @@ def update_camera_layout(layout_id: str, config: CameraLayout):
 @app.delete("/api/camera-layouts/{layout_id}", status_code=204)
 def delete_camera_layout(layout_id: str):
     global mvs_batch
-    with camera_action_lock, jobs_lock, collector_control_lock(), closing(connect_db()) as db:
+    with camera_action_lock(), jobs_lock, collector_control_lock(), closing(connect_db()) as db:
         layout = load_layout(db, layout_id)
         if layout is None:
             raise HTTPException(404, "布局不存在")
@@ -1865,10 +1879,12 @@ def delete_camera_layout(layout_id: str):
 
 @app.put("/api/camera-layout-selection")
 def select_camera_layout(selection: CameraLayoutSelection):
-    with camera_action_lock:
+    with camera_action_lock():
         with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
             current = load_layout(db)
             current_id = current["id"] if current else ""
+            if selection.expected_layout_id is not None and selection.expected_layout_id != current_id:
+                raise HTTPException(409, "当前布局已变化，请刷新后重试")
             if selection.switch_from is not None and selection.switch_from != current_id:
                 raise HTTPException(409, "当前布局已变化，请重新选择")
             if current_id == (selection.layout_id or ""):
@@ -1882,28 +1898,34 @@ def select_camera_layout(selection: CameraLayoutSelection):
             running = (collectors_running() or any(run.is_active() for run in runs.values())
                        or any(run.is_active() for run in demo_workers))
             if running and selection.switch_from is None:
-                if not layout:
+                if not layout and selection.expected_layout_id is None:
                     require_collectors_stopped()
                     raise HTTPException(409, "请先停止采集")
                 return {"confirmation_required": True, "current_layout_id": current_id, "layout": layout}
-            if selection.switch_from is None:
+            if selection.switch_from is None and (selection.expected_layout_id is None or not layout):
                 return {"layout": save_layout_selection(db, layout)}
-            if not layout:
-                raise HTTPException(422, "请选择要启动的目标布局")
-            deployed = {row[0] for row in db.execute(
-                "SELECT group_id FROM layout_collector_deployments WHERE layout_id=?", (layout["id"],))}
-            assigned_groups = layout["capture_groups"]
-            if set(layout["cameras"]) - assigned_groups.keys():
-                raise HTTPException(409, "请先为目标布局的所有相机指定采集组")
-            if set(assigned_groups.values()) - deployed:
-                raise HTTPException(409, "请先部署目标布局的所有采集组")
+            if layout:
+                deployed = {row[0] for row in db.execute(
+                    "SELECT group_id FROM layout_collector_deployments WHERE layout_id=?", (layout["id"],))}
+                assigned_groups = layout["capture_groups"]
+                missing_assignments = set(layout["cameras"]) - assigned_groups.keys()
+                missing_deployments = set(assigned_groups.values()) - deployed
+                if selection.switch_from is None and (missing_assignments or missing_deployments):
+                    return {"layout": save_layout_selection(db, layout)}
+                if missing_assignments:
+                    raise HTTPException(409, "请先为目标布局的所有相机指定采集组")
+                if missing_deployments:
+                    raise HTTPException(409, "请先部署目标布局的所有采集组")
 
         # ctl acquires the same process lock itself.
-        run_layout_collector_command("stop", current_id)
-        refresh_engine_state()
+        if running:
+            run_layout_collector_command("stop", current_id)
+            refresh_engine_state()
         with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
             require_collectors_stopped()
             layout = save_layout_selection(db, layout)
+        if not layout:
+            return {"layout": None}
         try:
             run_layout_collector_command("start", layout["id"])
             refresh_engine_state()
@@ -2079,7 +2101,7 @@ def get_collector_settings(group: int | None = None):
 @app.put("/api/collector-settings")
 def save_collector_settings(settings: CollectorSettings, group: int = DEFAULT_GROUP, layout_id: str = ""):
     settings.gpu.detect_threads = 1
-    with camera_action_lock, jobs_lock, closing(connect_db()) as db, db:
+    with camera_action_lock(), jobs_lock, closing(connect_db()) as db, db:
         layout = selected_layout(db)
         if not layout or layout_id != layout["id"] or group not in layout_collector_groups(db):
             raise HTTPException(409, "当前布局已变化，请重新打开采集配置")
@@ -2154,7 +2176,7 @@ def current_mvs_batch(settings):
     return mvs_batch
 
 
-def launch_camera(row, config, batch=None, layout=None, collection=None):
+def prepare_camera_run(row, config, batch=None, layout=None, collection=None):
     group = camera_group(row["id"], layout, config)
     require_online([group])
     if collection and collection.save_ok_original and group_supports_save_ok_original.get(group) is False:
@@ -2168,14 +2190,18 @@ def launch_camera(row, config, batch=None, layout=None, collection=None):
     if (batch and collection is not None and collection.warmup != (collection.detection_backend == "gpu")
             and group_supports_warmup_options.get(group) is False):
         raise HTTPException(409, f"采集组 {group} 的 C++ 版本尚不支持预热开关，请部署新版")
-    run = CameraRun(row["id"], config, row["revision"], mvs_batch=batch,
-                    camera_number=row["camera_number"], group=group, collection=collection, buffers=buffers)
+    return CameraRun(row["id"], config, row["revision"], mvs_batch=batch,
+                     camera_number=row["camera_number"], group=group, collection=collection, buffers=buffers)
+
+
+def launch_camera(row, config, batch=None, layout=None, collection=None):
+    run = prepare_camera_run(row, config, batch, layout, collection)
     run.start()
     runs[row["id"]] = run
 
 
 @app.get("/api/camera-run")
-def camera_run_status(map_length_m: int = 30):
+def camera_run_status(map_length_m: int = 30, include_map: bool = True):
     if map_length_m not in (15, 30, 50):
         raise HTTPException(422, "缺陷图长度请选择 15、30 或 50 米")
     with jobs_lock, closing(connect_db()) as db:
@@ -2241,11 +2267,13 @@ def camera_run_status(map_length_m: int = 30):
             recent = [(row["id"], json.loads(row["result"])) for row in db.execute(
                 f"SELECT id, result FROM inspections WHERE {condition} ORDER BY id DESC LIMIT 3000",
                 (batch.current_roll, *ids))]
+            for _, result in recent:
+                counts[result["verdict"]] += 1
+            if not include_map:
+                return {"active": active, "batch": batch.current_roll, "layout": layout, "recent_counts": counts}
             results = [result_row(row) for row in db.execute(
                 f"""SELECT {RESULT_FIELDS} FROM inspections WHERE {condition} AND verdict <> 'OK'
                     ORDER BY id DESC LIMIT 30""", (batch.current_roll, *ids))]
-            for _, result in recent:
-                counts[result["verdict"]] += 1
             positioned = [{**c, "number": c["camera_number"]} for c in cameras if c["fov_height_mm"]]
             mapped = roll_map(recent, positioned, merge=False)
             position = "json_extract(result, '$.roll_y_mm')"
@@ -2273,6 +2301,8 @@ def camera_run_status(map_length_m: int = 30):
             mapped["defects"] = roll_map(map_rows, positioned, merge=False,
                                          defect_window=(map_start_mm, map_end_mm))["defects"]
         roll_id = batch.current_roll if batch else None
+    if not include_map:
+        return {"active": active, "batch": roll_id, "layout": layout, "recent_counts": counts}
     return {"settings": settings.dict(), "active": active, "batch": roll_id,
             "cameras": cameras, "layout": layout, "unavailable": unavailable, "scan_types": scan_types,
             "line_speeds": line_speeds,
@@ -2316,7 +2346,7 @@ def change_mvs_paper(batch: str):
 
 @app.put("/api/camera-run/settings")
 def set_camera_run_settings(speed: WorkcellSpeed):
-    with jobs_lock, closing(connect_db()) as db, db:
+    with camera_action_lock(), jobs_lock, closing(connect_db()) as db, db:
         require_online(current_deployment(DATA)[3])
         if any(run.mvs_batch and run.is_active() for run in runs.values()):
             raise HTTPException(409, "请停止所有 MVS 相机后再修改工位参数")
@@ -2409,7 +2439,7 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
     serials = set(request.serials)
     if any(not re.fullmatch(r"Vir[0-9]+", serial) for serial in serials):
         raise HTTPException(422, "此操作仅支持本机 MVS 虚拟相机")
-    with jobs_lock, closing(connect_db()) as db:
+    with camera_action_lock(), jobs_lock, closing(connect_db()) as db:
         _, assigned = selected_mvs_cameras(db)
         pending = []
         for row in assigned:
@@ -2433,7 +2463,7 @@ def disconnect_mvs_virtual_devices(request: MvsDisconnectRequest):
 @app.post("/api/camera-run/groups/{group}/{action}")
 def control_camera_run(action: Literal["start", "stop"], group: int | None = None,
                        layout_id: str | None = None, save_ok_original: bool = False):
-    with camera_action_lock:
+    with camera_action_lock():
         if layout_id is not None and current_deployment(DATA)[0] != layout_id:
             raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
         result = apply_camera_run_action(action, group, save_ok_original=save_ok_original)
@@ -2444,7 +2474,7 @@ def control_camera_run(action: Literal["start", "stop"], group: int | None = Non
         return result
 
 
-def apply_camera_run_action(action, group, *, gpu_checked=False, save_ok_original=False):
+def apply_camera_run_action(action, group, *, gpu_checked=False, save_ok_original=False, plan_only=False):
     with jobs_lock, closing(connect_db()) as db:
         layout, assigned = selected_mvs_cameras(db)
         if group is not None:
@@ -2497,6 +2527,10 @@ def apply_camera_run_action(action, group, *, gpu_checked=False, save_ok_origina
                 if speed:
                     batch_settings = batch_settings.copy(update={"speed_m_min": speed})
             batch = current_mvs_batch(batch_settings)
+            if plan_only:
+                jobs = [detection_target(prepare_camera_run(row, config, batch, layout, settings))
+                        for row, config, settings in pending]
+                return {"count": len(jobs), "jobs": jobs}
             started = []
             try:
                 for row, config, settings in pending:
@@ -2512,9 +2546,45 @@ def apply_camera_run_action(action, group, *, gpu_checked=False, save_ok_origina
         return {"count": len(pending)}
 
 
+class DetectionPlanRequest(BaseModel):
+    action: Literal["start"]
+    layout_id: str
+    group: int | None = Field(default=None, ge=1, le=99)
+    save_ok_original: bool = False
+
+
+def detection_target(run):
+    socket = worker_socket(DATA, run.group, current_deployment(DATA)[0])
+    return {"socket": str(socket), "group": run.group, "id": run.camera_id,
+            "job": run.specification()}
+
+
+@app.post("/api/internal/detection-plan", include_in_schema=False)
+async def prepare_detection_plan(plan: DetectionPlanRequest, request: Request):
+    token = os.environ.get("INSPECTION_NATIVE_TOKEN")
+    provided = request.headers.get("x-inspection-native-token", "")
+    if not token or not hmac.compare_digest(token.encode(), provided.encode()):
+        raise HTTPException(404, "Not Found")
+    return await asyncio.to_thread(build_detection_plan, plan)
+
+
+def build_detection_plan(plan):
+    # The C++ service holds camera-actions.lock through plan preparation and execution.
+    refresh_engine_state()
+    if current_deployment(DATA)[0] != plan.layout_id:
+        raise HTTPException(409, "当前布局已变化，请刷新采集检测页面")
+    options = {"save_ok_original": plan.save_ok_original, "plan_only": True}
+    result = apply_camera_run_action(plan.action, plan.group, **options)
+    if "count" in result:
+        return result
+    for target, settings in result.items():
+        validate_detection_backend(settings, target)
+    return apply_camera_run_action(plan.action, plan.group, gpu_checked=True, **options)
+
+
 @app.post("/api/cameras/{camera_id}/defect-injection")
 def control_defect_injection(camera_id: str, request: DefectInjectionRequest, layout_id: str | None = None):
-    with camera_action_lock, jobs_lock:
+    with camera_action_lock(), jobs_lock:
         deployment = current_deployment(DATA)
         if layout_id is not None and (deployment[0] or "") != layout_id:
             raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
@@ -2533,7 +2603,7 @@ def control_defect_injection(camera_id: str, request: DefectInjectionRequest, la
 @app.post("/api/reference-sample-captures")
 def start_reference_sample_capture(request: ReferenceSampleCapture):
     refresh_engine_state()
-    with camera_action_lock, jobs_lock, closing(connect_db()) as db:
+    with camera_action_lock(), jobs_lock, closing(connect_db()) as db:
         active = [run for run in runs.values() if run.is_active() and run.state.get("state") == "capturing"]
         if not active:
             raise HTTPException(409, "请先启动需要采集参考样图的相机")
@@ -2571,7 +2641,7 @@ def reference_sample_capture_status():
 @app.post("/api/cameras/{camera_id}/{action}")
 def control_camera(camera_id: str, action: Literal["start", "stop", "trigger"],
                    layout_id: str | None = None, save_ok_original: bool = False):
-    with camera_action_lock:
+    with camera_action_lock():
         if layout_id is not None and current_deployment(DATA)[0] != layout_id:
             raise HTTPException(409, "当前布局已变化，请刷新 MVS 相机页面")
         result = apply_camera_action(camera_id, action, save_ok_original=save_ok_original)
@@ -2650,7 +2720,7 @@ def require_camera_stopped(camera_id, group):
 
 @app.post("/api/reference-captures/{camera_id}")
 def capture_reference(camera_id: str, layout_id: str | None = None):
-    with camera_action_lock:
+    with camera_action_lock():
         refresh_engine_state()
         with jobs_lock, closing(connect_db()) as db:
             row = camera_row(camera_id, db)
@@ -2716,7 +2786,7 @@ def save_reference_capture(draft_id: str):
     draft = reference_draft_path(draft_id)
     target = DATA / "references" / draft_id
     linked = False
-    with camera_action_lock:
+    with camera_action_lock():
         refresh_engine_state()
         try:
             with jobs_lock, closing(connect_db()) as db, db:
@@ -2748,7 +2818,7 @@ def save_reference_capture(draft_id: str):
 @app.delete("/api/reference-captures/drafts/{draft_id}", status_code=204)
 def discard_reference_capture(draft_id: str):
     draft = reference_draft_path(draft_id)
-    with camera_action_lock, closing(connect_db()) as db, db:
+    with camera_action_lock(), closing(connect_db()) as db, db:
         db.execute("DELETE FROM reference_captures WHERE id=?", (draft_id,))
         draft.unlink(missing_ok=True)
     return Response(status_code=204)
@@ -2809,7 +2879,7 @@ def require_reference_sample_camera(camera_number):
 
 
 def activate_reference_sample(camera_number, image_path):
-    with camera_action_lock, closing(connect_db()) as db, db:
+    with camera_action_lock(), closing(connect_db()) as db, db:
         row = db.execute("SELECT * FROM cameras WHERE camera_number=? AND archived=0", (camera_number,)).fetchone()
         if row is None:
             raise HTTPException(404, "相机不存在")
@@ -3483,7 +3553,7 @@ def cleanup_evidence(stop):
                 after = row["rowid"]
                 run_id, name = row["run_id"], row["name"]
                 if re.fullmatch(r"[0-9a-f]{32}", run_id) and re.fullmatch(
-                    r"[0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-(?:ng|ok)-original\.png)", name
+                    r"[0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-full-frame\.jpg|-(?:ng|ok)-original\.png)", name
                 ):
                     try:
                         (DATA / "runs" / run_id / name).unlink(missing_ok=True)
@@ -3715,3 +3785,13 @@ def tissue_sample():
 @app.get("/", include_in_schema=False)
 def home():
     return FileResponse(ROOT / "web/index.html")
+
+
+@app.get("/workbench-logo.png", include_in_schema=False)
+def workbench_logo():
+    return FileResponse(ROOT / "web/workbench-logo.png", media_type="image/png")
+
+
+@app.get("/ui-controls.js", include_in_schema=False)
+def workbench_ui_controls():
+    return FileResponse(ROOT / "web/ui-controls.js", media_type="text/javascript")

@@ -16,8 +16,25 @@ if [[ "$command" == start || "$command" == daemon || "$command" == restart || "$
     exit 1
   fi
 fi
+if [[ "$command" == start || "$command" == daemon || "$command" == restart ]]; then
+  if [[ ! -x build/inspection_web ]]; then
+    echo "C++ Web 服务未编译，请先运行 ./ctl.sh build 或 ./ctl.sh build-cpu。" >&2
+    exit 1
+  fi
+fi
 
 case "$command" in
+  build-window)
+    cmake -S desktop -B build/desktop -DCMAKE_BUILD_TYPE=Release
+    cmake --build build/desktop --parallel
+    ;;
+  window)
+    if [[ ! -x build/desktop/inspection_window ]]; then
+      echo "检测窗口未编译，请先运行 ./ctl.sh build-window。" >&2
+      exit 1
+    fi
+    exec build/desktop/inspection_window "${PORT:-8100}" "${@:2}"
+    ;;
   build|build-gpu|build-cpu)
     if [[ "$command" == build-cpu ]]; then
       build_dir=build/cpu
@@ -43,6 +60,7 @@ case "$command" in
     cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Release "${options[@]}"
     cmake --build "$build_dir" --parallel
     cmake -E copy "$build_dir/inspection_engine" build/inspection_engine
+    cmake -E copy "$build_dir/inspection_web" build/inspection_web
     ;;
   start|daemon|status|stop|restart|collector-start|collector-status|collector-stop|collector-restart)
     exec "$python" - "$command" "${2:-}" <<'PY'
@@ -84,8 +102,7 @@ def data_directory(root, env):
 
 
 def web_args(interpreter, host, port):
-    return [interpreter, "-m", "uvicorn", "api.app:app", "--host", host, "--port", str(port),
-            "--no-access-log", "--timeout-graceful-shutdown", "8"]
+    return [interpreter, "-m", "api.native_web", "--host", host, "--port", str(port)]
 
 
 def start_background(root, port, host, interpreter, env):
@@ -104,7 +121,8 @@ def start_background(root, port, host, interpreter, env):
     while time.monotonic() < deadline and service.poll() is None:
         try:
             with opener.open(f"http://{address}:{port}/api/health", timeout=0.5) as response:
-                healthy = json.load(response).get("status") == "ok"
+                health = json.load(response)
+                healthy = health.get("status") == "ok" and health.get("pid") == service.pid
             if healthy and service.poll() is None:
                 print(f"服务已启动（PID {service.pid}，{host}:{port}），日志：{log}")
                 return
@@ -313,5 +331,5 @@ if command == "start":
     os.execvpe(interpreter, web_args(interpreter, host, port), env)
 PY
     ;;
-  *) echo "用法：$0 build-cpu | build-gpu | build（GPU 别名） | start | daemon | status | stop | restart | collector-start | collector-status [组号] | collector-stop [组号] | collector-restart [组号]" >&2; exit 1 ;;
+  *) echo "用法：$0 build-cpu | build-gpu | build-window | window [workbench|detection] | build（GPU 别名） | start | daemon | status | stop | restart | collector-start | collector-status [组号] | collector-stop [组号] | collector-restart [组号]" >&2; exit 1 ;;
 esac

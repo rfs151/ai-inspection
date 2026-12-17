@@ -35,6 +35,10 @@ def service_router(root: Path, data: Path, read_group_status, metrics, list_inte
     web_action = None
     ctl = str(root / "ctl.sh")
     env = {**os.environ, "INSPECTION_DATA": str(data), "PYTHON": sys.executable}
+    public_port = os.getenv("INSPECTION_PUBLIC_PORT")
+
+    def request_port(request):
+        return int(public_port) if public_port else request.scope.get("server", ("", 8100))[1]
 
     def require_control_header(request):
         if request.headers.get("x-inspection-action") != "service":
@@ -68,7 +72,7 @@ def service_router(root: Path, data: Path, read_group_status, metrics, list_inte
                     "error": error if (proc or managed) and not snapshot else ""}
         with ThreadPoolExecutor(max_workers=12) as executor:
             collectors = list(executor.map(describe, listed_groups))
-        port = request.scope.get("server", ("", 8100))[1]
+        port = request_port(request)
         proc, args = process(port=port)
         return {"web": {"pid": os.getpid(), "port": port, "state": "running", **metrics.usage(os.getpid()),
                         "managed": bool(proc and int(proc.name) == os.getpid())}, "collectors": collectors,
@@ -159,7 +163,7 @@ def service_router(root: Path, data: Path, read_group_status, metrics, list_inte
     def control_web(action: Literal["restart", "stop"], request: Request):
         nonlocal web_action
         require_control_header(request)
-        port = request.scope.get("server", ("", 8100))[1]
+        port = request_port(request)
         proc, args = process(port=port)
         if proc is None or int(proc.name) != os.getpid():
             raise HTTPException(409, "当前 Web 未通过项目启动命令运行，页面无法控制该进程")

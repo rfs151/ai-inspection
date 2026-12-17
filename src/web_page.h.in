@@ -1,0 +1,6 @@
+#pragma once
+
+inline constexpr char inspection_html[] = R"inspection(@INSPECTION_HTML@)inspection";
+inline constexpr char detection_html[] = R"inspection(@DETECTION_HTML@)inspection";
+inline constexpr unsigned char workbench_logo[] = {@WORKBENCH_LOGO@};
+inline constexpr char ui_controls[] = R"inspection(@UI_CONTROLS@)inspection";

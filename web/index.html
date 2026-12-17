@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>相机缺陷检测</title>
 <script>
+document.documentElement.dataset.workspaceMode = 'release';
 try {
+  if (sessionStorage.getItem('inspection-workspace-mode') === 'debug') document.documentElement.dataset.workspaceMode = 'debug';
   if (localStorage.getItem('inspection-theme') === 'light') document.documentElement.dataset.theme = 'light';
   if (localStorage.getItem('inspection-sidebar-hidden') === 'true') document.documentElement.dataset.sidebarHidden = 'true';
 } catch {
@@ -49,7 +51,7 @@ try {
   --defect-damage: #ff8080;
   --defect-color-stain: #a6e8a7;
 }
-:root[data-theme="light"] {
+:root[data-theme="light"]:not([data-workspace-mode="release"]) {
   color-scheme: light;
   --text: #202c39;
   --page: #eef3f8;
@@ -101,6 +103,9 @@ html[data-sidebar-hidden="true"] .sidebar { display: none }
 .content { width: 100%; min-width: 0; padding: 10px 28px 24px }
 .page-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px }
 #sidebar-toggle { flex: none; padding: 3px 8px }
+.window-actions { position: fixed; z-index: 3; inset: 8px 18px auto auto; display: flex; gap: 6px }
+.window-actions button { min-height: 33px; min-width: 56px; padding: 4px 8px }
+.page-toolbar { padding-right: 130px }
 .page-toolbar #notice { flex: 1; min-width: 0; overflow-wrap: anywhere }
 .theme-switch { display: flex; flex: none; gap: 4px }
 .theme-switch button { width: 26px; height: 26px; padding: 0; font-size: 15px; line-height: 1 }
@@ -234,27 +239,147 @@ a { color: var(--link) }
 }
 .coverage-band { position: relative; height: 2em; margin: 6px 0; background: var(--coverage) }
 .coverage-band span { position: absolute; text-align: center; line-height: 2em; overflow: hidden; border: 1px solid #949dae; color: white }
-.camera-switch {
+.camera-switch, input[type="checkbox"] {
   position: relative; display: inline-block; flex: none; width: 44px; height: 24px;
   padding: 0; border-radius: 999px; background: #43515e; touch-action: pan-y;
 }
-.camera-switch::after {
+input[type="checkbox"] {
+  appearance: none; -webkit-appearance: none; vertical-align: middle;
+  border: 1px solid var(--control-border); margin: 0 5px 0 0; cursor: pointer;
+}
+input[type="checkbox"]:disabled { opacity: .55; cursor: default }
+:is(.camera-switch, input[type="checkbox"])::after {
   content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
   border-radius: 50%; background: #f2f6fa;
   transform: translateX(var(--switch-offset, 0px)); transition: transform .12s ease;
 }
-.camera-switch[aria-checked="true"] { background: #237b64 }
-.camera-switch[aria-checked="true"]::after { transform: translateX(var(--switch-offset, 20px)) }
-.camera-switch[data-dragging]::after { transition: none }
-.camera-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+:is(.camera-switch[aria-checked="true"], input[type="checkbox"]:checked) { background: #237b64 }
+:is(.camera-switch[aria-checked="true"], input[type="checkbox"]:checked)::after { transform: translateX(var(--switch-offset, 20px)) }
+:is(.camera-switch, input[type="checkbox"])[data-dragging]::after { transition: none }
+:is(.camera-switch, input[type="checkbox"]):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
 .result-thumbnail { display:inline-flex; flex-direction:column; vertical-align:top; align-items:center; }
 .result-thumbnail img { object-fit:contain; }
+.mode-switch { display: flex; gap: 8px; margin-bottom: 16px }
+.mode-switch [aria-pressed="true"] { background: var(--selected); border-color: var(--focus) }
+.release-menu-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 0 0 16px }
+.release-menu-options label { display: flex; align-items: center; gap: 8px; min-height: 36px }
+html[data-workspace-mode="release"] {
+  --page: #080e24; --surface: #17233d; --border: #344866; --control: #243857;
+  --selected: #38562d; --selected-border: #8ab85b; --selected-text: #fff;
+  --text: #eff4fb; --nav-text: #e4edf9; --muted: #b7c9e0; --focus: #a0d977;
+  --hover: #30476a; --link: #a8cffa; color-scheme: dark;
+}
+html[data-workspace-mode="release"] .shell { display: block }
+html[data-workspace-mode="release"] .sidebar {
+  display: flex; position: sticky; z-index: 2; align-items: center; flex-wrap: wrap; gap: 8px 22px;
+  min-height: 0; padding: 10px 150px 10px 22px; background: #101c35; border: 0; border-bottom: 1px solid #3f5738;
+}
+html[data-workspace-mode="release"] .sidebar h1 { margin: 0; padding: 0; font-size: 19px }
+.workbench-logo { display: none }
+html[data-workspace-mode="release"] .sidebar h1 { display: none }
+html[data-workspace-mode="release"] .workbench-logo { display: block; width: 145px; height: 44px; object-fit: contain; object-position: left center }
+html[data-workspace-mode="release"] .sidebar nav { display: flex; flex-wrap: wrap; gap: 5px }
+html[data-workspace-mode="release"] .sidebar nav a { min-height: 42px; padding: 8px 14px }
+html[data-workspace-mode="release"] .menu-icon { display: none }
+html[data-workspace-mode="release"] :is(#sidebar-toggle, .theme-switch, #mvs-workcell, .injection-options,
+  #camera-run-grid .mvs-detail, #mvs-group-actions, #mvs-capture-reference-samples, #mvs-clear-history) { display: none }
+html[data-workspace-mode="release"] .page-toolbar { min-height: 24px; margin-bottom: 10px; border-bottom: 3px solid #7eb846 }
+html[data-workspace-mode="release"] .content { padding-top: 8px }
+html[data-workspace-mode="release"] .panel > h2:first-child {
+  margin: -16px -16px 14px; padding: 10px 16px; background: #233754; border-radius: 7px 7px 0 0;
+}
+.release-live { display: grid; grid-template-columns: clamp(300px, 33vw, 445px) minmax(0, 1fr); gap: 14px; align-items: start }
+.release-live > .panel { min-width: 0 }
+.operator-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 10px 0 0 }
+.operator-summary > div { min-width: 0; padding: 10px; background: #111c32; border: 1px solid var(--border); border-radius: 5px }
+.operator-summary dt { color: var(--muted); font-size: 12px }
+.operator-summary dd { margin: 4px 0 0; font-size: 23px; font-weight: 700; font-variant-numeric: tabular-nums }
+.operator-summary .ok dd { color: #aade83 }
+.operator-summary .ng dd { color: #ff9b9b }
+#operator-bar { display: none }
+html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] .content { padding-bottom: 105px }
+html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #operator-bar {
+  display: flex; position: fixed; z-index: 2; inset: auto 0 0; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 7px 18px; padding: 9px 22px; border-top: 1px solid #344866; background: #101c35;
+}
+#operator-bar .row { margin: 0 }
+#operator-bar time { color: var(--text); font-weight: 700; font-size: 17px; white-space: nowrap; font-variant-numeric: tabular-nums }
+.operator-footer-status { display: grid; gap: 5px; flex: 1 1 240px; min-width: 0 }
+.operator-connections { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted) }
+.operator-connections span::before {
+  content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px;
+  border-radius: 50%; background: #8793a7;
+}
+.operator-connections span[data-state="online"]::before { background: #8ad052 }
+.operator-connections span[data-state="waiting"]::before { background: #f2bc60 }
+.operator-connections span[data-state="fault"]::before { background: #ff7582 }
+#operator-state[data-running="true"] { color: #aade83 }
+#operator-controls button { min-height: 42px; font-weight: 650 }
+#operator-controls #release-start:enabled { background: #406923; border-color: #8ab85b; color: #fff }
+#operator-controls #release-stop:enabled { background: #8d2938; border-color: #d87988; color: #fff }
+.operator-analysis { display: grid; gap: 10px; margin-top: 14px; --chart-ok: #74ba48; --chart-ng: #f26979; --chart-incomplete: #a5abc4 }
+.operator-analysis h3 { margin: 0; padding: 8px 10px; background: #243754; font-size: 14px }
+.operator-analysis-panel { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 5px; background: #111c32 }
+.analysis-window { justify-content: space-between; margin: 0 }
+.analysis-window label { display: flex; align-items: center; gap: 8px }
+.analysis-pie-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; padding: 10px }
+.analysis-pie {
+  width: 76px; height: 76px; border-radius: 50%;
+  background: conic-gradient(var(--chart-ok) 0 var(--pie-ok,0%), var(--chart-ng) var(--pie-ok,0%) var(--pie-complete,0%),
+                              var(--chart-incomplete) var(--pie-complete,0%) 100%);
+}
+.analysis-pie[data-empty="true"] { background: #314365 }
+.analysis-legend { display: grid; gap: 3px; font-size: 13px }
+.analysis-legend span::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px; background: var(--legend) }
+.analysis-legend .ok { --legend: var(--chart-ok) }
+.analysis-legend .ng { --legend: var(--chart-ng) }
+.analysis-legend .incomplete { --legend: var(--chart-incomplete) }
+.analysis-bar-layout { display: grid; grid-template-columns: auto 1fr; gap: 3px 7px; padding: 10px }
+.analysis-bar-scale { display: flex; flex-direction: column; justify-content: space-between; text-align: right; color: var(--muted); font-size: 12px }
+.analysis-bars { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(1px, 1fr); gap: 2px;
+  height: 76px; border-bottom: 1px solid var(--border); background: linear-gradient(to top, transparent 49%, var(--border) 50%, transparent 51%) }
+.analysis-bar { display: flex; flex-direction: column-reverse; min-width: 0 }
+.analysis-bar > span { display: block; flex-shrink: 0 }
+.analysis-bar .ok { background: var(--chart-ok) }
+.analysis-bar .ng { background: var(--chart-ng) }
+.analysis-bar .incomplete { background: var(--chart-incomplete) }
+.analysis-times { grid-column: 2; display: flex; justify-content: space-between; color: var(--muted); font-size: 12px }
+.analysis-table { font-size: 13px; font-variant-numeric: tabular-nums }
+.analysis-table :is(td,th) { padding: 5px 7px }
+.analysis-table tfoot th, .analysis-table tfoot td { font-weight: 700 }
+.ng-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px }
+.ng-card { display: grid; gap: 6px; min-width: 0; width: 100%; text-align: left; padding: 7px }
+.ng-card :is(img,.ng-missing) { display: grid; place-items: center; width: 100%; height: 116px; object-fit: contain; background: #0a1020; border-radius: 3px }
+.ng-card small { color: var(--muted); overflow-wrap: anywhere }
+#release-ng-dialog { width: min(980px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 16px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px }
+#release-ng-dialog > .row:first-child { justify-content: space-between }
+.ng-detail-frame { display: grid; place-items: center; min-height: 100px; background: #080d16; border-radius: 4px }
+.ng-image-wrap { position: relative; max-width: 100% }
+.ng-image-wrap img { display: block; max-width: 100%; max-height: min(55dvh, 560px); height: auto; width: auto }
+.ng-box-layer { position: absolute; inset: 0; pointer-events: none }
+.ng-defect-box { position: absolute; border: 2px solid #ff4545; box-shadow: 0 0 0 1px #16070a }
+.ng-defect-box.highlight { border-color: #ffdb64; border-width: 3px }
+.ng-roi-row { display: flex; gap: 8px; overflow-x: auto; padding: 6px 2px }
+.ng-roi { flex: 0 0 118px; min-width: 0; padding: 4px; text-align: center }
+.ng-roi img { display: block; width: 100%; height: 66px; object-fit: contain; background: #080d16 }
+.ng-roi[aria-pressed="true"] { border-color: #ffdb64 }
+@media (max-width: 720px) { .release-live { grid-template-columns: 1fr } }
+@media (max-width: 520px) {
+  html[data-workspace-mode="release"] .sidebar { padding-right: 12px; padding-top: 43px }
+  html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] .content { padding-bottom: 140px }
+}
 </style>
 </head>
 <body>
 <div class="shell">
+<div class="window-actions" aria-label="窗口操作">
+  <button type="button" data-window-fullscreen hidden>全屏</button>
+  <button type="button" data-window-close hidden>关闭</button>
+</div>
 <aside class="sidebar" id="sidebar">
   <h1>相机缺陷检测</h1>
+  <img class="workbench-logo" src="/workbench-logo.png" alt="SHIBO 图像工作台">
   <nav id="main-nav" aria-label="主菜单">
     <a href="#camera-run-page" aria-current="page"><span class="menu-icon" aria-hidden="true">◉</span>采集检测</a>
     <a href="#cameras-page"><span class="menu-icon" aria-hidden="true">📷︎</span>设备配置</a>
@@ -264,8 +389,11 @@ a { color: var(--link) }
     <a href="#recipe-page"><span class="menu-icon" aria-hidden="true">⚙︎</span>缺陷检测配置</a>
     <a href="#detection-trial-page"><span class="menu-icon" aria-hidden="true">🔍︎</span>单图试检</a>
     <a href="#results-page"><span class="menu-icon" aria-hidden="true">☷</span>检测结果</a>
+    <a href="#operation-logs-page"><span class="menu-icon" aria-hidden="true">▤</span>运行记录</a>
     <a href="#service-management-page"><span class="menu-icon" aria-hidden="true">▤</span>服务管理</a>
+    <a href="#plc-page"><span class="menu-icon" aria-hidden="true">⇆</span>PLC 剔除</a>
     <a href="#data-migration-page"><span class="menu-icon" aria-hidden="true">⇄</span>数据迁移</a>
+    <a href="#system-management-page"><span class="menu-icon" aria-hidden="true">⚙</span>系统管理</a>
   </nav>
 </aside>
 <main class="content">
@@ -398,7 +526,6 @@ a { color: var(--link) }
 <section class="panel" id="camera-run-page" aria-labelledby="camera-run-title" data-page-loading hidden>
   <h2 id="camera-run-title" tabindex="-1">采集检测</h2>
   <div class="row">
-    <label>采集布局<select id="layout-selection" disabled></select></label>
     <span id="mvs-layout-name"></span>
   </div>
   <p id="mvs-layout-unavailable" hidden></p>
@@ -412,7 +539,7 @@ a { color: var(--link) }
   </form>
   <p id="mvs-derived-line-speed" hidden></p>
   <p id="mvs-settings-status"></p>
-  <div class="row">
+  <div class="row" id="mvs-main-controls">
     <button id="mvs-start-all" type="button" disabled>启动全部组</button>
     <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
     <label><input id="mvs-save-ok-original" type="checkbox">保存 OK 和 NG 帧原图（未勾选时仅保存 NG，下次启动生效）</label>
@@ -479,6 +606,59 @@ a { color: var(--link) }
   </div>
   <canvas id="mvs-map" width="720" height="170" style="display:block;width:100%;height:170px" role="img" aria-label="MVS 缺陷位置图，横轴为估算卷长，纵轴为幅宽。"></canvas>
   <div class="scroll"><table><thead><tr><th>相机 / 帧</th><th>判定</th><th>检测计时</th><th>原图</th><th>缺陷与证据</th></tr></thead><tbody id="mvs-results"></tbody></table></div>
+</section>
+<section class="release-live" id="release-camera-run-page" aria-label="采集检测" hidden>
+  <section class="panel" aria-labelledby="operator-summary-title">
+    <h2 id="operator-summary-title" tabindex="-1">采集检测</h2>
+    <p id="operator-layout">正在读取布局</p>
+    <h3>本卷检测统计</h3>
+    <dl class="operator-summary">
+      <div class="ok"><dt>OK</dt><dd id="operator-ok">—</dd></div>
+      <div class="ng"><dt>NG</dt><dd id="operator-ng">—</dd></div>
+      <div><dt>未完成</dt><dd id="operator-incomplete">—</dd></div>
+      <div><dt>采集中相机</dt><dd id="operator-camera-count">—</dd></div>
+    </dl>
+    <p id="operator-status-detail" role="status"></p>
+    <div class="operator-analysis" aria-label="时段检测分析">
+      <div class="row analysis-window">
+        <strong>最近检测分析</strong>
+        <label>统计周期<select id="analysis-minutes"><option value="1">1 分钟</option><option value="5">5 分钟</option><option value="10">10 分钟</option></select></label>
+      </div>
+      <div class="operator-analysis-panel">
+        <h3>检测判定占比</h3>
+        <div class="analysis-pie-wrap">
+          <div class="analysis-pie" id="analysis-pie" role="img" data-empty="true" aria-label="暂无检测数据"></div>
+          <div class="analysis-legend">
+            <span class="ok" id="analysis-pie-ok">OK —</span>
+            <span class="ng" id="analysis-pie-ng">NG —</span>
+            <span class="incomplete" id="analysis-pie-incomplete">未完成 —</span>
+          </div>
+        </div>
+      </div>
+      <div class="operator-analysis-panel">
+        <h3>判定柱状图（每 10 秒）</h3>
+        <div class="analysis-bar-layout">
+          <div class="analysis-bar-scale"><span id="analysis-bar-max">—</span><span>0</span></div>
+          <div class="analysis-bars" id="analysis-bars" role="img" aria-label="暂无检测数据"></div>
+          <div class="analysis-times"><span id="analysis-time-start"></span><span id="analysis-time-end"></span></div>
+        </div>
+      </div>
+      <div class="operator-analysis-panel">
+        <h3>按相机汇总</h3>
+        <div class="scroll"><table class="analysis-table">
+          <thead><tr><th>相机</th><th>OK</th><th>NG</th><th>未完成</th><th>NG 率</th></tr></thead>
+          <tbody id="analysis-cameras"></tbody>
+          <tfoot id="analysis-total"></tfoot>
+        </table></div>
+      </div>
+      <p id="analysis-status" role="status"></p>
+    </div>
+  </section>
+  <section class="panel" aria-labelledby="operator-ng-title">
+    <h2 id="operator-ng-title">最近 NG 图</h2>
+    <p id="operator-ng-status" role="status">正在读取检测记录…</p>
+    <div class="ng-gallery" id="operator-ng-gallery"></div>
+  </section>
 </section>
 <section class="panel" id="service-management-page" aria-labelledby="service-management-title" data-page-loading hidden>
   <h2 id="service-management-title" tabindex="-1">服务管理</h2>
@@ -807,8 +987,135 @@ a { color: var(--link) }
   <p>按已完成检测并输出结果的帧计算。搭接帧覆盖的区间不会列作缺口。统计窗口取当前卷最近 3000 条记录。</p>
   <div class="scroll"><table><thead><tr><th>相机</th><th>起点（mm）</th><th>终点（mm）</th></tr></thead><tbody id="demo-gaps"></tbody></table></div>
 </section>
+<section class="panel" id="plc-page" aria-labelledby="plc-title" hidden>
+  <h2 id="plc-title" tabindex="-1">PLC 剔除</h2>
+  <div class="row">
+    <label><input type="checkbox" id="plc-automatic" disabled> 按帧写入剔除结果（NG = 0，OK = 1）</label>
+    <span id="plc-output-state" role="status"></span>
+  </div>
+  <div class="row"><h3>PLC 连接</h3><button id="plc-new-connection" type="button" disabled>新增连接</button></div>
+  <p id="plc-connection-empty">暂无 PLC 连接</p>
+  <div class="scroll"><table id="plc-connections-table" hidden>
+    <thead><tr><th>连接名称</th><th>协议</th><th>地址</th><th>点位组</th><th>状态</th><th>操作</th></tr></thead>
+    <tbody id="plc-connections"></tbody>
+  </table></div>
+  <div class="row"><h3>PLC 点位组</h3><button id="plc-new-group" type="button" disabled>新增点位组</button></div>
+  <p id="plc-group-empty">暂无点位组</p>
+  <div class="scroll"><table id="plc-groups-table" hidden>
+    <thead><tr><th>点位组名称</th><th>协议</th><th>点位数</th><th>操作</th></tr></thead>
+    <tbody id="plc-groups"></tbody>
+  </table></div>
+  <div class="row"><button id="plc-reload" type="button">刷新</button><span id="plc-status" role="status"></span></div>
+  <dialog id="plc-connection-dialog" aria-labelledby="plc-connection-title">
+    <h3 id="plc-connection-title">PLC 连接</h3>
+    <form id="plc-connection-form">
+      <div class="grid">
+        <label>连接名称<input name="name" required maxlength="60"></label>
+        <label>协议<select name="protocol"><option value="modbus-tcp">Modbus TCP</option><option value="modbus-rtu">Modbus RTU</option><option value="s7">西门子 S7</option></select></label>
+        <label data-plc-protocol="modbus-tcp s7">主机<input name="host" required maxlength="253"></label>
+        <label data-plc-protocol="modbus-tcp s7">端口<input name="port" type="number" min="1" max="65535" required></label>
+        <label data-plc-protocol="modbus-rtu">串口设备<input name="serial_port" required placeholder="/dev/ttyUSB0"></label>
+        <label data-plc-protocol="modbus-rtu">波特率<input name="baud" type="number" min="1200" max="115200" required></label>
+        <label data-plc-protocol="modbus-rtu">校验位<select name="parity"><option>N</option><option>E</option><option>O</option></select></label>
+        <label data-plc-protocol="modbus-rtu">停止位<select name="stop_bits"><option>1</option><option>2</option></select></label>
+        <label data-plc-protocol="modbus-tcp modbus-rtu">站号<input name="unit" type="number" min="0" max="255" required></label>
+        <label data-plc-protocol="s7">机架<input name="rack" type="number" min="0" max="7" required></label>
+        <label data-plc-protocol="s7">槽号<input name="slot" type="number" min="0" max="31" required></label>
+        <label>超时（ms）<input name="timeout_ms" type="number" min="100" max="5000" required></label>
+        <label>关联点位组<select name="point_group"></select></label>
+      </div>
+      <p id="plc-connection-message" role="status"></p>
+      <div class="row"><button type="submit">保存</button><button type="button" id="plc-connection-cancel">取消</button></div>
+    </form>
+  </dialog>
+  <dialog id="plc-group-dialog" aria-labelledby="plc-group-title">
+    <h3 id="plc-group-title">PLC 点位组</h3>
+    <form id="plc-group-form">
+      <div class="grid">
+        <label>点位组名称<input name="name" required maxlength="60"></label>
+        <label>协议<select name="family"><option value="modbus">Modbus</option><option value="s7">西门子 S7</option></select></label>
+      </div>
+      <div id="plc-point-fields"></div>
+      <button id="plc-add-point" type="button">新增点位</button>
+      <p id="plc-group-message" role="status"></p>
+      <div class="row"><button type="submit">保存</button><button type="button" id="plc-group-cancel">取消</button></div>
+    </form>
+  </dialog>
+  <dialog id="plc-test-dialog" aria-labelledby="plc-test-title">
+    <h3 id="plc-test-title">读取点位</h3>
+    <label>点位<select id="plc-test-point"></select></label>
+    <p id="plc-test-message" role="status"></p>
+    <div class="row"><button type="button" id="plc-read-point">读取</button><form method="dialog"><button>关闭</button></form></div>
+  </dialog>
+</section>
+<section class="panel" id="system-management-page" aria-labelledby="system-management-title" hidden>
+  <h2 id="system-management-title" tabindex="-1">系统管理</h2>
+  <div class="mode-switch" role="group" aria-label="工作台模式">
+    <button type="button" id="workspace-release">发布模式</button>
+    <button type="button" id="workspace-debug">调试模式</button>
+  </div>
+  <form id="release-settings">
+    <fieldset class="release-menu-options" id="release-menu-options" disabled>
+      <legend>发布模式可见菜单</legend>
+    </fieldset>
+    <div class="row">
+      <button type="submit" id="release-menu-save" disabled>保存菜单设置</button>
+      <button type="button" id="release-menu-retry" hidden>重试读取</button>
+      <span id="release-menu-status" role="status"></span>
+    </div>
+  </form>
+</section>
+<section class="panel" id="operation-logs-page" aria-labelledby="operation-logs-title" hidden>
+  <h2 id="operation-logs-title" tabindex="-1">运行记录</h2>
+  <div class="row">
+    <label>类别<select id="operation-log-category">
+      <option value="">全部类别</option><option value="system">系统启停</option><option value="detection">检测运行</option>
+      <option value="alarm">告警</option><option value="plc">PLC</option><option value="config">配置修改</option>
+    </select></label>
+    <label>级别<select id="operation-log-level">
+      <option value="">全部级别</option><option value="info">信息</option><option value="warning">警告</option><option value="error">错误</option>
+    </select></label>
+    <button id="operation-log-refresh" type="button">刷新</button>
+  </div>
+  <p id="operation-log-status" role="status"></p>
+  <div class="scroll"><table>
+    <thead><tr><th scope="col">时间</th><th scope="col">类别</th><th scope="col">级别</th><th scope="col">来源</th><th scope="col">内容</th></tr></thead>
+    <tbody id="operation-log-rows"></tbody>
+  </table></div>
+  <div class="row">
+    <button id="operation-log-previous" type="button" disabled>上一页</button>
+    <span id="operation-log-page"></span>
+    <button id="operation-log-next" type="button" disabled>下一页</button>
+  </div>
+</section>
 </main>
+<footer id="operator-bar" aria-label="采集操作">
+  <div class="operator-footer-status">
+    <strong id="operator-state" role="status">正在读取采集状态</strong>
+    <div class="operator-connections">
+      <span id="operator-camera-status">相机状态待查询</span>
+      <span id="operator-plc-status">PLC 状态待查询</span>
+    </div>
+  </div>
+  <time id="operator-clock"></time>
+  <div id="operator-controls" class="row">
+    <button id="release-start" type="button" disabled>启动全部组</button>
+    <button id="release-stop" type="button" disabled>停止全部组</button>
+  </div>
+</footer>
 </div>
+<dialog id="release-ng-dialog" aria-labelledby="release-ng-title">
+  <div class="row"><h2 id="release-ng-title">NG 详情</h2><form method="dialog"><button autofocus>关闭</button></form></div>
+  <div class="ng-detail-frame">
+    <p id="release-ng-frame-status" role="status"></p>
+    <div class="ng-image-wrap" id="release-ng-image-wrap" hidden>
+      <img id="release-ng-frame" alt="NG 整帧检测图">
+      <div class="ng-box-layer" id="release-ng-boxes" aria-hidden="true"></div>
+    </div>
+  </div>
+  <h3>缺陷 ROI</h3>
+  <div class="ng-roi-row" id="release-ng-rois"></div>
+</dialog>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
   <h2 id="confirm-title"></h2>
   <p id="confirm-message"></p>
@@ -911,8 +1218,28 @@ const lossLabels = {frame_gaps:'SDK 帧号缺口', incomplete:'残帧', convert_
 let refreshVersion = 0;
 let renderedCameraVersion = 0;
 const menu = [...byId('main-nav').querySelectorAll('a')];
+const systemPage = 'system-management-page';
+const defaultReleaseMenus = ['camera-run-page', 'results-page', 'operation-logs-page'];
+let releaseMenus = new Set(defaultReleaseMenus);
+let workspaceSettingsLoaded = false;
+
+function syncWorkspace() {
+  const release = document.documentElement.dataset.workspaceMode === 'release';
+  byId('workspace-release').setAttribute('aria-pressed', String(release));
+  byId('workspace-debug').setAttribute('aria-pressed', String(!release));
+  for (const link of menu) {
+    const page = link.hash.slice(1);
+    link.hidden = release && page !== systemPage && !releaseMenus.has(page);
+  }
+  const emptyLink = byId('camera-run-empty').querySelector('a');
+  emptyLink.href = release && !releaseMenus.has('cameras-page') ? '#' + systemPage : '#cameras-page';
+  emptyLink.textContent = emptyLink.hash === '#' + systemPage ? '系统管理切换调试模式后到设备配置' : '设备配置';
+}
 
 function menuPanel(link) {
+  if (link.hash === '#camera-run-page' && document.documentElement.dataset.workspaceMode === 'release') {
+    return byId('release-camera-run-page');
+  }
   return byId(link.hash === '#production-demo-page' ? 'demo-page' : link.hash.slice(1));
 }
 
@@ -939,8 +1266,13 @@ function reportPageLoadError(id, error) {
 }
 
 function showPage(focus = false) {
-  const selected = menu.find(link => link.hash === location.hash) ?? menu[0];
+  const requested = menu.find(link => link.hash === location.hash);
+  const selected = requested && !requested.hidden ? requested : menu.find(link => !link.hidden);
+  if (workspaceSettingsLoaded && requested?.hidden) history.replaceState(history.state, '', selected.hash);
   const panel = menuPanel(selected);
+  document.documentElement.dataset.workspacePage = selected.hash.slice(1);
+  byId('camera-run-page').hidden = panel.id !== 'camera-run-page';
+  byId('release-camera-run-page').hidden = panel.id !== 'release-camera-run-page';
   for (const link of menu) {
     const active = link === selected;
     const section = menuPanel(link);
@@ -961,6 +1293,7 @@ function navigate(page) {
 }
 window.addEventListener('hashchange', () => showPage(true));
 byId('page-loading-retry').addEventListener('click', () => location.reload());
+syncWorkspace();
 showPage();
 
 async function api(path, options) {
@@ -1869,25 +2202,29 @@ function cameraEnableSwitch(target, camera) {
       toggle.disabled = false;
     }
   }
+  bindDragSwitch(toggle, camera.enabled, change, dragging => { draggingCameraSwitch = dragging; });
+}
+
+function bindDragSwitch(toggle, enabled, change, onDrag = () => {}) {
   let startX, skipClick = false;
   toggle.addEventListener('pointerdown', event => {
     if (!event.isPrimary || event.button !== 0) return;
     skipClick = false;
     startX = event.clientX;
-    draggingCameraSwitch = true;
+    onDrag(true);
     toggle.dataset.dragging = '';
     toggle.setPointerCapture(event.pointerId);
   });
   toggle.addEventListener('pointermove', event => {
     if (startX == null) return;
-    const offset = (camera.enabled ? 20 : 0) + event.clientX - startX;
+    const offset = (enabled ? 20 : 0) + event.clientX - startX;
     toggle.style.setProperty('--switch-offset', Math.max(0, Math.min(20, offset)) + 'px');
   });
   toggle.addEventListener('pointerup', event => {
     if (startX == null) return;
     const distance = event.clientX - startX;
     startX = null;
-    draggingCameraSwitch = false;
+    onDrag(false);
     if (Math.abs(distance) >= 8) {
       skipClick = true;
       change(distance > 0);
@@ -1897,14 +2234,14 @@ function cameraEnableSwitch(target, camera) {
     delete toggle.dataset.dragging;
     toggle.style.removeProperty('--switch-offset');
     startX = null;
-    draggingCameraSwitch = false;
+    onDrag(false);
   });
   toggle.addEventListener('click', event => {
     if (skipClick && event.detail > 0) {
       skipClick = false;
       return;
     }
-    change(!camera.enabled);
+    change(!enabled);
   });
 }
 
@@ -3497,32 +3834,8 @@ window.addEventListener('hashchange', openDemo);
 openDemo();
 setInterval(() => { if (!document.hidden) refreshDemo().catch(error => notice(error.message)); }, 2000);
 const mvsForm = byId('mvs-workcell');
-const layoutSelection = byId('layout-selection');
-let mvsLayoutsLoaded = false;
 let mvsLayoutApplying = false;
 let mvsActive = true;
-let selectedMvsLayoutId = '';
-
-function updateLayoutSelectionControls() {
-  layoutSelection.disabled = !mvsLayoutsLoaded || mvsLayoutApplying || !layoutSelection.options.length;
-  layoutSelection.title = mvsActive ? '切换布局前会提示确认停止当前采集' : '';
-}
-
-async function refreshMvsLayouts() {
-  mvsLayoutsLoaded = false;
-  updateLayoutSelectionControls();
-  if (byId('camera-run-page').hidden) return;
-  const {layouts} = await api('/api/camera-layouts');
-  if (byId('camera-run-page').hidden) return;
-  layoutSelection.replaceChildren(...layouts.map(layout =>
-    new Option(layout.name + (layout.cameras.includes(null) ? '（未配齐）' : ''), layout.id)));
-  if (!mvsLayoutApplying) selectedMvsLayoutId = layouts.find(layout => layout.selected)?.id ?? '';
-  layoutSelection.value = selectedMvsLayoutId;
-  mvsLayoutsLoaded = true;
-  updateLayoutSelectionControls();
-  if (mvsRenderedVersion) finishPageLoad('camera-run-page');
-}
-
 let loadedMvsSettings = false;
 let savedMvsSpeed = null;
 let savingMvsSettings = false;
@@ -4024,8 +4337,6 @@ async function refreshMvsCell() {
   if (length !== mvsMapLength.value || version <= mvsRenderedVersion || byId('camera-run-page').hidden) return;
   mvsRenderedVersion = version;
   mvsActive = status.active;
-  if (!mvsLayoutApplying) layoutSelection.value = selectedMvsLayoutId = status.layout?.id ?? '';
-  updateLayoutSelectionControls();
   if (!loadedMvsSettings) {
     mvsForm.elements.speed_m_min.value = status.settings.speed_m_min;
     savedMvsSpeed = readMvsSpeed();
@@ -4041,7 +4352,7 @@ async function refreshMvsCell() {
   byId('mvs-settings-status').textContent = '';
   renderMvsCameras(status.cameras, status.layout, status.unavailable, status.collector_groups);
   renderMvsResults(status);
-  if (mvsLayoutsLoaded) finishPageLoad('camera-run-page');
+  finishPageLoad('camera-run-page');
   const sampleStatus = await api('/api/reference-sample-captures');
   byId('mvs-reference-capture-progress').textContent = sampleStatus.captures
     .filter(capture => capture.saved < capture.limit)
@@ -4596,45 +4907,6 @@ async function pollMvsCell() {
 window.addEventListener('hashchange', pollMvsCell);
 pollMvsCell();
 setInterval(() => { if (!document.hidden) pollMvsCell(); }, 2000);
-on('layout-selection', 'change', async () => {
-  const requestedLayoutId = layoutSelection.value;
-  if (layoutSelection.disabled || mvsPendingAction || !requestedLayoutId || requestedLayoutId === selectedMvsLayoutId) {
-    layoutSelection.value = selectedMvsLayoutId;
-    return;
-  }
-  mvsLayoutApplying = true;
-  ++mvsActionVersion;
-  updateLayoutSelectionControls();
-  updateMvsActionLabels();
-  try {
-    const path = '/api/camera-layout-selection';
-    const request = {layout_id: requestedLayoutId};
-    let result = await api(path, json('PUT', request));
-    if (result.confirmation_required) {
-      if (!await confirmAction('切换采集布局',
-        '将停止当前采集和采集组进程，然后启动目标布局「' + result.layout.name + '」的采集组进程。相机检测需手动启动。确定切换？')) return;
-      notice('正在停止当前采集并启动目标布局的采集组进程…');
-      result = await api(path, json('PUT', {...request, switch_from: result.current_layout_id}));
-      notice('目标布局的采集组进程已启动，可手动启动检测。');
-    }
-    selectedMvsLayoutId = result.layout?.id ?? '';
-  } finally {
-    layoutSelection.value = selectedMvsLayoutId;
-    mvsLayoutApplying = false;
-    updateLayoutSelectionControls();
-    updateMvsActionLabels();
-    refreshMvsLayouts().then(refreshMvsCell).catch(() => {});
-  }
-});
-function openMvsLayouts() {
-  refreshMvsLayouts().catch(error => {
-    reportPageLoadError('camera-run-page', error);
-    notice(error.message);
-  });
-}
-window.addEventListener('hashchange', openMvsLayouts);
-openMvsLayouts();
-
 const layoutForm = byId('layout-form');
 const layoutDialog = byId('layout-dialog');
 let layoutId = '';
@@ -4797,7 +5069,19 @@ function renderLayoutList() {
     cell(row, layout.rows.length);
     cell(row, bound + ' / ' + layout.cameras.length);
     cell(row, layout.web_width_mm + ' mm');
-    cell(row, layout.selected ? '当前采集布局' : bound < layout.cameras.length ? '未配齐' : '已配齐');
+    const state = cell(row, '');
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'camera-switch';
+    toggle.dataset.layoutAction = 'select';
+    toggle.dataset.layoutId = layout.id;
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', '启用布局 ' + layout.name);
+    toggle.setAttribute('aria-checked', String(layout.selected));
+    state.append(toggle, ' ', layout.selected ? '已启用' : bound < layout.cameras.length ? '未配齐' : '未启用');
+    bindDragSwitch(toggle, layout.selected, enabled => {
+      changeActiveLayout(layout, enabled).catch(error => notice(error.message));
+    });
     const actions = cell(row, '');
     const controls = document.createElement('div');
     controls.className = 'row';
@@ -4813,6 +5097,40 @@ function renderLayoutList() {
     actions.append(controls);
   }
   updateLayoutEditorControls();
+}
+
+async function changeActiveLayout(layout, enabled) {
+  if (enabled === layout.selected || layoutBusy || mvsPendingAction || mvsLayoutApplying) return;
+  const previous = savedLayouts.find(item => item.selected);
+  const previousId = previous?.id ?? '';
+  const message = enabled
+    ? '启用「' + layout.name + '」？' + (previous ? '将停用「' + previous.name + '」。' : '') +
+      '运行中的采集会停止。目标布局已完成采集组部署时将启动组进程，检测需手动启动。'
+    : '停用「' + layout.name + '」？运行中的采集和采集组进程将停止。';
+  if (!await confirmAction(enabled ? '启用采集布局' : '停用采集布局', message, enabled ? '确认启用' : '确认停用')) return;
+  if (layoutBusy || mvsPendingAction || mvsLayoutApplying) return;
+  layoutBusy = mvsLayoutApplying = true;
+  ++mvsActionVersion;
+  updateLayoutEditorControls();
+  updateMvsActionLabels();
+  const path = '/api/camera-layout-selection';
+  const body = {layout_id: enabled ? layout.id : null, expected_layout_id: previousId};
+  try {
+    let result = await api(path, json('PUT', body));
+    if (result.confirmation_required) {
+      notice(enabled ? '正在切换采集布局…' : '正在停用采集布局…');
+      result = await api(path, json('PUT', {...body, switch_from: result.current_layout_id}));
+    }
+    for (const item of savedLayouts) item.selected = item.id === result.layout?.id;
+    renderLayoutList();
+    notice(result.layout ? '已启用布局「' + result.layout.name + '」' : '当前没有启用的布局');
+  } finally {
+    layoutBusy = mvsLayoutApplying = false;
+    updateLayoutEditorControls();
+    updateMvsActionLabels();
+    refreshLayouts().catch(error => notice(error.message));
+    if (!byId('camera-run-page').hidden) pollMvsCell();
+  }
 }
 
 async function refreshLayouts() {
@@ -4889,7 +5207,7 @@ on('layout-form', 'submit', async () => {
     }
     savedLayouts = [...savedLayouts.filter(layout => layout.id !== saved.id), saved];
     closeLayoutEditor();
-    if (!byId('camera-run-page').hidden) await Promise.all([refreshMvsLayouts(), refreshMvsCell()]);
+    if (!byId('camera-run-page').hidden) await refreshMvsCell();
     notice('布局已保存');
   } catch (error) {
     if (!layoutDialog.open) throw error;
@@ -4911,7 +5229,7 @@ async function removeLayout(layout) {
     savedLayouts = savedLayouts.filter(item => item.id !== layout.id);
     if (layoutId === layout.id) closeLayoutEditor();
     else renderLayoutList();
-    if (!byId('camera-run-page').hidden) await Promise.all([refreshMvsLayouts(), refreshMvsCell()]);
+    if (!byId('camera-run-page').hidden) await refreshMvsCell();
     notice('布局已删除');
   } finally {
     layoutBusy = false;
@@ -4926,6 +5244,783 @@ function openCameraLayouts() {
 }
 window.addEventListener('hashchange', openCameraLayouts);
 openCameraLayouts();
+
+const operatorPage = byId('release-camera-run-page');
+const operatorGallery = byId('operator-ng-gallery');
+const operatorDialog = byId('release-ng-dialog');
+const operatorFrame = byId('release-ng-frame');
+const operatorBoxes = byId('release-ng-boxes');
+const operatorDate = new Intl.DateTimeFormat('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'});
+let operatorSnapshot;
+let operatorPolling = false;
+let operatorAction = '';
+let operatorGalleryKey;
+const analysisMinutes = byId('analysis-minutes');
+const analysisClock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false});
+const analysisNumber = new Intl.NumberFormat('zh-CN');
+const analysisPercent = new Intl.NumberFormat('zh-CN', {style:'percent', maximumFractionDigits:2});
+const analysisKinds = [['OK','ok'], ['NG','ng'], ['INCOMPLETE','incomplete']];
+
+function renderOperatorAnalysis(analysis) {
+  const counts = analysis.counts;
+  const total = counts.OK + counts.NG + counts.INCOMPLETE;
+  const pie = byId('analysis-pie');
+  pie.dataset.empty = String(total === 0);
+  pie.style.setProperty('--pie-ok', (total ? 100 * counts.OK / total : 0) + '%');
+  pie.style.setProperty('--pie-complete', (total ? 100 * (counts.OK + counts.NG) / total : 0) + '%');
+  const labels = [['OK','ok','OK'], ['NG','ng','NG'], ['INCOMPLETE','incomplete','未完成']];
+  const summary = labels.map(([verdict, id, name]) => {
+    const value = name + ' ' + analysisNumber.format(counts[verdict]);
+    byId('analysis-pie-' + id).textContent = value;
+    return value;
+  }).join('，');
+  pie.setAttribute('aria-label', total ? summary : '暂无检测数据');
+  const peak = Math.max(0, ...analysis.buckets.map(bucket => bucket.OK + bucket.NG + bucket.INCOMPLETE));
+  byId('analysis-bar-max').textContent = analysisNumber.format(peak);
+  const first = analysis.buckets[0], last = analysis.buckets.at(-1);
+  byId('analysis-time-start').textContent = first ? analysisClock.format(first.start * 1000) : '';
+  byId('analysis-time-end').textContent = last ? analysisClock.format((last.start + 10) * 1000) : '';
+  const bars = byId('analysis-bars');
+  bars.setAttribute('aria-label', peak ? '每十秒检测帧数，最高 ' + peak + ' 帧' : '暂无检测数据');
+  bars.replaceChildren(...analysis.buckets.map(bucket => {
+    const bar = document.createElement('div');
+    bar.className = 'analysis-bar';
+    bar.title = analysisClock.format(bucket.start * 1000) + ' · OK ' + bucket.OK +
+      ' · NG ' + bucket.NG + ' · 未完成 ' + bucket.INCOMPLETE;
+    for (const [verdict, style] of analysisKinds) {
+      if (!bucket[verdict] || !peak) continue;
+      const part = document.createElement('span');
+      part.className = style;
+      part.style.height = (100 * bucket[verdict] / peak) + '%';
+      bar.append(part);
+    }
+    return bar;
+  }));
+  function tableRow(name, values) {
+    const row = document.createElement('tr');
+    const title = document.createElement('th');
+    title.scope = 'row';
+    title.textContent = name;
+    row.append(title);
+    for (const [verdict] of analysisKinds) cell(row, analysisNumber.format(values[verdict]));
+    const completed = values.OK + values.NG;
+    cell(row, completed ? analysisPercent.format(values.NG / completed) : '—');
+    return row;
+  }
+  const cameras = [...analysis.cameras].sort((a, b) => (a.number ?? Infinity) - (b.number ?? Infinity) ||
+    a.name.localeCompare(b.name));
+  byId('analysis-cameras').replaceChildren(...cameras.map(camera =>
+    tableRow((camera.number ? '#' + camera.number + ' · ' : '') + camera.name, camera)));
+  byId('analysis-total').replaceChildren(tableRow('合计', counts));
+  byId('analysis-status').textContent = total ? '' : '该时段没有采集记录。';
+}
+
+function renderOperatorConnections(snapshot) {
+  const cameraLabel = byId('operator-camera-status');
+  const plcLabel = byId('operator-plc-status');
+  if (!snapshot) {
+    cameraLabel.textContent = '相机状态不可用';
+    plcLabel.textContent = 'PLC 状态不可用';
+    cameraLabel.dataset.state = plcLabel.dataset.state = 'fault';
+    return;
+  }
+  const enabled = snapshot.cameras.filter(camera => camera.enabled);
+  const connected = enabled.filter(camera => camera.online && ['capturing','waiting_trigger','assembling'].includes(camera.state));
+  const fault = enabled.some(camera => !camera.online || camera.state === 'reconnecting' || camera.access_blocked);
+  cameraLabel.textContent = !enabled.length ? '相机 · 未启用' : '相机 · 已连接 ' + connected.length + '/' + enabled.length +
+    (fault ? ' · 有异常' : connected.length < enabled.length ? ' · 待连接' : '');
+  cameraLabel.dataset.state = fault ? 'fault' : connected.length && connected.length === enabled.length ? 'online' : 'waiting';
+  const plc = snapshot.plc;
+  const groups = snapshot.groups.map(group => group.plc).filter(Boolean);
+  const plcFault = groups.find(group => group.error);
+  const state = !plc ? ['状态不可用','fault'] : !plc.name ? ['未配置连接','idle'] :
+    !plc.automatic ? ['自动输出已停用','idle'] : plcFault ? ['通讯故障','fault'] :
+    groups.some(group => group.connected) ? ['已连接','online'] :
+    groups.some(group => group.busy) ? ['通讯中','waiting'] : ['等待检测','waiting'];
+  plcLabel.textContent = 'PLC · ' + state[0];
+  plcLabel.title = plcFault?.error || plc?.name || '';
+  plcLabel.dataset.state = state[1];
+}
+
+function updateOperatorButtons() {
+  const cameras = operatorSnapshot?.cameras.filter(camera => camera.enabled) ?? [];
+  const available = cameras.filter(camera => camera.online);
+  const switching = Boolean(operatorAction) || mvsLayoutApplying || Boolean(mvsPendingAction);
+  byId('release-start').disabled = switching || !operatorSnapshot || operatorSnapshot.missing_cameras > 0 ||
+    (operatorSnapshot.layout_id && operatorSnapshot.cameras.some(camera => !camera.enabled)) ||
+    available.length !== cameras.length || !available.some(camera => camera.state === 'stopped') ||
+    available.some(camera => camera.state === 'stopping');
+  byId('release-stop').disabled = switching ||
+    !available.some(camera => !['stopped', 'stopping'].includes(camera.state));
+  byId('release-start').textContent = operatorAction === 'start' ? '启动中…' : '启动全部组';
+  byId('release-stop').textContent = operatorAction === 'stop' ? '停止中…' : '停止全部组';
+}
+
+function operatorImage(url, alt) {
+  const image = document.createElement('img');
+  image.alt = alt;
+  image.loading = 'lazy';
+  image.src = url;
+  return image;
+}
+
+function operatorPlaceholder() {
+  const placeholder = document.createElement('span');
+  placeholder.className = 'ng-missing';
+  placeholder.textContent = '整帧图不可用';
+  return placeholder;
+}
+
+function renderOperatorGallery(results) {
+  const key = results.map(result => result.id).join(',');
+  if (operatorGalleryKey === key) return;
+  operatorGalleryKey = key;
+  byId('operator-ng-status').hidden = results.length > 0;
+  byId('operator-ng-status').textContent = results.length ? '' : '暂无 NG 检测记录';
+  operatorGallery.replaceChildren(...results.map(result => {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'ng-card';
+    card.setAttribute('aria-label', '查看 NG 详情 · ' + result.camera_name + ' · 帧 ' + result.frame);
+    const url = result.ng_original_image || result.full_frame_image;
+    if (url) {
+      const image = operatorImage(url + '?thumbnail=true', 'NG 整帧缩略图');
+      image.addEventListener('error', () => image.replaceWith(operatorPlaceholder()), {once:true});
+      card.append(image);
+    } else {
+      card.append(operatorPlaceholder());
+    }
+    const label = document.createElement('strong');
+    label.textContent = result.camera_name + (result.frame == null ? '' : ' · 帧 ' + result.frame);
+    const date = document.createElement('small');
+    const time = new Date(result.created_at);
+    date.textContent = Number.isNaN(time.getTime()) ? '' : operatorDate.format(time);
+    card.append(label, date);
+    card.addEventListener('click', () => openOperatorNg(result));
+    return card;
+  }));
+}
+
+function drawOperatorBoxes(result, highlight) {
+  operatorBoxes.replaceChildren();
+  if (!result.ng_original_image || !operatorFrame.naturalWidth || !operatorFrame.naturalHeight) return;
+  const {naturalWidth:width, naturalHeight:height} = operatorFrame;
+  result.defects.forEach((defect, index) => {
+    if (![defect.x, defect.y, defect.width, defect.height].every(Number.isFinite)) return;
+    const left = Math.max(0, defect.x), top = Math.max(0, defect.y);
+    const right = Math.min(width, defect.x + defect.width), bottom = Math.min(height, defect.y + defect.height);
+    if (right <= left || bottom <= top) return;
+    const box = document.createElement('span');
+    box.className = 'ng-defect-box' + (index === highlight ? ' highlight' : '');
+    box.style.left = (100 * left / width) + '%';
+    box.style.top = (100 * top / height) + '%';
+    box.style.width = (100 * (right - left) / width) + '%';
+    box.style.height = (100 * (bottom - top) / height) + '%';
+    operatorBoxes.append(box);
+  });
+}
+
+function openOperatorNg(result) {
+  byId('release-ng-title').textContent = 'NG 详情 · ' + result.camera_name +
+    (result.frame == null ? '' : ' · 帧 ' + result.frame);
+  const status = byId('release-ng-frame-status');
+  const wrap = byId('release-ng-image-wrap');
+  const rois = byId('release-ng-rois');
+  const full = result.ng_original_image || result.full_frame_image;
+  let highlight = -1;
+  wrap.hidden = true;
+  operatorBoxes.replaceChildren();
+  operatorFrame.removeAttribute('src');
+  status.hidden = false;
+  status.textContent = full ? '正在加载整帧图…' : '这条记录没有整帧图。';
+  operatorFrame.onload = () => {
+    status.hidden = true;
+    wrap.hidden = false;
+    drawOperatorBoxes(result, highlight);
+  };
+  operatorFrame.onerror = () => { status.textContent = '整帧图无法加载。'; };
+  if (full) operatorFrame.src = full;
+  rois.replaceChildren();
+  result.defects.forEach((defect, index) => {
+    const url = defect.image || defect.original_image;
+    if (!url) return;
+    const button = document.createElement('button');
+    const name = types[defect.type] || '缺陷';
+    button.type = 'button';
+    button.className = 'ng-roi';
+    button.setAttribute('aria-pressed', 'false');
+    const image = operatorImage(url + '?thumbnail=true', name + ' ROI');
+    button.append(image, document.createTextNode((index + 1) + ' · ' + name));
+    button.addEventListener('click', () => {
+      highlight = index;
+      for (const candidate of rois.children) candidate.setAttribute('aria-pressed', String(candidate === button));
+      drawOperatorBoxes(result, highlight);
+    });
+    rois.append(button);
+  });
+  if (!rois.children.length) rois.textContent = '这条记录没有保存缺陷 ROI。';
+  operatorDialog.showModal();
+}
+
+async function refreshOperator() {
+  if (operatorPage.hidden || operatorPolling || operatorAction) return;
+  operatorPolling = true;
+  try {
+    const signal = AbortSignal.timeout(8000);
+    const minutes = analysisMinutes.value;
+    const [native, stats, images, analysis] = await Promise.allSettled([
+      api('/api/detection/status', {signal}),
+      api('/api/camera-run?include_map=false', {signal}),
+      api('/api/results?scope=mvs&verdict=NG&limit=18', {signal}),
+      api('/api/results/analysis?' + new URLSearchParams({minutes}), {signal})
+    ]);
+    if (native.status === 'fulfilled') {
+      operatorSnapshot = native.value;
+      const running = operatorSnapshot.cameras.filter(camera => camera.online && camera.state === 'capturing').length;
+      const active = operatorSnapshot.cameras.some(camera => camera.online && !['stopped', 'stopping'].includes(camera.state));
+      byId('operator-state').textContent = running ? '采集中' : active ? '采集准备中' : '采集已停止';
+      byId('operator-state').dataset.running = String(running > 0);
+      byId('operator-layout').textContent = operatorSnapshot.layout_name || '当前未选择采集布局';
+      byId('operator-camera-count').textContent = running;
+      const fault = operatorSnapshot.groups.find(group => group.plc?.error);
+      const unavailable = operatorSnapshot.groups.find(group => group.error);
+      const detail = fault ? 'PLC 输出故障 · ' + fault.plc.error
+        : unavailable ? '采集组 ' + unavailable.group + ' · ' + unavailable.error : '';
+      if (!byId('operator-status-detail').hasAttribute('data-operator-action')) byId('operator-status-detail').textContent = detail;
+    } else {
+      operatorSnapshot = undefined;
+      byId('operator-state').textContent = '采集状态暂不可用';
+      byId('operator-state').dataset.running = 'false';
+    }
+    const counts = stats.status === 'fulfilled' ? stats.value.recent_counts : {};
+    renderOperatorConnections(operatorSnapshot);
+    if (analysisMinutes.value === minutes) {
+      if (analysis.status === 'fulfilled') renderOperatorAnalysis(analysis.value);
+      else byId('analysis-status').textContent = '分析数据读取失败，等待重试。';
+    }
+    for (const [id, verdict] of [['ok', 'OK'], ['ng', 'NG'], ['incomplete', 'INCOMPLETE']]) {
+      byId('operator-' + id).textContent = counts?.[verdict] ?? '—';
+    }
+    if (images.status === 'fulfilled') renderOperatorGallery(images.value);
+    else if (!operatorGallery.children.length) {
+      byId('operator-ng-status').hidden = false;
+      byId('operator-ng-status').textContent = 'NG 记录读取失败，页面会自动重试。';
+      operatorGalleryKey = undefined;
+    }
+  } finally {
+    operatorPolling = false;
+    updateOperatorButtons();
+  }
+}
+
+async function operateRelease(action) {
+  if (!operatorSnapshot || operatorAction) return;
+  operatorAction = action;
+  const detail = byId('operator-status-detail');
+  detail.dataset.operatorAction = '';
+  detail.textContent = action === 'start' ? '正在启动全部组…' : '正在停止全部组…';
+  updateOperatorButtons();
+  try {
+    const result = await api('/api/detection/action',
+      {...json('POST', {action, layout_id:operatorSnapshot.layout_id}), signal:AbortSignal.timeout(30000)});
+    if (result.recovery_required?.length) {
+      await confirmMvsDisconnect(result.recovery_required);
+      detail.textContent = '请核对相机状态后重新启动。';
+    } else {
+      detail.textContent = (action === 'start' ? '已启动 ' : '已停止 ') + result.count + ' 台相机';
+    }
+  } catch (error) {
+    detail.textContent = error.message;
+  } finally {
+    operatorAction = '';
+    await refreshOperator();
+    updateOperatorButtons();
+    setTimeout(() => { if (!operatorAction) delete detail.dataset.operatorAction; }, 3000);
+  }
+}
+on('release-start', 'click', () => operateRelease('start'));
+on('release-stop', 'click', () => operateRelease('stop'));
+window.addEventListener('hashchange', refreshOperator);
+analysisMinutes.addEventListener('change', () => {
+  byId('analysis-status').textContent = '正在读取所选时段…';
+  refreshOperator();
+});
+setInterval(() => { if (!document.hidden) refreshOperator(); }, 2500);
+refreshOperator();
+
+const plcPage = byId('plc-page');
+const plcStatus = byId('plc-status');
+const plcConnectionForm = byId('plc-connection-form');
+const plcGroupForm = byId('plc-group-form');
+const plcConnectionDialog = byId('plc-connection-dialog');
+const plcGroupDialog = byId('plc-group-dialog');
+const plcTestDialog = byId('plc-test-dialog');
+const plcProtocols = {'modbus-tcp':'Modbus TCP', 'modbus-rtu':'Modbus RTU', s7:'西门子 S7'};
+const plcRoles = {result:'OK/NG 结果', delay:'PLC 剔除延时', total:'总数', 'ok-count':'OK 数', 'ng-count':'NG 数', custom:'普通点位'};
+const plcAccess = {read:'只读', write:'只写', readwrite:'读写'};
+const plcConnectionDefaults = {name:'', protocol:'modbus-tcp', host:'127.0.0.1', port:502, unit:1,
+  serial_port:'/dev/ttyUSB0', baud:9600, parity:'E', stop_bits:1, rack:0, slot:1, timeout_ms:750, point_group:''};
+const plcNumericFields = new Set(['port','unit','baud','stop_bits','rack','slot','timeout_ms','offset','db','bit']);
+let plcProfiles;
+let plcBusy = false;
+let plcReading = false;
+let plcLoaded = false;
+let plcEditConnection = '';
+let plcEditGroup = '';
+let plcPointDraft = [];
+let plcTestConnection;
+const plcFamily = protocol => protocol === 's7' ? 's7' : 'modbus';
+const plcId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
+
+function plcButton(target, label, action) {
+  const control = button(target, label, async () => {
+    if (!plcBusy) await action();
+  });
+  control.type = 'button';
+  control.disabled = plcBusy;
+  return control;
+}
+
+function plcToggle(target, checked, label, action) {
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'camera-switch';
+  toggle.disabled = plcBusy;
+  toggle.setAttribute('role', 'switch');
+  toggle.setAttribute('aria-label', label);
+  toggle.setAttribute('aria-checked', String(checked));
+  target.append(toggle, ' ', checked ? '已启用' : '未启用');
+  bindDragSwitch(toggle, checked, selected => {
+    if (selected !== checked && !plcBusy) action(selected).catch(error => { plcStatus.textContent = error.message; });
+  });
+}
+
+function renderPlc() {
+  if (!plcProfiles) return;
+  byId('plc-automatic').checked = Boolean(plcProfiles.automatic);
+  byId('plc-automatic').disabled = plcBusy || !plcProfiles.active_connection;
+  byId('plc-new-connection').disabled = byId('plc-new-group').disabled = plcBusy;
+  byId('plc-connection-empty').hidden = plcProfiles.connections.length > 0;
+  byId('plc-group-empty').hidden = plcProfiles.point_groups.length > 0;
+  byId('plc-connections-table').hidden = !plcProfiles.connections.length;
+  byId('plc-groups-table').hidden = !plcProfiles.point_groups.length;
+  const connections = byId('plc-connections');
+  const groups = byId('plc-groups');
+  connections.replaceChildren();
+  groups.replaceChildren();
+  for (const connection of plcProfiles.connections) {
+    const row = connections.insertRow();
+    const group = plcProfiles.point_groups.find(item => item.id === connection.point_group);
+    cell(row, connection.name);
+    cell(row, plcProtocols[connection.protocol]);
+    cell(row, connection.protocol === 'modbus-rtu' ? connection.serial_port : connection.host + ':' + connection.port);
+    cell(row, group?.name ?? '未关联');
+    plcToggle(cell(row, ''), plcProfiles.active_connection === connection.id, '启用 PLC 连接 ' + connection.name,
+      async enabled => {
+        if (!await confirmAction(enabled ? '启用 PLC 连接' : '停用 PLC 连接',
+          (enabled ? '启用「' : '停用「') + connection.name + '」？')) return;
+        await savePlc({...plcProfiles, active_connection: enabled ? connection.id : '', automatic:false});
+      });
+    const actions = cell(row, '');
+    plcButton(actions, '编辑', () => editPlcConnection(connection));
+    plcButton(actions, '测试连接', () => testPlcConnection(connection));
+    plcButton(actions, '读取点位', () => openPlcPointReader(connection)).disabled =
+      plcBusy || !group?.points.some(point => point.access !== 'write');
+    plcButton(actions, '删除', async () => {
+      if (!await confirmAction('删除 PLC 连接', '删除「' + connection.name + '」？', '删除', true)) return;
+      await savePlc({...plcProfiles, connections:plcProfiles.connections.filter(item => item.id !== connection.id),
+        active_connection: plcProfiles.active_connection === connection.id ? '' : plcProfiles.active_connection,
+        automatic: plcProfiles.active_connection === connection.id ? false : plcProfiles.automatic});
+    });
+  }
+  for (const group of plcProfiles.point_groups) {
+    const row = groups.insertRow();
+    cell(row, group.name);
+    cell(row, group.family === 's7' ? '西门子 S7' : 'Modbus');
+    cell(row, group.points.length);
+    const actions = cell(row, '');
+    plcButton(actions, '编辑', () => editPlcGroup(group));
+    plcButton(actions, '删除', async () => {
+      if (plcProfiles.connections.some(connection => connection.point_group === group.id)) {
+        throw new Error('请先解除 PLC 连接与此点位组的关联。');
+      }
+      if (!await confirmAction('删除 PLC 点位组', '删除「' + group.name + '」？', '删除', true)) return;
+      await savePlc({...plcProfiles, point_groups:plcProfiles.point_groups.filter(item => item.id !== group.id)});
+    });
+  }
+}
+
+async function loadPlc(force = false) {
+  if (plcPage.hidden || plcBusy || (plcLoaded && !force)) return;
+  const profiles = await api('/api/plc/settings', {cache:'no-store', signal:AbortSignal.timeout(8000)});
+  if (plcBusy) return;
+  plcProfiles = profiles;
+  plcLoaded = true;
+  plcStatus.textContent = '';
+  renderPlc();
+  refreshPlcOutput();
+}
+
+async function refreshPlcOutput() {
+  if (plcPage.hidden) return;
+  const target = byId('plc-output-state');
+  try {
+    const status = await api('/api/detection/status', {signal:AbortSignal.timeout(5000)});
+    const outputs = status.groups.map(group => group.plc).filter(Boolean);
+    const errors = outputs.map(output => output.error).filter(Boolean);
+    const written = outputs.reduce((total, output) => total + (output.written ?? 0), 0);
+    const missed = outputs.reduce((total, output) => total + (output.missed ?? 0), 0);
+    target.textContent = errors.length ? '输出故障 · ' + errors[0] + ' · 未写入 ' + missed :
+      plcProfiles?.automatic ? '已写入 ' + written + ' 帧 · 未写入 ' + missed + ' 帧' : '';
+  } catch (error) {
+    target.textContent = '无法读取输出状态';
+  }
+}
+
+async function savePlc(profiles) {
+  plcBusy = true;
+  renderPlc();
+  try {
+    plcProfiles = await api('/api/plc/settings', {...json('PUT', profiles), signal:AbortSignal.timeout(8000)});
+    plcStatus.textContent = 'PLC 配置已保存';
+  } finally {
+    plcBusy = false;
+    renderPlc();
+  }
+}
+
+function updatePlcConnectionForm() {
+  const fields = plcConnectionForm.elements;
+  const protocol = fields.protocol.value;
+  for (const label of plcConnectionForm.querySelectorAll('[data-plc-protocol]')) {
+    const visible = label.dataset.plcProtocol.split(' ').includes(protocol);
+    label.hidden = !visible;
+    label.querySelector('input,select').disabled = !visible;
+  }
+  fields.unit.min = protocol === 'modbus-rtu' ? 1 : 0;
+  fields.unit.max = protocol === 'modbus-rtu' ? 247 : 255;
+  const selected = fields.point_group.value;
+  fields.point_group.replaceChildren(new Option('未关联', ''), ...plcProfiles.point_groups
+    .filter(group => group.family === plcFamily(protocol)).map(group => new Option(group.name, group.id)));
+  fields.point_group.value = [...fields.point_group.options].some(option => option.value === selected) ? selected : '';
+}
+
+function editPlcConnection(connection = plcConnectionDefaults) {
+  plcEditConnection = connection.id ?? '';
+  const fields = plcConnectionForm.elements;
+  const values = {...plcConnectionDefaults, ...connection};
+  for (const key of Object.keys(plcConnectionDefaults)) {
+    if (key !== 'point_group') fields[key].value = values[key];
+  }
+  updatePlcConnectionForm();
+  fields.point_group.value = values.point_group;
+  byId('plc-connection-message').textContent = '';
+  plcConnectionDialog.showModal();
+}
+
+function plcField(title, key, value, options) {
+  const label = document.createElement('label');
+  const control = document.createElement(options.values ? 'select' : 'input');
+  if (options.values) {
+    control.append(...Object.entries(options.values).map(([id, name]) => new Option(name, id)));
+  } else {
+    Object.assign(control, options, {required:true});
+  }
+  control.value = value;
+  control.dataset.field = key;
+  label.append(title, control);
+  return label;
+}
+
+function renderPlcPoints() {
+  const family = plcGroupForm.elements.family.value;
+  const body = byId('plc-point-fields');
+  body.replaceChildren(...plcPointDraft.map((point, index) => {
+    const outer = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = '点位 ' + (index + 1);
+    const fields = document.createElement('div');
+    fields.className = 'grid';
+    fields.append(
+      plcField('名称', 'name', point.name, {maxLength:60}),
+      plcField('角色', 'role', point.role, {values:plcRoles}),
+      plcField('权限', 'access', point.access, {values:plcAccess}),
+      plcField('地址类型', 'type', point.type, {values:family === 's7' ? {bit:'位', word:'字'} : {bit:'线圈', word:'保持寄存器'}}),
+      plcField('偏移地址', 'offset', point.offset, {type:'number', min:0, max:65535, step:1})
+    );
+    if (family === 's7') fields.append(
+      plcField('DB 块号', 'db', point.db, {type:'number', min:1, max:65535, step:1}),
+      plcField('位号', 'bit', point.bit, {type:'number', min:0, max:7, step:1})
+    );
+    fields.addEventListener('input', event => {
+      const key = event.target.dataset.field;
+      if (key) point[key] = plcNumericFields.has(key) ? Number(event.target.value) : event.target.value;
+    });
+    outer.append(legend, fields);
+    plcButton(outer, '移除点位', () => { plcPointDraft.splice(index, 1); renderPlcPoints(); });
+    return outer;
+  }));
+}
+
+function editPlcGroup(group = {name:'', family:'modbus', points:[]}) {
+  plcEditGroup = group.id ?? '';
+  const fields = plcGroupForm.elements;
+  fields.name.value = group.name;
+  fields.family.value = group.family;
+  fields.family.disabled = plcProfiles.connections.some(connection => connection.point_group === group.id);
+  plcPointDraft = group.points.map(point => ({...point}));
+  renderPlcPoints();
+  byId('plc-group-message').textContent = '';
+  plcGroupDialog.showModal();
+}
+
+function plcTest(path, payload) {
+  const options = json('POST', payload);
+  options.headers['X-Inspection-PLC'] = 'test';
+  return api('/api/plc/' + path, {...options, signal:AbortSignal.timeout(12000)});
+}
+
+async function testPlcConnection(connection) {
+  plcStatus.textContent = '正在测试「' + connection.name + '」…';
+  try {
+    await plcTest('connect', {connection:connection.id});
+    plcStatus.textContent = '「' + connection.name + '」连接成功';
+  } catch (error) {
+    plcStatus.textContent = error.message;
+  }
+}
+
+function openPlcPointReader(connection) {
+  plcTestConnection = connection;
+  const group = plcProfiles.point_groups.find(item => item.id === connection.point_group);
+  byId('plc-test-point').replaceChildren(...group.points.filter(point => point.access !== 'write')
+    .map(point => new Option(point.name + ' · ' + plcRoles[point.role], point.id)));
+  byId('plc-test-message').textContent = connection.name + ' · ' + group.name;
+  plcTestDialog.showModal();
+}
+
+on('plc-reload', 'click', () => loadPlc(true));
+on('plc-automatic', 'change', async event => {
+  const control = event.currentTarget;
+  const automatic = control.checked;
+  control.checked = Boolean(plcProfiles?.automatic);
+  if (automatic && !await confirmAction('启用 PLC 自动剔除',
+    '采集检测完成后会向当前 PLC 结果点写入每帧判定。请确认点位和现场 PLC 逻辑已准备好。', '确认启用')) return;
+  try {
+    await savePlc({...plcProfiles, automatic});
+    refreshPlcOutput();
+  } catch (error) {
+    plcStatus.textContent = error.message;
+  }
+});
+on('plc-new-connection', 'click', () => editPlcConnection());
+on('plc-new-group', 'click', () => editPlcGroup());
+on('plc-connection-cancel', 'click', () => plcConnectionDialog.close());
+on('plc-group-cancel', 'click', () => plcGroupDialog.close());
+plcConnectionForm.elements.protocol.addEventListener('change', () => {
+  const fields = plcConnectionForm.elements;
+  if (!plcEditConnection) fields.port.value = fields.protocol.value === 's7' ? 102 : 502;
+  updatePlcConnectionForm();
+});
+plcGroupForm.elements.family.addEventListener('change', renderPlcPoints);
+on('plc-add-point', 'click', () => {
+  if (plcPointDraft.length === 99) throw new Error('点位组最多可保存 99 个点位');
+  plcPointDraft.push({id:plcId(), name:'', role:'custom', access:'read', type:'bit', offset:0, db:1, bit:0});
+  renderPlcPoints();
+});
+on('plc-connection-form', 'submit', async event => {
+  if (plcBusy) return;
+  const id = plcEditConnection || plcId();
+  const values = Object.fromEntries(Object.keys(plcConnectionDefaults).map(key => {
+    const value = plcConnectionForm.elements[key].value;
+    return [key, plcNumericFields.has(key) ? Number(value) : value.trim()];
+  }));
+  event.submitter.disabled = true;
+  try {
+    await savePlc({...plcProfiles, connections:[...plcProfiles.connections.filter(item => item.id !== id), {...values, id}],
+      automatic:plcProfiles.active_connection === id ? false : plcProfiles.automatic});
+    plcConnectionDialog.close();
+  } catch (error) {
+    byId('plc-connection-message').textContent = error.message;
+  } finally { event.submitter.disabled = false; }
+});
+on('plc-group-form', 'submit', async event => {
+  if (plcBusy) return;
+  const id = plcEditGroup || plcId();
+  const group = {id, name:plcGroupForm.elements.name.value.trim(), family:plcGroupForm.elements.family.value, points:plcPointDraft};
+  event.submitter.disabled = true;
+  try {
+    const active = plcProfiles.connections.find(connection => connection.id === plcProfiles.active_connection);
+    await savePlc({...plcProfiles, point_groups:[...plcProfiles.point_groups.filter(item => item.id !== id), group],
+      automatic:active?.point_group === id ? false : plcProfiles.automatic});
+    plcGroupDialog.close();
+  } catch (error) {
+    byId('plc-group-message').textContent = error.message;
+  } finally { event.submitter.disabled = false; }
+});
+on('plc-read-point', 'click', async () => {
+  if (plcReading) return;
+  plcReading = true;
+  byId('plc-read-point').disabled = true;
+  const message = byId('plc-test-message');
+  try {
+    const result = await plcTest('point', {connection:plcTestConnection.id, group:plcTestConnection.point_group,
+      point:byId('plc-test-point').value});
+    message.textContent = '读取值：' + result.value;
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    plcReading = false;
+    byId('plc-read-point').disabled = false;
+  }
+});
+window.addEventListener('hashchange', () => loadPlc().catch(error => { plcStatus.textContent = error.message; }));
+loadPlc().catch(error => { plcStatus.textContent = error.message; });
+setInterval(() => { if (!document.hidden) refreshPlcOutput(); }, 2500);
+
+const operationLogs = byId('operation-logs-page');
+const operationLogCategories = {system:'系统启停', detection:'检测运行', alarm:'告警', plc:'PLC', config:'配置修改'};
+const operationLogLevels = {info:'信息', warning:'警告', error:'错误'};
+const operationLogDate = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit',
+  hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false});
+let operationLogCursors = [0];
+let operationLogNext = 0;
+let operationLogVersion = 0;
+
+async function loadOperationLogs(reset = false) {
+  if (operationLogs.hidden) return;
+  if (reset) operationLogCursors = [0];
+  const version = ++operationLogVersion;
+  const next = byId('operation-log-next'), previous = byId('operation-log-previous');
+  const status = byId('operation-log-status');
+  next.disabled = previous.disabled = true;
+  status.textContent = '正在读取…';
+  const parameters = new URLSearchParams({
+    category:byId('operation-log-category').value,
+    level:byId('operation-log-level').value,
+    before:operationLogCursors.at(-1)
+  });
+  try {
+    const result = await api('/api/operation-logs?' + parameters, {signal:AbortSignal.timeout(8000)});
+    if (version !== operationLogVersion || operationLogs.hidden) return;
+    byId('operation-log-rows').replaceChildren(...result.items.map(item => {
+      const row = document.createElement('tr');
+      cell(row, operationLogDate.format(new Date(item.created_at)));
+      cell(row, operationLogCategories[item.category] ?? item.category);
+      const severity = cell(row, operationLogLevels[item.level] ?? item.level);
+      if (item.level === 'warning' || item.level === 'error') severity.style.color = 'var(--warning)';
+      cell(row, item.source === 'collector' ? '采集服务' : 'Web 服务');
+      cell(row, item.message);
+      return row;
+    }));
+    operationLogNext = result.has_next ? result.items.at(-1).id : 0;
+    next.disabled = !operationLogNext;
+    previous.disabled = operationLogCursors.length === 1;
+    byId('operation-log-page').textContent = '第 ' + operationLogCursors.length + ' 页';
+    status.textContent = result.items.length ? '' : '暂无符合条件的运行记录。';
+  } catch (error) {
+    if (version !== operationLogVersion) return;
+    status.textContent = error.message;
+  }
+}
+on('operation-log-refresh', 'click', () => loadOperationLogs(true));
+on('operation-log-category', 'change', () => loadOperationLogs(true));
+on('operation-log-level', 'change', () => loadOperationLogs(true));
+on('operation-log-previous', 'click', () => {
+  if (operationLogCursors.length > 1) operationLogCursors.pop();
+  return loadOperationLogs();
+});
+on('operation-log-next', 'click', () => {
+  if (operationLogNext) operationLogCursors.push(operationLogNext);
+  return loadOperationLogs();
+});
+window.addEventListener('hashchange', () => loadOperationLogs(true));
+loadOperationLogs();
+
+const releaseOptions = byId('release-menu-options');
+const releaseMenuSave = byId('release-menu-save');
+const releaseMenuStatus = byId('release-menu-status');
+const releaseMenuRetry = byId('release-menu-retry');
+const releaseInputs = menu.filter(link => link.hash !== '#' + systemPage).map(link => {
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.value = link.hash.slice(1);
+  label.append(input, link.lastChild.textContent.trim());
+  releaseOptions.append(label);
+  return input;
+});
+
+function applyWorkspace(mode) {
+  document.documentElement.dataset.workspaceMode = mode;
+  try {
+    if (mode === 'debug') sessionStorage.setItem('inspection-workspace-mode', 'debug');
+    else sessionStorage.removeItem('inspection-workspace-mode');
+  } catch {
+    // Mode switches continue to work without browser storage.
+  }
+  syncWorkspace();
+  window.dispatchEvent(new Event('hashchange'));
+}
+
+async function loadWorkspaceSettings() {
+  releaseMenuRetry.hidden = true;
+  releaseMenuStatus.textContent = '正在读取菜单设置…';
+  try {
+    const settings = await api('/api/system-settings', {cache:'no-store', signal:AbortSignal.timeout(5000)});
+    releaseMenus = new Set(settings.visible_menus ?? defaultReleaseMenus);
+    for (const input of releaseInputs) input.checked = releaseMenus.has(input.value);
+    releaseOptions.disabled = releaseMenuSave.disabled = false;
+    releaseMenuStatus.textContent = '';
+  } catch (error) {
+    releaseMenuRetry.hidden = false;
+    releaseMenuStatus.textContent = error.message;
+  } finally {
+    workspaceSettingsLoaded = true;
+    syncWorkspace();
+    window.dispatchEvent(new Event('hashchange'));
+  }
+}
+
+byId('workspace-release').addEventListener('click', () => applyWorkspace('release'));
+byId('workspace-debug').addEventListener('click', async () => {
+  if (document.documentElement.dataset.workspaceMode === 'debug') return;
+  if (await confirmAction('切换到调试模式', '调试模式会显示所有配置和维护菜单。', '进入调试模式')) {
+    applyWorkspace('debug');
+  }
+});
+releaseMenuRetry.addEventListener('click', loadWorkspaceSettings);
+byId('release-settings').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (releaseMenuSave.disabled) return;
+  const visible_menus = releaseInputs.filter(input => input.checked).map(input => input.value);
+  releaseOptions.disabled = releaseMenuSave.disabled = true;
+  releaseMenuStatus.textContent = '正在保存…';
+  try {
+    const settings = await api('/api/system-settings', {...json('PUT', {visible_menus}), signal:AbortSignal.timeout(8000)});
+    releaseMenus = new Set(settings.visible_menus);
+    syncWorkspace();
+    showPage();
+    releaseMenuStatus.textContent = '发布菜单设置已保存';
+  } catch (error) {
+    releaseMenuStatus.textContent = error.message;
+  } finally {
+    releaseOptions.disabled = releaseMenuSave.disabled = false;
+  }
+});
+
+const operatorClock = byId('operator-clock');
+const operatorTime = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit',
+  weekday:'long', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false});
+function updateOperatorClock() {
+  const now = new Date();
+  operatorClock.dateTime = now.toISOString();
+  operatorClock.textContent = operatorTime.format(now);
+}
+updateOperatorClock();
+setInterval(updateOperatorClock, 1000);
+loadWorkspaceSettings();
 </script>
+<script type="module" src="/ui-controls.js"></script>
 </body>
 </html>

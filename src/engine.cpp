@@ -5,6 +5,8 @@
 #include "cpu_blackhat.h"
 #include "collector.h"
 #include "pipeline.h"
+#include "evidence_crop.h"
+#include "reference_image.h"
 
 #include <algorithm>
 #include <array>
@@ -108,27 +110,6 @@ static cv::Mat bayer_rg8_input(const cv::Mat& bgr) {
     return decoded;
 }
 
-static cv::Mat load_reference_image(const char* path) {
-    auto image = cv::imread(path, cv::IMREAD_UNCHANGED);
-    if (image.empty() || (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) ||
-        (image.depth() != CV_8U && image.depth() != CV_16U))
-        throw std::runtime_error("无法读取参考图，请使用可解码的 8 位或 16 位灰度、彩色图（例如 JPEG 或 PNG）");
-    return image;
-}
-
-static std::string reference_format(const char* path) {
-    std::array<unsigned char, 12> magic{};
-    std::ifstream input(path, std::ios::binary);
-    input.read(reinterpret_cast<char*>(magic.data()), magic.size());
-    if (magic[0] == 0xff && magic[1] == 0xd8) return "JPEG";
-    if (magic[0] == 0x89 && magic[1] == 'P' && magic[2] == 'N' && magic[3] == 'G') return "PNG";
-    if (magic[0] == 'B' && magic[1] == 'M') return "BMP";
-    if ((magic[0] == 'I' && magic[1] == 'I' && magic[2] == 42) ||
-        (magic[0] == 'M' && magic[1] == 'M' && magic[3] == 42)) return "TIFF";
-    if (std::string_view(reinterpret_cast<const char*>(magic.data() + 8), 4) == "WEBP") return "WebP";
-    return "其他可读取格式";
-}
-
 static void reference_info(const cv::Mat& image, const char* path) {
     cv::Mat grayscale = image;
     if (image.channels() != 1)
@@ -141,21 +122,7 @@ static void reference_info(const cv::Mat& image, const char* path) {
 }
 
 static void adapt_reference(const char* original, const char* output, int width, int height, std::string_view color) {
-    auto image = load_reference_image(original);
-    if (!width) width = image.cols;
-    if (!height) height = image.rows;
-    if (width < 1 || height < 1 || uint64_t(width) * height > max_image_pixels)
-        throw std::runtime_error("参考图目标尺寸无效或超过 67108864 像素（16K × 4096）");
-    if (image.depth() == CV_16U) image.convertTo(image, CV_8U, 255.0 / 65535);
-    if (color == "mono") image = gray(image);
-    else if (color == "color" && image.channels() == 1) cv::cvtColor(image, image, cv::COLOR_GRAY2BGR);
-    else if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2BGR);
-    const int cols = std::min(width, image.cols), rows = std::min(height, image.rows);
-    auto centered = image(cv::Rect((image.cols - cols) / 2, (image.rows - rows) / 2, cols, rows));
-    cv::Mat adapted;
-    const int top = (height - rows) / 2, left = (width - cols) / 2;
-    cv::copyMakeBorder(centered, adapted, top, height - rows - top, left, width - cols - left,
-                       cv::BORDER_WRAP | cv::BORDER_ISOLATED);
+    const auto adapted = adapt_reference_pixels(load_reference_image(original), width, height, color);
     if (!cv::imwrite(output, adapted, {cv::IMWRITE_PNG_COMPRESSION, 1}))
         throw std::runtime_error("无法写入调整后的参考图");
     reference_info(adapted, output);
@@ -174,25 +141,7 @@ static void mean_reference_samples(const fs::path& directory, const fs::path& ou
     }
     if (files.empty()) throw std::runtime_error("没有可用于均值处理的参考样图");
     std::sort(files.begin(), files.end());
-    cv::Mat sum;
-    cv::Size size;
-    int type = -1;
-    for (const auto& path : files) {
-        const auto image = cv::imread(path.string(), cv::IMREAD_UNCHANGED);
-        if (image.empty() || image.depth() != CV_8U) throw std::runtime_error("参考样图须为可解码的 8 位图像");
-        if (sum.empty()) {
-            size = image.size();
-            type = image.type();
-            sum = cv::Mat::zeros(size, CV_MAKETYPE(CV_64F, image.channels()));
-        } else if (image.size() != size || image.type() != type) {
-            throw std::runtime_error("所有参考样图必须具有相同的尺寸和色彩格式");
-        }
-        cv::Mat converted;
-        image.convertTo(converted, sum.type());
-        sum += converted;
-    }
-    cv::Mat mean;
-    sum.convertTo(mean, type, 1.0 / files.size());
+    const auto mean = mean_reference_images(files);
     if (!cv::imwrite(output.string(), mean, {cv::IMWRITE_PNG_COMPRESSION, 1}))
         throw std::runtime_error("无法写入均值参考图");
     reference_info(mean, output.string().c_str());
@@ -272,68 +221,12 @@ static Recipe recipe_from(char** args, char** physical = nullptr, double stain_a
     return recipe;
 }
 
-struct Fov {
-    double width = 0, height = 0;
-    bool valid() const { return width > 0 && height > 0 && std::isfinite(width) && std::isfinite(height); }
-};
-
 struct Placement {
     double x = 0, y = 0;
     int row = 0;
     bool cumulative = false;
     double frame_pitch = 0;
 };
-
-struct LocalImage {
-    cv::Mat pixels;
-    cv::Rect region;
-};
-
-constexpr double defect_frame_margin_mm = 5.0;
-
-static cv::Rect expand_defect_box(cv::Rect box, cv::Size size, Fov fov, double margin_mm) {
-    const cv::Rect frame({}, size);
-    box &= frame;
-    if (!fov.valid() || box.empty()) return box;
-    const int x = cvCeil(std::min(double(size.width), margin_mm * size.width / fov.width));
-    const int y = cvCeil(std::min(double(size.height), margin_mm * size.height / fov.height));
-    return cv::Rect(box.x - x, box.y - y, box.width + 2 * x, box.height + 2 * y) & frame;
-}
-
-static cv::Rect defect_crop_region(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
-    const cv::Rect defect = box & cv::Rect(0, 0, image.cols, image.rows);
-    if (image.empty() || defect.empty()) throw std::runtime_error("Invalid defect region");
-    auto dimension = [&](int extent, int defect_size, double fov_mm) {
-        const int expanded = cvCeil(defect_size * 1.5);
-        const int minimum_mm = fov.valid() ? cvCeil(extent * 10.0 / fov_mm) : 0;
-        return std::min(extent, std::max({defect_size, expanded, minimum_mm}));
-    };
-    const int width = dimension(image.cols, defect.width, fov.width);
-    const int height = dimension(image.rows, defect.height, fov.height);
-    const cv::Rect region(
-        std::clamp(defect.x + defect.width / 2 - width / 2, 0, image.cols - width),
-        std::clamp(defect.y + defect.height / 2 - height / 2, 0, image.rows - height), width, height);
-    // Keep some image outside the annotation so the stroke fits in the crop.
-    return region | expand_defect_box(defect, image.size(), fov, defect_frame_margin_mm + 1.0);
-}
-
-static cv::Mat crop_defect_pixels(const cv::Mat& image, const cv::Rect& region) {
-    cv::Mat crop = image(region);
-    const int longest = std::max(crop.cols, crop.rows);
-    if (longest > 768) {
-        const double scale = 768.0 / longest;
-        cv::Mat reduced;
-        cv::resize(crop, reduced, {std::max(1, cvRound(crop.cols * scale)),
-                                   std::max(1, cvRound(crop.rows * scale))}, 0, 0, cv::INTER_AREA);
-        crop = reduced;
-    }
-    return crop;
-}
-
-static LocalImage crop_defect(const cv::Mat& image, const cv::Rect& box, Fov fov = {}) {
-    const auto region = defect_crop_region(image, box, fov);
-    return {crop_defect_pixels(image, region), region};
-}
 
 struct Defect {
     const char* kind;

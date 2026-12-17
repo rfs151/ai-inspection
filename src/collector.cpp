@@ -1,5 +1,7 @@
 #include "collector.h"
-#include "collector_dependencies.h"
+#include "collector_json.h"
+#include "operation_log.h"
+#include "plc_transport.h"
 
 #include <algorithm>
 #include <array>
@@ -35,44 +37,10 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+using namespace collector_json;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
-Json own(cJSON* value) {
-    if (!value) throw std::runtime_error("Invalid JSON or JSON allocation failed");
-    return {value, cJSON_Delete};
-}
-Json object() { return own(cJSON_CreateObject()); }
-Json array() { return own(cJSON_CreateArray()); }
-Json parse(const std::string& value) { return own(cJSON_Parse(value.c_str())); }
-Json str(const std::string& value) { return own(cJSON_CreateString(value.c_str())); }
-Json num(double value) { return own(cJSON_CreateNumber(value)); }
-Json boolean(bool value) { return own(cJSON_CreateBool(value)); }
-Json copy(const cJSON* value) { return own(value ? cJSON_Duplicate(value, 1) : cJSON_CreateNull()); }
-const cJSON* get(const cJSON* value, const char* key) { return cJSON_GetObjectItemCaseSensitive(value, key); }
-cJSON* get(cJSON* value, const char* key) { return cJSON_GetObjectItemCaseSensitive(value, key); }
-std::string text(const cJSON* value) {
-    const char* result = cJSON_GetStringValue(value);
-    return result ? result : "";
-}
-double number(const cJSON* value, double fallback = 0) {
-    return cJSON_IsNumber(value) ? cJSON_GetNumberValue(value) : fallback;
-}
-std::string dump(const cJSON* value) {
-    std::unique_ptr<char, decltype(&cJSON_free)> data(cJSON_PrintUnformatted(value), cJSON_free);
-    if (!data) throw std::runtime_error("Cannot encode JSON");
-    return data.get();
-}
-void put(cJSON* target, const char* key, Json value) {
-    cJSON_DeleteItemFromObjectCaseSensitive(target, key);
-    if (!cJSON_AddItemToObject(target, key, value.get())) throw std::runtime_error("Cannot add JSON field");
-    value.release();
-}
-void push(cJSON* target, Json value) {
-    if (!cJSON_AddItemToArray(target, value.get())) throw std::runtime_error("Cannot add JSON item");
-    value.release();
-}
 long long now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
 }
@@ -339,6 +307,7 @@ struct Job {
     std::map<std::string, double> loss_counts;
     long long frame = 0, saved = 0, db_errors = 0, pending = 0;
     long long connecting_since = now_ms();
+    long long next_alarm = 0;
     Json warmup = own(cJSON_CreateNull());
     Json line_rate_sdk = own(cJSON_CreateNull());
     int width = 0, height = 0;
@@ -352,8 +321,10 @@ struct Job {
 class Collector {
 public:
     Collector(const fs::path& data, const EngineDispatch& dispatch, fs::path desired = {})
-        : data_(data), dispatch_(dispatch), writer_(data / "inspection.sqlite3"), desired_(std::move(desired)) {
+        : data_(data), dispatch_(dispatch), writer_(data / "inspection.sqlite3"), plc_output_(data),
+          desired_(std::move(desired)) {
         if (auto* value = std::getenv("INSPECTION_COLLECTOR_GROUP")) group_ = std::stoi(value);
+        log_operation(data_, "system", "info", "collector", "采集组 " + std::to_string(group_) + " 进程启动");
     }
     void restore() {
         if (desired_.empty() || !fs::exists(desired_)) return;
@@ -372,6 +343,8 @@ public:
     ~Collector() {
         for (const auto& entry : jobs_) cancel(*entry.second);
         for (const auto& entry : jobs_) if (entry.second->thread.joinable()) entry.second->thread.join();
+        plc_output_.flush();
+        log_operation(data_, "system", "info", "collector", "采集组 " + std::to_string(group_) + " 进程退出");
     }
 
     Json request(const cJSON* command) {
@@ -569,6 +542,7 @@ private:
         put(result.get(), "job_pipeline_limits", boolean(true));
         put(result.get(), "job_warmup_options", boolean(true));
         put(result.get(), "job_save_ok_original", boolean(true));
+        put(result.get(), "plc", plc_output_.status());
         auto jobs = array();
         for (auto& entry : jobs_) push(jobs.get(), snapshot(*entry.second));
         put(result.get(), "jobs", std::move(jobs));
@@ -623,6 +597,8 @@ private:
             if (persist) forget(job->id);
             throw;
         }
+        log_operation(data_, "detection", "info", "collector",
+                      "采集组 " + std::to_string(group_) + " · " + job->name + (resumed ? " 恢复检测" : " 启动检测"));
         return snapshot(*job);
     }
     void tag(Job& job, cJSON* result) {
@@ -651,6 +627,26 @@ private:
             put(result.get(), "camera_number", copy(get(job->specification.get(), "camera_number")));
         }
         const auto verdict = text(get(result.get(), "verdict"));
+        bool report_alarm = false;
+        if (verdict == "INCOMPLETE") {
+            std::lock_guard lock(job->mutex);
+            const auto now = now_ms();
+            if (now >= job->next_alarm) {
+                job->next_alarm = now + 5000;
+                report_alarm = true;
+            }
+        }
+        if (report_alarm) {
+            auto detail = text(get(result.get(), "reason"));
+            if (detail == "pipeline_loss") detail = "采集或检测流水线丢帧";
+            if (detail == "detection_failed") detail = "图像检测失败";
+            if (detail == "gpu_fallback_skipped") detail = "GPU 回退，跳过当前帧";
+            log_operation(data_, "alarm", "warning", "collector",
+                          job->name + " · " + (detail.empty() ? "检测未完成" : detail));
+        }
+        if (!batch_id.empty() && (verdict == "OK" || verdict == "NG")) {
+            plc_output_.send(verdict == "OK" ? 1 : 0);
+        }
         const auto frame = static_cast<long long>(number(get(result.get(), "frame")));
         std::string evidence;
         const auto* defects = get(result.get(), "defects");
@@ -880,6 +876,9 @@ private:
             job->changed.wait(lock, [&] { return job->pending == 0; });
             job->active = false;
         }
+        plc_output_.flush();
+        log_operation(data_, "detection", job->cancelled ? "info" : "warning", "collector",
+                      "采集组 " + std::to_string(group_) + " · " + job->name + " 停止检测");
     }
     static DetectionOptions detection_options(const cJSON* specification) {
         const auto* options = get(specification, "detection_options");
@@ -952,6 +951,7 @@ private:
     fs::path data_;
     EngineDispatch dispatch_;
     Writer writer_;
+    inspection_plc::FrameOutput plc_output_;
     std::mutex mutex_;
     std::map<std::string, std::shared_ptr<Job>> jobs_;
     fs::path desired_;
