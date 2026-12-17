@@ -1093,6 +1093,8 @@ static void publish_inspection(const Inspection& result) {
     json << std::setprecision(10) << "{\"verdict\":\"" << verdict << "\",\"frame\":" << result.frame
          << ",\"width\":" << result.size.width << ",\"height\":" << result.size.height
          << ",\"elapsed_ms\":" << result.elapsed_ms;
+    if (result.fov.valid())
+        json << ",\"fov_mm\":[" << result.fov.width << ',' << result.fov.height << ']';
     if (!result.algorithm_samples.empty()) {
         json << R"(,"algorithm_samples_ms":[)";
         for (size_t i = 0; i < result.algorithm_samples.size(); ++i) {

@@ -187,6 +187,20 @@ button:disabled { opacity: .55; cursor: default }
 #image-preview-content[hidden] { display: none }
 #image-preview-boxes { position: absolute; inset: 0; pointer-events: none }
 #image-preview-boxes span { position: absolute; box-sizing: border-box; border: 2px solid #ff3d37 }
+#image-preview-boxes span.active { border: 3px solid #ffe45c; z-index: 1; animation: image-preview-box-pulse .55s ease-in-out 3 }
+@keyframes image-preview-box-pulse { 50% { opacity: .25; box-shadow: 0 0 0 5px #ffe45c99 } }
+#image-preview-rois { display: flex; flex: none; gap: 8px; overflow-x: auto; margin-top: 8px; padding: 4px 2px 8px }
+#image-preview-rois[hidden] { display: none }
+.image-preview-roi { flex: 0 0 112px; display: grid; gap: 4px; padding: 5px; text-align: left; cursor: pointer }
+.image-preview-roi img, .image-preview-roi-placeholder { display: grid; place-items: center; width: 100px; height: 64px; object-fit: contain; background: #080e16; border-radius: 3px }
+.image-preview-roi span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px }
+.image-preview-roi[aria-pressed="true"] { border-color: #ffe45c; box-shadow: 0 0 0 1px #ffe45c66 }
+.trial-roi-strip { display:flex; gap:8px; overflow-x:auto; margin:8px 0; padding:4px 2px 8px }
+.trial-roi-thumb { flex:0 0 112px; display:grid; gap:4px; padding:5px; text-align:left; cursor:pointer }
+.trial-roi-thumb img, .trial-roi-placeholder { display:grid; place-items:center; width:100px; height:64px; object-fit:contain; background:#080e16; border-radius:3px }
+.trial-roi-thumb span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px }
+.trial-roi-thumb[aria-pressed="true"] { border-color:#ffe45c; box-shadow:0 0 0 1px #ffe45c66 }
+.trial-preview-box.active { border:3px solid #ffe45c !important; z-index:1; animation:image-preview-box-pulse .55s ease-in-out 3 }
 #camera-dialog-status, #layout-dialog-status { color: var(--warning) }
 .danger { color: var(--danger); border-color: var(--danger-border) }
 .defect-position { font-size: 13px; color: var(--muted) }
@@ -359,7 +373,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
 .ng-image-wrap img { display: block; max-width: 100%; max-height: min(55dvh, 560px); height: auto; width: auto }
 .ng-box-layer { position: absolute; inset: 0; pointer-events: none }
 .ng-defect-box { position: absolute; border: 2px solid #ff4545; box-shadow: 0 0 0 1px #16070a }
-.ng-defect-box.highlight { border-color: #ffdb64; border-width: 3px }
+.ng-defect-box.highlight { border-color: #ffdb64; border-width: 3px; animation: image-preview-box-pulse .55s ease-in-out 3 }
 .ng-roi-row { display: flex; gap: 8px; overflow-x: auto; padding: 6px 2px }
 .ng-roi { flex: 0 0 118px; min-width: 0; padding: 4px; text-align: center }
 .ng-roi img { display: block; width: 100%; height: 66px; object-fit: contain; background: #080d16 }
@@ -1108,7 +1122,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
 </footer>
 </div>
 <dialog id="release-ng-dialog" aria-labelledby="release-ng-title">
-  <div class="row"><h2 id="release-ng-title">NG 详情</h2><form method="dialog"><button autofocus>关闭</button></form></div>
+  <div class="row"><h2 id="release-ng-title">NG 详情</h2><div class="row"><button id="operator-ng-previous" type="button">上一张</button><output id="operator-ng-position" aria-live="polite"></output><button id="operator-ng-next" type="button">下一张</button><form method="dialog"><button autofocus>关闭</button></form></div></div>
   <div class="ng-detail-frame">
     <p id="release-ng-frame-status" role="status"></p>
     <div class="ng-image-wrap" id="release-ng-image-wrap" hidden>
@@ -1143,7 +1157,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
     <button id="image-preview-left" type="button" disabled>左转 90°</button>
     <button id="image-preview-right" type="button" disabled>右转 90°</button>
     <output id="image-preview-scale"></output>
-    <div id="image-preview-navigation" role="group" aria-label="参考图切换" hidden>
+    <div id="image-preview-navigation" role="group" aria-label="图片切换" hidden>
       <a id="image-preview-download" download>下载原图</a>
       <button id="image-preview-previous" type="button">上一张</button>
       <output id="image-preview-position" aria-live="polite"></output>
@@ -1162,6 +1176,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
       </div>
     </div>
   </div>
+  <div id="image-preview-rois" role="list" aria-label="缺陷 ROI" hidden></div>
 </dialog>
 <script type="module">
 const byId = id => document.getElementById(id);
@@ -2410,9 +2425,10 @@ function appendResultEvidence(detail, r) {
       `ROI 证据图省略 ${r.evidence_omitted ?? 0} 张`;
     detail.append(note);
   }
+  const annotations = resultPreviewAnnotations(r);
   if (r.full_frame_image) {
     const overview = document.createElement('div');
-    appendResultThumbnail(overview, r.full_frame_image, '整帧标注图');
+    appendResultThumbnail(overview, r.full_frame_image, '整帧标注图', undefined, annotations);
     detail.append(overview);
   }
   for (const defect of r.defects) {
@@ -2449,6 +2465,26 @@ function appendResultEvidence(detail, r) {
     }
     detail.append(item);
   }
+}
+
+function resultPreviewAnnotations(result) {
+  const width = Number(result.width), height = Number(result.height);
+  if (!(width > 0 && height > 0) || !Array.isArray(result.defects) || !result.defects.length) return null;
+  const fov = result.fov_mm;
+  const marginX = Array.isArray(fov) && Number(fov[0]) > 0 ? width / Number(fov[0]) : 0;
+  const marginY = Array.isArray(fov) && Number(fov[1]) > 0 ? height / Number(fov[1]) : 0;
+  const boxes = [];
+  const rois = [];
+  result.defects.forEach((defect, index) => {
+    const x = Number(defect.x), y = Number(defect.y), w = Number(defect.width), h = Number(defect.height);
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return;
+    const left = Math.max(0, x - marginX), top = Math.max(0, y - marginY);
+    const right = Math.min(width, x + w + marginX), bottom = Math.min(height, y + h + marginY);
+    boxes.push({left:left / width, top:top / height, width:(right - left) / width, height:(bottom - top) / height});
+    const name = types[defect.type] ?? defect.type ?? '缺陷';
+    rois.push({image:defect.image || defect.original_image, label:`${index + 1} · ${name}`});
+  });
+  return {boxes, rois};
 }
 
 let pendingCameraRefresh = null;
@@ -2494,6 +2530,12 @@ async function refresh() {
   if (displayKey !== renderedResults) {
     const table = byId('results');
     table.replaceChildren();
+    const galleryImages = page.items.map(item => ({
+      id:item.id,
+      image:item.ng_original_image || item.ok_original_image,
+      name:`${item.camera_name} · ${item.frame == null ? '检测原图' : '帧 ' + item.frame}`,
+      ...resultPreviewAnnotations(item)
+    })).filter(item => item.image);
     for (const r of page.items) {
       const row = table.insertRow();
       cell(row, new Date(r.created_at).toLocaleString());
@@ -2513,7 +2555,8 @@ async function refresh() {
       const original = cell(row, '');
       const frameImage = r.ng_original_image || r.ok_original_image;
       if (frameImage) {
-        appendResultThumbnail(original, frameImage, '查看原图');
+        const galleryIndex = galleryImages.findIndex(item => item.id === r.id);
+        appendResultThumbnail(original, frameImage, '查看原图', undefined, resultPreviewAnnotations(r), galleryImages, galleryIndex);
         appendImageLink(original, frameImage + '?download=true', '下载原图');
       } else {
         original.textContent = r.verdict === 'OK' && r.evidence_error ? '原图保存失败' : '无原图';
@@ -2973,11 +3016,11 @@ function appendTrialDiagnostic(panel, type, result) {
   panel.append(list);
 }
 
-function enableTrialImagePreview(image, title, dimensions, boxes = []) {
+function enableTrialImagePreview(image, title, dimensions, boxes = [], rois = null) {
   image.tabIndex = 0;
   image.setAttribute('role', 'button');
   image.style.cursor = 'zoom-in';
-  const open = () => openImagePreview(image.currentSrc || image.src, title || image.alt, dimensions, null, boxes);
+  const open = () => openImagePreview(image.currentSrc || image.src, title || image.alt, dimensions, null, boxes, rois);
   image.addEventListener('click', open);
   image.addEventListener('keydown', event => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -3033,14 +3076,26 @@ function renderDetectionTrial(trial) {
     preview.append(image);
     const detections = document.createElement('ol');
     const boxes = [];
+    const rois = [];
+    const previewBoxes = [];
     result.defects.forEach((defect, index) => {
       const box = document.createElement('span');
+      box.className = 'trial-preview-box';
       box.style.cssText = 'position:absolute;box-sizing:border-box;border:2px solid #ff3d37;pointer-events:none';
-      const bounds = {left:defect.x / result.width, top:defect.y / result.height,
-        width:defect.width / result.width, height:defect.height / result.height};
+      const marginX = frameMm && frameMm[0] > 0 ? result.width / frameMm[0] : 0;
+      const marginY = frameMm && frameMm[1] > 0 ? result.height / frameMm[1] : 0;
+      const left = Math.max(0, defect.x - marginX);
+      const top = Math.max(0, defect.y - marginY);
+      const right = Math.min(result.width, defect.x + defect.width + marginX);
+      const bottom = Math.min(result.height, defect.y + defect.height + marginY);
+      const bounds = {left:left / result.width, top:top / result.height,
+        width:(right - left) / result.width, height:(bottom - top) / result.height};
       boxes.push(bounds);
+      rois.push({label:(types[defect.type] ?? defect.type) + ' · ROI ' + (index + 1),
+        image:defect.image, bounds});
       for (const [edge, value] of Object.entries(bounds)) box.style[edge] = (100 * value) + '%';
       preview.append(box);
+      previewBoxes.push(box);
       const item = document.createElement('li');
       const measure = Object.entries({diameter_mm:'直径 mm', length_mm:'长度 mm', area_mm2:'面积 mm²', delta_e:'ΔE'})
         .filter(([key]) => defect[key] !== undefined)
@@ -3064,7 +3119,47 @@ function renderDetectionTrial(trial) {
       }
       detections.append(item);
     });
-    enableTrialImagePreview(image, '待检图预览', frameMm, boxes);
+    const roiStrip = document.createElement('div');
+    roiStrip.className = 'trial-roi-strip';
+    roiStrip.setAttribute('role', 'group');
+    roiStrip.setAttribute('aria-label', '缺陷 ROI，点击定位原图缺陷框');
+    rois.forEach((roi, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'trial-roi-thumb';
+      button.setAttribute('aria-pressed', 'false');
+      button.title = roi.label;
+      if (roi.image) {
+        const thumb = document.createElement('img');
+        thumb.src = roi.image;
+        thumb.alt = '';
+        button.append(thumb);
+      } else {
+        const placeholder = document.createElement('span');
+        placeholder.className = 'trial-roi-placeholder';
+        placeholder.textContent = '无 ROI 图';
+        button.append(placeholder);
+      }
+      const label = document.createElement('span');
+      label.textContent = roi.label;
+      button.append(label);
+      button.addEventListener('click', () => {
+        for (const item of roiStrip.children) item.setAttribute('aria-pressed', String(item === button));
+        const box = previewBoxes[index];
+        if (!box) return;
+        box.classList.remove('active');
+        void box.offsetWidth;
+        box.classList.add('active');
+        const dialog = byId('trial-detail');
+        const frame = box.getBoundingClientRect();
+        const view = dialog.getBoundingClientRect();
+        if (frame.top < view.top || frame.bottom > view.bottom)
+          dialog.scrollBy({top:frame.top + frame.height / 2 - (view.top + dialog.clientHeight / 2), behavior:'smooth'});
+      });
+      roiStrip.append(button);
+    });
+    roiStrip.hidden = !rois.length;
+    enableTrialImagePreview(image, '待检图预览', frameMm, boxes, rois);
     const snapshot = document.createElement('details');
     const summary = document.createElement('summary');
     summary.textContent = '参数快照';
@@ -3072,7 +3167,7 @@ function renderDetectionTrial(trial) {
     values.style.whiteSpace = 'pre-wrap';
     values.textContent = JSON.stringify(result.recipe, null, 2);
     snapshot.append(summary, values);
-    panel.append(heading, backend, timing, preview, detections);
+    panel.append(heading, backend, timing, preview, roiStrip, detections);
     if (trial.defect_type) appendTrialDiagnostic(panel, trial.defect_type, result);
     if (result.stages?.length) {
       const controls = document.createElement('div');
@@ -3570,11 +3665,59 @@ function zoomImagePreview(factor) {
 }
 
 let referencePreview = null;
+let imagePreviewRoiItems = [];
+
+function selectImagePreviewRoi(index, button) {
+  const boxes = byId('image-preview-boxes').children;
+  const roiButtons = byId('image-preview-rois').children;
+  for (const item of roiButtons) item.setAttribute('aria-pressed', String(item === button));
+  const box = boxes[index];
+  if (!box) return;
+  box.classList.remove('active');
+  void box.offsetWidth;
+  box.classList.add('active');
+  const viewport = byId('image-preview-viewport');
+  const view = viewport.getBoundingClientRect();
+  const bounds = box.getBoundingClientRect();
+  viewport.scrollBy({left:bounds.left + bounds.width / 2 - (view.left + viewport.clientWidth / 2),
+    top:bounds.top + bounds.height / 2 - (view.top + viewport.clientHeight / 2), behavior:'smooth'});
+}
+
+function renderImagePreviewRois(rois) {
+  const row = byId('image-preview-rois');
+  imagePreviewRoiItems = Array.isArray(rois) ? rois : [];
+  row.replaceChildren();
+  row.hidden = !imagePreviewRoiItems.length;
+  imagePreviewRoiItems.forEach((roi, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'image-preview-roi';
+    button.setAttribute('role', 'listitem');
+    button.setAttribute('aria-pressed', 'false');
+    button.title = roi.label;
+    if (roi.image) {
+      const image = document.createElement('img');
+      image.src = roi.image;
+      image.alt = '';
+      button.append(image);
+    } else {
+      const placeholder = document.createElement('span');
+      placeholder.className = 'image-preview-roi-placeholder';
+      placeholder.textContent = '无 ROI 图';
+      button.append(placeholder);
+    }
+    const label = document.createElement('span');
+    label.textContent = roi.label;
+    button.append(label);
+    button.addEventListener('click', () => selectImagePreviewRoi(index, button));
+    row.append(button);
+  });
+}
 
 function showReferencePreview(images, index) {
   const image = images[index];
   if (!image) return;
-  openImagePreview(image.image, image.name, undefined, {images, index});
+  openImagePreview(image.image, image.name, undefined, {images, index}, image.boxes ?? [], image.rois ?? null);
 }
 function moveReferencePreview(offset) {
   if (referencePreview) showReferencePreview(referencePreview.images, referencePreview.index + offset);
@@ -3582,7 +3725,7 @@ function moveReferencePreview(offset) {
 on('image-preview-previous', 'click', () => moveReferencePreview(-1));
 on('image-preview-next', 'click', () => moveReferencePreview(1));
 
-function openImagePreview(url, title, cropMm, gallery = null, boxes = []) {
+function openImagePreview(url, title, cropMm, gallery = null, boxes = [], rois = null) {
   referencePreview = gallery;
   byId('image-preview-navigation').hidden = !gallery;
   if (gallery) {
@@ -3595,11 +3738,13 @@ function openImagePreview(url, title, cropMm, gallery = null, boxes = []) {
   const image = byId('image-preview-content');
   const status = byId('image-preview-status');
   const heading = byId('image-preview-title');
-  byId('image-preview-boxes').replaceChildren(...boxes.map(bounds => {
+  byId('image-preview-boxes').replaceChildren(...boxes.map((bounds, index) => {
     const box = document.createElement('span');
+    box.dataset.roiIndex = index;
     for (const [edge, value] of Object.entries(bounds)) box.style[edge] = (100 * value) + '%';
     return box;
   }));
+  renderImagePreviewRois(rois);
   heading.textContent = heading.title = title;
   image.hidden = true;
   imagePreviewCropMm = cropMm;
@@ -3620,6 +3765,9 @@ function openImagePreview(url, title, cropMm, gallery = null, boxes = []) {
 }
 byId('image-preview-dialog').addEventListener('close', event => {
   referencePreview = null;
+  imagePreviewRoiItems = [];
+  byId('image-preview-rois').replaceChildren();
+  byId('image-preview-rois').hidden = true;
   byId('image-preview-navigation').hidden = true;
   const image = byId('image-preview-content');
   image.onload = image.onerror = null;
@@ -3628,7 +3776,7 @@ byId('image-preview-dialog').addEventListener('close', event => {
   byId('image-preview-window-toggle').textContent = '最大化';
 });
 
-function appendImageLink(cell, url, label, modal = false, cropMm) {
+function appendImageLink(cell, url, label, modal = false, cropMm, annotations = null, gallery = null, galleryIndex = -1) {
   if (!url) return;
   if (cell.childElementCount) cell.append(' · ');
   const link = document.createElement('a');
@@ -3636,7 +3784,8 @@ function appendImageLink(cell, url, label, modal = false, cropMm) {
   if (modal) {
     link.addEventListener('click', event => {
       event.preventDefault();
-      openImagePreview(url, label, cropMm);
+      if (gallery && galleryIndex >= 0) showReferencePreview(gallery, galleryIndex);
+      else openImagePreview(url, label, cropMm, null, annotations?.boxes ?? [], annotations?.rois ?? null);
     });
   } else {
     link.target = '_blank';
@@ -3647,7 +3796,7 @@ function appendImageLink(cell, url, label, modal = false, cropMm) {
   return link;
 }
 
-function appendResultThumbnail(container, url, label, cropMm) {
+function appendResultThumbnail(container, url, label, cropMm, annotations = null, gallery = null, galleryIndex = -1) {
   if (!url) return;
   const image = document.createElement('img');
   image.loading = 'lazy';
@@ -3656,7 +3805,7 @@ function appendResultThumbnail(container, url, label, cropMm) {
   image.height = 64;
   image.alt = '';
   image.src = url + '?thumbnail=true';
-  const link = appendImageLink(container, url, label, true, cropMm);
+  const link = appendImageLink(container, url, label, true, cropMm, annotations, gallery, galleryIndex);
   link.className = 'result-thumbnail';
   link.prepend(image);
 }
@@ -4287,24 +4436,25 @@ function renderMvsResults(status) {
   mvsMapStatus = status;
   drawMvsMap();
   const table = byId('mvs-results');
-  const existing = new Map(Array.from(table.rows, row => [row.dataset.resultId, row]));
+  table.replaceChildren();
+  const galleryImages = status.results.map(result => ({
+    id:String(result.id),
+    image:result.ng_original_image || result.ok_original_image,
+    name:`${result.camera_name} · ${result.frame == null ? '检测原图' : '帧 ' + result.frame}`,
+    ...resultPreviewAnnotations(result)
+  })).filter(item => item.image);
   for (const [index, result] of status.results.entries()) {
-    const id = String(result.id);
-    let row = existing.get(id);
-    if (row) {
-      existing.delete(id);
-    } else {
-      row = document.createElement('tr');
-      row.dataset.resultId = id;
-      cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
-      cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
-      appendDetectionTiming(cell(row, ''), result);
-      appendResultThumbnail(cell(row, ''), result.ng_original_image || result.ok_original_image, '查看原图');
-      cell(row, '').append(resultDisclosure(result));
-    }
-    if (table.rows[index] !== row) table.insertBefore(row, table.rows[index] ?? null);
+    const row = document.createElement('tr');
+    row.dataset.resultId = String(result.id);
+    cell(row, '#' + result.camera_number + ' · ' + result.camera_name + (result.frame == null ? '' : ' / ' + result.frame));
+    cell(row, result.verdict === 'INCOMPLETE' ? '未完成' : result.verdict);
+    appendDetectionTiming(cell(row, ''), result);
+    const galleryIndex = galleryImages.findIndex(item => item.id === String(result.id));
+    appendResultThumbnail(cell(row, ''), result.ng_original_image || result.ok_original_image, '查看原图',
+      undefined, resultPreviewAnnotations(result), galleryImages, galleryIndex);
+    cell(row, '').append(resultDisclosure(result));
+    table.append(row);
   }
-  for (const row of existing.values()) row.remove();
 }
 
 function updateMvsResultActions() {
@@ -5307,6 +5457,8 @@ let operatorSnapshot;
 let operatorPolling = false;
 let operatorAction = '';
 let operatorGalleryKey;
+let operatorNgImages = [];
+let operatorNgIndex = -1;
 const analysisMinutes = byId('analysis-minutes');
 const analysisClock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false});
 const analysisNumber = new Intl.NumberFormat('zh-CN');
@@ -5424,6 +5576,7 @@ function operatorPlaceholder() {
 }
 
 function renderOperatorGallery(results) {
+  operatorNgImages = results.filter(result => result.ng_original_image || result.full_frame_image);
   const key = results.map(result => result.id).join(',');
   if (operatorGalleryKey === key) return;
   operatorGalleryKey = key;
@@ -5448,31 +5601,41 @@ function renderOperatorGallery(results) {
     const time = new Date(result.created_at);
     date.textContent = Number.isNaN(time.getTime()) ? '' : operatorDate.format(time);
     card.append(label, date);
-    card.addEventListener('click', () => openOperatorNg(result));
+    card.addEventListener('click', () => openOperatorNg(result, operatorNgImages.indexOf(result)));
     return card;
   }));
 }
 
 function drawOperatorBoxes(result, highlight) {
   operatorBoxes.replaceChildren();
-  if (!result.ng_original_image || !operatorFrame.naturalWidth || !operatorFrame.naturalHeight) return;
+  if (!operatorFrame.naturalWidth || !operatorFrame.naturalHeight) return;
   const {naturalWidth:width, naturalHeight:height} = operatorFrame;
+  const frameWidth = Number(result.width) || width, frameHeight = Number(result.height) || height;
+  const fov = result.fov_mm;
+  const marginX = Array.isArray(fov) && Number(fov[0]) > 0 ? frameWidth / Number(fov[0]) : 0;
+  const marginY = Array.isArray(fov) && Number(fov[1]) > 0 ? frameHeight / Number(fov[1]) : 0;
   result.defects.forEach((defect, index) => {
     if (![defect.x, defect.y, defect.width, defect.height].every(Number.isFinite)) return;
-    const left = Math.max(0, defect.x), top = Math.max(0, defect.y);
-    const right = Math.min(width, defect.x + defect.width), bottom = Math.min(height, defect.y + defect.height);
+    const left = Math.max(0, defect.x - marginX), top = Math.max(0, defect.y - marginY);
+    const right = Math.min(frameWidth, defect.x + defect.width + marginX);
+    const bottom = Math.min(frameHeight, defect.y + defect.height + marginY);
     if (right <= left || bottom <= top) return;
     const box = document.createElement('span');
     box.className = 'ng-defect-box' + (index === highlight ? ' highlight' : '');
-    box.style.left = (100 * left / width) + '%';
-    box.style.top = (100 * top / height) + '%';
-    box.style.width = (100 * (right - left) / width) + '%';
-    box.style.height = (100 * (bottom - top) / height) + '%';
+    box.style.left = (100 * left / frameWidth) + '%';
+    box.style.top = (100 * top / frameHeight) + '%';
+    box.style.width = (100 * (right - left) / frameWidth) + '%';
+    box.style.height = (100 * (bottom - top) / frameHeight) + '%';
     operatorBoxes.append(box);
   });
 }
 
-function openOperatorNg(result) {
+function openOperatorNg(result, index = -1) {
+  operatorNgIndex = index;
+  const hasGallery = operatorNgImages.length > 0 && index >= 0;
+  byId('operator-ng-previous').disabled = !hasGallery || index <= 0;
+  byId('operator-ng-next').disabled = !hasGallery || index >= operatorNgImages.length - 1;
+  byId('operator-ng-position').textContent = hasGallery ? `${index + 1} / ${operatorNgImages.length}` : '';
   byId('release-ng-title').textContent = 'NG 详情 · ' + result.camera_name +
     (result.frame == null ? '' : ' · 帧 ' + result.frame);
   const status = byId('release-ng-frame-status');
@@ -5507,12 +5670,21 @@ function openOperatorNg(result) {
       highlight = index;
       for (const candidate of rois.children) candidate.setAttribute('aria-pressed', String(candidate === button));
       drawOperatorBoxes(result, highlight);
+      operatorBoxes.children[index]?.scrollIntoView({behavior:'smooth', block:'center', inline:'center'});
     });
     rois.append(button);
   });
   if (!rois.children.length) rois.textContent = '这条记录没有保存缺陷 ROI。';
   operatorDialog.showModal();
 }
+
+function moveOperatorNg(offset) {
+  const next = operatorNgIndex + offset;
+  if (next < 0 || next >= operatorNgImages.length) return;
+  openOperatorNg(operatorNgImages[next], next);
+}
+on('operator-ng-previous', 'click', () => moveOperatorNg(-1));
+on('operator-ng-next', 'click', () => moveOperatorNg(1));
 
 async function refreshOperator() {
   if (operatorPage.hidden || operatorPolling || operatorAction) return;
