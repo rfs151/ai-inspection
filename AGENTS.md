@@ -12,6 +12,12 @@
 - `./ctl.sh build-cpu` builds the CPU engine. `./ctl.sh build` enables CUDA and requires a compatible CUDA Toolkit and CUDA-enabled OpenCV build. For physical Hikrobot devices, install the MVS SDK before building. CMake looks in `/opt/MVS` by default.
 - `./ctl.sh start` starts the Web service in the foreground on port 8100 by default. `./ctl.sh collector-start` starts the configured collector processes. Use `./ctl.sh collector-status` to check them. Use the same `INSPECTION_DATA` path for both services and an isolated data directory for development.
 
+## Nsight Systems
+
+- Use the installed Nsight Systems CLI at `/opt/nvidia/nsight-systems-cli/2026.6.1/target-linux-x64/nsys` for profiling. The `nsys` found through `PATH` may be an older version that cannot capture CUDA data with the installed driver.
+- Pass that absolute path explicitly with `--nsys /opt/nvidia/nsight-systems-cli/2026.6.1/target-linux-x64/nsys` to `scripts/nsys/profile.py` or `scripts/nsys/stats.py`. Do not rely on automatic `PATH` selection for profiling.
+- Before profiling, check the CLI version with `/opt/nvidia/nsight-systems-cli/2026.6.1/target-linux-x64/nsys --version`.
+
 ### After Every Code Change
 
 Run the build automatically after completing any code change. Use `./ctl.sh build` for CUDA deployments or `./ctl.sh build-cpu` for CPU deployments. On success, restart Web with `./ctl.sh restart` and restart affected running collector groups with `./ctl.sh collector-restart <group>`. Verify both service states and report the outcome. If the build fails, report the error and leave the running services in place.

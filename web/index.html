@@ -3604,7 +3604,20 @@ function selectImagePreviewRoi(index, button) {
   box.classList.add('active');
   const viewport = byId('image-preview-viewport');
   const view = viewport.getBoundingClientRect();
-  const bounds = box.getBoundingClientRect();
+  let bounds = box.getBoundingClientRect();
+  const image = byId('image-preview-content');
+  if (image.naturalWidth && image.naturalHeight && bounds.width > 0 && bounds.height > 0 &&
+      (bounds.width < image.getBoundingClientRect().width * 0.3 ||
+       bounds.height < image.getBoundingClientRect().height * 0.3)) {
+    const frame = image.getBoundingClientRect();
+    const currentScale = frame.width / (imagePreviewTurns % 2 ? image.naturalHeight : image.naturalWidth);
+    const zoom = Math.min(8, currentScale * Math.max(
+      frame.width * 0.3 / bounds.width, frame.height * 0.3 / bounds.height));
+    if (zoom > imagePreviewZoom) {
+      setImagePreviewScale(zoom);
+      bounds = box.getBoundingClientRect();
+    }
+  }
   viewport.scrollBy({left:bounds.left + bounds.width / 2 - (view.left + viewport.clientWidth / 2),
     top:bounds.top + bounds.height / 2 - (view.top + viewport.clientHeight / 2), behavior:'smooth'});
 }
