@@ -40,6 +40,9 @@ struct MaskComponent {
 #include <optional>
 #include <opencv2/cudafilters.hpp>
 
+cv::MatAllocator* pinned_frame_allocator();
+bool is_pinned_frame(const cv::Mat& frame);
+
 struct CudaFrameFallback {
     const char* reason;
 };

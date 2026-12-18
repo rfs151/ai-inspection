@@ -20,9 +20,22 @@ namespace inspection_cuda {
 void label_components(const cv::cuda::GpuMat&, cv::cuda::GpuMat&, unsigned char*, cudaStream_t);
 }
 
+cv::MatAllocator* pinned_frame_allocator() {
+    static auto* allocator = cv::cuda::HostMem::getAllocator(cv::cuda::HostMem::PAGE_LOCKED);
+    return allocator;
+}
+
+bool is_pinned_frame(const cv::Mat& frame) {
+    return frame.u && frame.u->currAllocator == pinned_frame_allocator();
+}
+
 namespace {
 void upload_pinned(const cv::Mat& src, cv::cuda::GpuMat& dst, cv::cuda::HostMem& memory,
                    cv::cuda::Stream& stream) {
+    if (is_pinned_frame(src)) {
+        dst.upload(src, stream);
+        return;
+    }
     memory.create(src.size(), src.type());
     src.copyTo(memory.createMatHeader());
     dst.upload(memory, stream);
@@ -577,13 +590,16 @@ cv::Mat CudaDetection::mono_input_buffer(cv::Size size) {
 }
 
 const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame, CudaDetection* color) {
-    // CPU conversion can write directly into the pinned upload buffer.
-    if (frame.data != host_input_.data) {
+    // The capture lease survives all streams using this frame. CPU Mono8
+    // conversion already writes into host_input_ and needs no staging copy.
+    const bool direct = is_pinned_frame(frame);
+    if (!direct && frame.data != host_input_.data) {
         host_input_.create(frame.size(), frame.type());
         frame.copyTo(host_input_.createMatHeader());
     }
     start_phase(CudaPhase::upload);
-    input_.upload(host_input_, stream_);
+    if (direct) input_.upload(frame, stream_);
+    else input_.upload(host_input_, stream_);
     end_phase(CudaPhase::upload);
     if (color) {
         if (!uploaded_) uploaded_.emplace(cv::cuda::Event::DISABLE_TIMING);

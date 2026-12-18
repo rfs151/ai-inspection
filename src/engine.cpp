@@ -376,6 +376,7 @@ struct Inspection {
     bool gpu_fallback_skipped = false;
     bool used_cuda = false;
     bool used_cpu_mono_upload = false;
+    bool pinned_capture_upload = false;
     MonoConversion mono_conversion;
     bool used_fast_blackhat = false;
     bool used_fused_fast_blackhat = false;
@@ -534,6 +535,17 @@ static bool reflection_damage() {
     return engine_context && engine_context->options.reflection_damage.value_or(false);
 }
 
+#ifdef WITH_OPENCV_CUDA
+static bool cpu_mono_upload(const Recipe& recipe) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("INSPECTION_CPU_MONO_BEFORE_UPLOAD");
+        return value && std::string_view(value) == "1";
+    }();
+    return !recipe.has('s') && (engine_context
+        ? engine_context->options.cpu_mono_before_upload.value_or(false) : enabled);
+}
+#endif
+
 static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe& recipe,
                           CudaDetection* gpu, CudaDetection* color_gpu = nullptr) {
 #ifndef WITH_OPENCV_CUDA
@@ -553,12 +565,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     auto* timing = result.timing ? &*result.timing : nullptr;
     cv::Mat luma;
 #ifdef WITH_OPENCV_CUDA
-    static const bool default_cpu_mono = [] {
-        const char* value = std::getenv("INSPECTION_CPU_MONO_BEFORE_UPLOAD");
-        return value && std::string_view(value) == "1";
-    }();
-    const bool cpu_mono = gpu && grayscale && !recipe.has('s') && image.channels() > 1 &&
-        (engine_context ? engine_context->options.cpu_mono_before_upload.value_or(false) : default_cpu_mono);
+    const bool cpu_mono = gpu && grayscale && image.channels() > 1 && cpu_mono_upload(recipe);
     if (cpu_mono) {
         const DetectionTimer timer(timing ? &timing->host_grayscale : nullptr);
         luma = gpu->mono_input_buffer(image.size());
@@ -1123,6 +1130,7 @@ static void inspect(Inspection& result, const cv::Mat& image, const Recipe& reci
                     if (color) color->read_profile(timing.cuda, timing.labels ? &*timing.labels : nullptr);
                     timing.host_label_batch_wait = gpu.batch_wait_ms();
                 }
+                result.pinned_capture_upload = !result.used_cpu_mono_upload && is_pinned_frame(image);
                 result.used_fast_blackhat = gpu.used_fast_blackhat();
                 result.used_fused_fast_blackhat = gpu.used_fused_fast_blackhat();
             } catch (...) {
@@ -1269,6 +1277,7 @@ static void publish_inspection(const Inspection& result) {
     }
     const char* backend = result.gpu_fallback_skipped ? "gpu_skipped" : result.used_cuda ? "gpu" : "cpu";
     json << ",\"detection_backend\":\"" << backend << '"';
+    if (result.used_cuda && result.pinned_capture_upload) json << ",\"pinned_capture_upload\":true";
     if (result.used_cuda && result.used_cpu_mono_upload) {
         json << ",\"cpu_mono_before_upload\":true,\"cpu_mono_threads\":" << result.mono_conversion.threads
              << ",\"cpu_mono_avx2\":" << (result.mono_conversion.avx2 ? "true" : "false");
@@ -1384,7 +1393,7 @@ struct PipelineCounters {
 };
 
 struct CapturedFrame {
-    std::shared_ptr<cv::Mat> image;
+    std::shared_ptr<FramePool::Buffer> image;
     unsigned long index;
     uint64_t frame;
     const char* sample_kind;
@@ -1444,6 +1453,7 @@ public:
             detect_stage_times_.try_emplace(stage);
         for (const char* stage : cuda_phase_names) detect_stage_times_.try_emplace(stage);
         for (const char* stage : {"evidence_write", "result_publish"}) write_stage_times_.try_emplace(stage);
+        pool_.prepare_upload_buffers(warmup_image_, capture_allocator(warmup_image_.channels()));
         resize(detectors, writers);
         if (!warmup_image_.empty()) {
             std::unique_lock lock(warmup_mutex_);
@@ -1490,8 +1500,8 @@ public:
 
     PipelineCounters counters;
 
-    std::shared_ptr<cv::Mat> acquire() {
-        auto slot = pool_.acquire();
+    std::shared_ptr<FramePool::Buffer> acquire(int channels) {
+        auto slot = pool_.acquire(capture_allocator(channels));
         if (!slot) ++counters.pool_drops;
         return slot;
     }
@@ -1504,6 +1514,15 @@ public:
 
 private:
     EngineContext* context_ = engine_context;
+    cv::MatAllocator* capture_allocator(int channels) const {
+#ifdef WITH_OPENCV_CUDA
+        if (gpu_capture_ && (channels == 1 || !convert_to_mono_)) return pinned_frame_allocator();
+#else
+        (void)channels;
+#endif
+        return nullptr;
+    }
+
     void warm_detector(const cv::Mat& image) {
         try {
             const bool gpu = cuda_requested();
@@ -1601,7 +1620,7 @@ private:
             result.position_frame = frame.position_frame;
             result.roll_y_mm = frame.roll_y_mm;
             result.captured_at_ms = frame.captured_at_ms;
-            result.size = frame.image->size();
+            result.size = frame.image->pixels.size();
             result.fov = fov_;
             result.placement = placement_;
             result.sample_kind = frame.sample_kind;
@@ -1611,7 +1630,7 @@ private:
                 Clock::now() - frame.queued_at).count();
             try {
                 if (detect_delay_) std::this_thread::sleep_for(std::chrono::milliseconds(detect_delay_));
-                inspect(result, *frame.image, recipe_);
+                inspect(result, frame.image->pixels, recipe_);
                 detect_times_.add(result.elapsed_ms);
                 record_detection_stages(result);
                 if (result.gpu_fallback_skipped) ++counters.gpu_fallback_drops;
@@ -1623,15 +1642,7 @@ private:
                 ++counters.detection_errors;
             }
             if (!result.detect_error && (!result.defects.empty() || save_ok_images_)) {
-                // Transfer the pixels, not the capture slot. The next acquisition
-                // reuses a completed writer's buffer or allocates one on first use.
-                result.frame_original = originals_.acquire();
-                if (!result.frame_original) {
-                    frame.image.reset();
-                    ++counters.writer_drops;
-                    continue;
-                }
-                std::swap(*frame.image, *result.frame_original);
+                result.frame_original = pool_.handoff(frame.image);
             }
             frame.image.reset();
             counters.evidence_omitted += result.evidence_omitted;
@@ -1720,10 +1731,12 @@ private:
     const PipelineLimits limits_ = context_ ? context_->limits : PipelineLimits{};
     const bool save_ok_images_ = context_ && context_->options.save_ok_images.value_or(false);
     const bool save_lossless_ = context_ && context_->options.save_ok_original.value_or(false);
-    FramePool pool_{limits_.frame_pool};
-    // Lazily allocated slots cover queued jobs, active writers and one handoff
-    // per detector, including live worker-count changes in area simulation.
-    FramePool originals_{limits_.writer_queue + max_writer_threads + 4};
+#ifdef WITH_OPENCV_CUDA
+    const bool gpu_capture_ = cuda_requested() && cuda_device_count() > 0;
+    const bool convert_to_mono_ = cpu_mono_upload(recipe_);
+#endif
+    // Include buffers for queued originals, active writers and detector handoffs.
+    FramePool pool_{limits_.frame_pool, limits_.writer_queue + max_writer_threads + 4};
     BoundedQueue<CapturedFrame> captures_{limits_.capture_queue};
     BoundedQueue<Inspection> results_{limits_.writer_queue};
     std::atomic_bool writer_failed_{false};
@@ -1904,11 +1917,11 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
         const auto now = Clock::now();
         const auto started = std::max(next_frame_deadline, now);
         next_frame_deadline = started + frame_period;
-        auto image = pipeline.acquire();
+        auto image = pipeline.acquire(clean.channels());
         const auto& source = (index & 1) ? mirrors.horizontal : clean;
-        if (image) image->create(height, width, clean.type());
+        if (image) image->pixels.create(height, width, clean.type());
         for (int y = 0; y < height && !engine_stopping(); ++y) {
-            if (image) source.row((index & 2) ? height - 1 - y : y).copyTo(image->row(y));
+            if (image) source.row((index & 2) ? height - 1 - y : y).copyTo(image->pixels.row(y));
             const int rows = y + 1;
             if (rows % batch == 0 || rows == height) {
                 const std::chrono::duration<double> target(double(rows) / line_rate);
@@ -1950,7 +1963,7 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
                     }
             }
             if (injected) {
-                draw_line_sample(*image, injected, fov, rng);
+                draw_line_sample(image->pixels, injected, fov, rng);
                 sample_kind = injected == 'b' ? "black_spot" : injected == 'h' ? "hair" :
                               injected == 'd' ? "torn" : "stained";
             }
@@ -2101,9 +2114,9 @@ static void simulate_area(char** args, Recipe recipe, std::array<int, 3> threads
             if (state == BoundedQueue<uint64_t>::Read::timeout) continue;
             try {
                 ++pipeline.counters.received;
-                auto image = pipeline.acquire();
+                auto image = pipeline.acquire(sample.clean.channels());
                 if (!image) continue;
-                sample.draw_frame(*image, k * pitch - offset_y);
+                sample.draw_frame(image->pixels, k * pitch - offset_y);
                 pipeline.submit({std::move(image), static_cast<unsigned long>(k + 1), k + 1, "area_roll", k});
             } catch (const std::exception& error) {
                 ++pipeline.counters.convert_errors;
@@ -2938,7 +2951,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                               scan.placement.y;
         ++counters.received;
         ++index;
-        std::shared_ptr<cv::Mat> image;
+        std::shared_ptr<FramePool::Buffer> image;
         std::vector<SimulatedDefect> simulated_defect;
         const auto info = frame.stFrameInfo;
         const uint64_t frame_number = info.nFrameNum;
@@ -2974,9 +2987,9 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                 ++counters.convert_errors;
                 continue;
             }
-            image = pipeline ? pipeline->acquire() : std::make_shared<cv::Mat>();
-            if (!image) continue;
             const bool mono = info.enPixelType == PixelType_Gvsp_Mono8 && source_size == size;
+            image = pipeline ? pipeline->acquire(mono ? 1 : 3) : std::make_shared<FramePool::Buffer>();
+            if (!image) continue;
             if (simulation && (simulation->size() != cv::Size(info.nWidth, info.nHeight) ||
                                simulation->channels() != (mono ? 1 : 3)))
                 throw std::runtime_error("仿真底图尺寸或色彩通道与相机实际输出不同");
@@ -2984,12 +2997,12 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                 if (simulation) {
                     const auto injection = engine_context && engine_context->take_injection
                         ? engine_context->take_injection() : DefectInjection{};
-                    simulated_defect = simulation->draw(*image, injection, capture_recipe, scan.fov, (index - 1) % 4);
+                    simulated_defect = simulation->draw(image->pixels, injection, capture_recipe, scan.fov, (index - 1) % 4);
                 } else if (mono) {
-                    image->create(info.nHeight, info.nWidth, CV_8UC1);
-                    std::copy_n(frame.pBufAddr, size, image->data);
+                    image->pixels.create(info.nHeight, info.nWidth, CV_8UC1);
+                    std::copy_n(frame.pBufAddr, size, image->pixels.data);
                 } else {
-                    image->create(info.nHeight, info.nWidth, CV_8UC3);
+                    image->pixels.create(info.nHeight, info.nWidth, CV_8UC3);
                     MV_CC_PIXEL_CONVERT_PARAM_EX convert{};
                     convert.nWidth = info.nWidth;
                     convert.nHeight = info.nHeight;
@@ -2997,7 +3010,7 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
                     convert.pSrcData = frame.pBufAddr;
                     convert.nSrcDataLen = source_size;
                     convert.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
-                    convert.pDstBuffer = image->data;
+                    convert.pDstBuffer = image->pixels.data;
                     convert.nDstBufferSize = size * 3;
                     check(MV_CC_ConvertPixelTypeEx(camera.handle, &convert), "Convert camera pixels");
                     if (convert.nDstLen != size * 3) throw std::runtime_error("Unexpected converted frame length");
@@ -3009,16 +3022,16 @@ static void capture(char** args, const Recipe& recipe, const CameraScan& scan = 
             }
         }
         if (!reference_only && engine_context && engine_context->save_reference_sample)
-            engine_context->save_reference_sample(*image, frame_number);
+            engine_context->save_reference_sample(image->pixels, frame_number);
         if (reference_only) {
             {
                 std::lock_guard lock(open_mutex);
                 camera.close();
             }
-            if (!cv::imwrite(output.string(), *image, {cv::IMWRITE_PNG_COMPRESSION, 1}))
+            if (!cv::imwrite(output.string(), image->pixels, {cv::IMWRITE_PNG_COMPRESSION, 1}))
                 throw std::runtime_error("无法写入参考图");
-            send_result("{\"width\":" + std::to_string(image->cols) +
-                        ",\"height\":" + std::to_string(image->rows) + "}");
+            send_result("{\"width\":" + std::to_string(image->pixels.cols) +
+                        ",\"height\":" + std::to_string(image->pixels.rows) + "}");
             return;
         }
         pipeline->submit({std::move(image), index, frame_number,

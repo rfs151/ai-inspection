@@ -66,24 +66,64 @@ private:
     std::deque<T> items_;
 };
 
+// Capture and writers share reusable pixel buffers. A handoff releases the
+// capture quota immediately, but the buffer stays busy until its writer exits.
 class FramePool {
 public:
-    explicit FramePool(size_t capacity) : slots_(capacity) {}
+    struct Buffer {
+        cv::Mat pixels;
+    private:
+        friend class FramePool;
+        bool writing = false;
+        std::atomic_bool busy{false};
+    };
 
-    std::shared_ptr<cv::Mat> acquire() {
-        for (auto& slot : slots_) {
+    FramePool(size_t capacity, size_t writer_slots)
+        : slots_(capacity + writer_slots), available_(capacity), upload_slots_(std::min<size_t>(capacity, 3)) {}
+
+    // Allocate before acquisition starts. cudaHostAlloc during capture can
+    // stall an in-flight upload long enough to fill the detection queue.
+    void prepare_upload_buffers(const cv::Mat& sample, cv::MatAllocator* allocator) {
+        if (!allocator || sample.empty()) return;
+        for (size_t i = 0; i < upload_slots_; ++i) {
+            auto& pixels = slots_[i].pixels;
+            pixels.allocator = allocator;
+            pixels.create(sample.size(), sample.type());
+        }
+    }
+
+    std::shared_ptr<Buffer> acquire(cv::MatAllocator* upload_allocator) {
+        size_t remaining = available_.load();
+        do {
+            if (!remaining) return {};
+        } while (!available_.compare_exchange_weak(remaining, remaining - 1));
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            auto& slot = slots_[i];
             bool available = false;
-            if (slot.in_use.compare_exchange_strong(available, true)) {
-                return {&slot.image, [entry = &slot](cv::Mat*) { entry->in_use.store(false); }};
+            if (slot.busy.compare_exchange_strong(available, true)) {
+                // Pin only the first few buffers, even when writers fall behind.
+                // Mat::create falls back to the default allocator on failure.
+                if (i < upload_slots_ && slot.pixels.empty()) slot.pixels.allocator = upload_allocator;
+                return {&slot, [this](Buffer* buffer) {
+                    const bool writing = buffer->writing;
+                    buffer->writing = false;
+                    buffer->busy.store(false);
+                    if (!writing) ++available_;
+                }};
             }
         }
+        ++available_;
         return {};
     }
 
+    std::shared_ptr<cv::Mat> handoff(const std::shared_ptr<Buffer>& buffer) {
+        buffer->writing = true;
+        ++available_;
+        return {buffer, &buffer->pixels};
+    }
+
 private:
-    struct Slot {
-        cv::Mat image;
-        std::atomic_bool in_use{false};
-    };
-    std::vector<Slot> slots_;
+    std::vector<Buffer> slots_;
+    std::atomic_size_t available_;
+    const size_t upload_slots_;
 };
