@@ -115,9 +115,9 @@ void system_settings(httplib::Server& server, const std::filesystem::path& data)
                 if (available) {
                     db.select("SELECT visible_menus,save_original,save_ok_images FROM workbench_settings WHERE id=1",
                               [&](sqlite3_stmt* row) {
-                                  save_ok = sqlite3_column_int(row, 2) != 0;
+                                  save_ok = sqlite3_column_int64(row, 2) != 0;
                                   menus = parse(web_database::column(row, 0));
-                                  put(result.get(), "save_original", boolean(sqlite3_column_int(row, 1) != 0));
+                                  put(result.get(), "save_original", boolean(sqlite3_column_int64(row, 1) != 0));
                               });
                 }
                 put(result.get(), "save_ok_images", boolean(save_ok));
