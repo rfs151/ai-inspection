@@ -370,7 +370,7 @@ void image_file(Response& response, const fs::path& path, bool original, bool th
         jpeg(response, load_image(path), true);
         return;
     }
-    response.set_file_content(path.string(), original ? "image/png" : "image/jpeg");
+    response.set_file_content(path.string(), path.extension() == ".png" ? "image/png" : "image/jpeg");
     if (original) response.set_header("Content-Disposition", std::string(download ? "attachment" : "inline") +
                                       "; filename=\"" + path.filename().string() + "\"");
 }
@@ -378,8 +378,8 @@ void image_file(Response& response, const fs::path& path, bool original, bool th
 void frame_image(const fs::path& data, const Request& request, Response& response)
 {
     static const std::regex full(R"([0-9]+-full-frame\.jpg)");
-    static const std::regex ok(R"([0-9]+-ok-original\.png)");
-    static const std::regex ng(R"([0-9]+-ng-original\.png)");
+    static const std::regex ok(R"([0-9]+-ok-original\.(?:png|jpg))");
+    static const std::regex ng(R"([0-9]+-ng-original\.(?:png|jpg))");
     const auto kind = request.matches[2].str();
     const bool original = kind != "full-frame-image";
     const bool is_ok = kind == "ok-original";
@@ -523,7 +523,7 @@ private:
     void delete_files(Database& db)
     {
         static const std::regex run(R"([0-9a-f]{32})");
-        static const std::regex image(R"([0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-full-frame\.jpg|-(?:ng|ok)-original\.png))");
+        static const std::regex image(R"([0-9]+(?:(?:-[0-9]+)?(?:-original)?\.jpg|-full-frame\.jpg|-(?:ng|ok)-original\.(?:png|jpg)))");
         const auto runs = fs::weakly_canonical(data_ / "runs");
         Id after = 0;
         for (;;) {

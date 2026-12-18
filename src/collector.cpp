@@ -312,6 +312,7 @@ struct Job {
     Json line_rate_sdk = own(cJSON_CreateNull());
     int width = 0, height = 0;
     double actual_fps = -1, actual_detect = -1, actual_output = -1;
+    double average_fps = -1, average_detect = -1, average_output = -1;
     std::string backend;
     std::string reference_capture_directory;
     int reference_capture_limit = 0, reference_capture_saved = 0;
@@ -446,7 +447,8 @@ public:
                 std::string value = "threads";
                 for (int i = 0; i < 3; ++i) {
                     const double count = number(cJSON_GetArrayItem(counts, i));
-                    if (!(count >= 1 && count <= 4) || count != int(count)) throw RpcError(422, "线程数必须为 1–4");
+                    if (!(count >= 1 && count <= (i == 2 ? max_writer_threads : 4)) || count != int(count))
+                        throw RpcError(422, "采集和检测线程数须为 1–4，写盘线程数须为 1–10");
                     value += " " + std::to_string(int(count));
                 }
                 if (job.commands.size() >= 32) throw RpcError(429, "仿真控制队列已满");
@@ -528,6 +530,9 @@ private:
         put(state.get(), "actual_fps", job.actual_fps < 0 ? copy(nullptr) : num(job.actual_fps));
         put(state.get(), "actual_detect_fps", job.actual_detect < 0 ? copy(nullptr) : num(job.actual_detect));
         put(state.get(), "actual_output_fps", job.actual_output < 0 ? copy(nullptr) : num(job.actual_output));
+        put(state.get(), "average_fps", job.average_fps < 0 ? copy(nullptr) : num(job.average_fps));
+        put(state.get(), "average_detect_fps", job.average_detect < 0 ? copy(nullptr) : num(job.average_detect));
+        put(state.get(), "average_output_fps", job.average_output < 0 ? copy(nullptr) : num(job.average_output));
         put(result.get(), "public", std::move(state));
         put(result.get(), "active", boolean(active));
         put(result.get(), "stopping", boolean(job.cancelled && active));
@@ -717,6 +722,7 @@ private:
                 job->width = job->height = 0;
                 job->metrics = object();
                 job->actual_fps = job->actual_detect = job->actual_output = -1;
+                job->average_fps = job->average_detect = job->average_output = -1;
                 job->backend.clear();
             }
             try {
@@ -730,8 +736,22 @@ private:
                 args[job->path_index + 1] = path.string();
                 Json previous = object();
                 double previous_time = -1;
+                Json run_start_metrics = object();
+                double run_start_time = -1;
                 EngineContext context;
                 context.cuda = job->cuda;
+                const auto camera_number = static_cast<int>(number(get(job->specification.get(), "camera_number")));
+                if (camera_number > 0)
+                    context.current_reference = data_ / "reference-samples" / std::to_string(camera_number) / "mean/current.png";
+                if (const auto* settings = get(job->specification.get(), "collection_settings")) {
+                    const auto threads = [settings](const char* name, int limit) -> std::optional<int> {
+                        const double value = number(get(settings, name));
+                        if (value >= 1 && value <= limit && value == int(value)) return int(value);
+                        return std::nullopt;
+                    };
+                    context.detect_threads = threads("detect_threads", 4);
+                    context.writer_threads = threads("writer_threads", max_writer_threads);
+                }
                 context.limits = job->limits;
                 context.options = detection_options(job->specification.get());
                 context.cancelled = &job->cancelled;
@@ -781,15 +801,34 @@ private:
                         {
                             std::lock_guard lock(job->mutex);
                             job->metrics = copy(metrics);
-                            if (previous_time < 0 || sample - previous_time >= 500) {
+                            if (run_start_time < 0) {
+                                run_start_time = sample;
+                                run_start_metrics = copy(metrics);
+                            } else if (sample > run_start_time) {
+                                const double elapsed = sample - run_start_time;
+                                auto average = [&](const char* key) {
+                                    return std::max(0.0, number(get(metrics, key)) -
+                                        number(get(run_start_metrics.get(), key))) * 1000 / elapsed;
+                                };
+                                job->average_fps = average("received");
+                                job->average_detect = average("detected");
+                                job->average_output = average("output");
+                            }
+                            if (previous_time < 0) {
+                                previous_time = sample;
+                                previous = copy(metrics);
+                            } else if (sample - previous_time >= 500) {
                                 if (previous_time >= 0) {
                                     auto rate = [&](const char* key) {
                                         return (number(get(metrics, key)) - number(get(previous.get(), key))) * 1000 /
                                                (sample - previous_time);
                                     };
-                                    job->actual_fps = rate("received");
-                                    job->actual_detect = rate("detected");
-                                    job->actual_output = rate("output");
+                                    if (number(get(metrics, "received")) > number(get(previous.get(), "received")))
+                                        job->actual_fps = rate("received");
+                                    if (number(get(metrics, "detected")) > number(get(previous.get(), "detected")))
+                                        job->actual_detect = rate("detected");
+                                    if (number(get(metrics, "output")) > number(get(previous.get(), "output")))
+                                        job->actual_output = rate("output");
                                 }
                                 previous_time = sample;
                                 previous = copy(metrics);
@@ -893,10 +932,15 @@ private:
             if (cJSON_IsNumber(value)) return static_cast<int>(cJSON_GetNumberValue(value));
             return std::nullopt;
         };
-        return {flag("cpu_fast_blackhat"), flag("fast_blackhat"), flag("fused_fast_blackhat"), flag("batch_ccl"),
+        return {flag("cpu_fast_blackhat"), flag("large_dark_mask"), flag("reflection_damage"), flag("rgb_stain"),
+                flag("rgb_stain_downsample"),
+                flag("fast_blackhat"), flag("fused_fast_blackhat"), flag("batch_ccl"),
                 flag("batch_component_masks"), flag("gpu_evidence_crop"), flag("gpu_geometry"),
-                flag("profile"), flag("profile_ccl"), flag("warmup"), integer("max_evidence_images"),
-                flag("save_full_frame_on_evidence_limit"), flag("skip_on_fallback"), flag("save_ok_original")};
+                flag("cpu_mono_before_upload"), flag("cpu_mono_parallel"), flag("cpu_mono_avx2"),
+                flag("profile"), flag("profile_ccl"), flag("warmup"),
+                integer("max_evidence_images"),
+                flag("save_full_frame_on_evidence_limit"), flag("skip_on_fallback"), flag("save_ok_original"),
+                flag("save_ok_images")};
     }
 
     Json execute(const cJSON* command) {
@@ -908,10 +952,10 @@ private:
             name != "trial-replay") throw RpcError(422, "不支持该引擎命令");
         std::string payload;
         EngineContext context;
+        if (name == "replay") context.options = detection_options(command);
         if (name == "trial-replay") {
             context.cuda = cJSON_IsTrue(get(command, "gpu")) ? 1 : 0;
             context.options = detection_options(command);
-            context.trial_transmitted = cJSON_IsTrue(get(command, "transmitted"));
         }
         context.emit = [&](const std::string& line) { payload = line; };
         try {

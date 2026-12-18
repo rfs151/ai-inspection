@@ -87,15 +87,22 @@ void system_settings(httplib::Server& server, const std::filesystem::path& data)
                     const auto id = text(cJSON_GetArrayItem(menus, i));
                     valid = allowed.count(id) && seen.insert(id).second;
                 }
-                if (!valid) {
+                const auto* original = get(input.get(), "save_original");
+                const auto* save_ok = get(input.get(), "save_ok_images");
+                if (!valid || (original && !cJSON_IsTrue(original) && !cJSON_IsFalse(original)) ||
+                    (save_ok && !cJSON_IsTrue(save_ok) && !cJSON_IsFalse(save_ok))) {
                     response.status = 422;
-                    put(result.get(), "detail", str("发布菜单配置无效"));
+                    put(result.get(), "detail", str("系统配置无效"));
                 } else {
                     web_database::Database db(database, web_database::Mode::write);
-                    db.execute("CREATE TABLE IF NOT EXISTS workbench_settings "
-                               "(id INTEGER PRIMARY KEY CHECK(id=1), visible_menus TEXT NOT NULL)");
-                    db.execute("INSERT INTO workbench_settings VALUES (1, ?) "
-                               "ON CONFLICT(id) DO UPDATE SET visible_menus=excluded.visible_menus", {dump(menus)});
+                    db.execute("INSERT INTO workbench_settings(id,visible_menus,save_original,save_ok_images) "
+                               "VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET visible_menus=excluded.visible_menus, "
+                               "save_original=CASE WHEN ? THEN excluded.save_original ELSE save_original END, "
+                               "save_ok_images=CASE WHEN ? THEN excluded.save_ok_images ELSE save_ok_images END",
+                               {dump(menus), cJSON_IsTrue(original) ? "1" : "0", cJSON_IsTrue(save_ok) ? "1" : "0",
+                                original ? "1" : "0", save_ok ? "1" : "0"});
+                    if (original) put(result.get(), "save_original", copy(original));
+                    if (save_ok) put(result.get(), "save_ok_images", copy(save_ok));
                     put(result.get(), "visible_menus", copy(menus));
                 }
             } else {
@@ -104,10 +111,16 @@ void system_settings(httplib::Server& server, const std::filesystem::path& data)
                 db.select("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                           [&](sqlite3_stmt*) { available = true; }, {table});
                 auto menus = copy(nullptr);
+                bool save_ok = false;
                 if (available) {
-                    db.select("SELECT visible_menus FROM workbench_settings WHERE id=1",
-                              [&](sqlite3_stmt* row) { menus = parse(web_database::column(row, 0)); });
+                    db.select("SELECT visible_menus,save_original,save_ok_images FROM workbench_settings WHERE id=1",
+                              [&](sqlite3_stmt* row) {
+                                  save_ok = sqlite3_column_int(row, 2) != 0;
+                                  menus = parse(web_database::column(row, 0));
+                                  put(result.get(), "save_original", boolean(sqlite3_column_int(row, 1) != 0));
+                              });
                 }
+                put(result.get(), "save_ok_images", boolean(save_ok));
                 put(result.get(), "visible_menus", std::move(menus));
             }
         } catch (const std::exception& error) {
@@ -151,7 +164,7 @@ void operation_logs(httplib::Server& server, const std::filesystem::path& data)
         if (request.method == "GET" || request.method == "HEAD" || request.method == "OPTIONS") return;
         const auto& path = request.path;
         const char* subject = nullptr;
-        if (path == "/api/system-settings") subject = "发布菜单设置";
+        if (path == "/api/system-settings") subject = "系统设置";
         else if (path == "/api/plc/settings") subject = "PLC 配置";
         else if (path == "/api/camera-layout-selection" || path.rfind("/api/camera-layouts", 0) == 0) subject = "相机布局";
         else if (path == "/api/collector-settings") subject = "采集配置";

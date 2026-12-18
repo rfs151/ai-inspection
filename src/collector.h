@@ -11,14 +11,19 @@
 
 namespace cv { class Mat; }
 
+inline constexpr int max_writer_threads = 10;
+
 struct DetectionOptions {
-    std::optional<bool> cpu_fast_blackhat, fast_blackhat, fused_fast_blackhat, batch_ccl, batch_component_masks;
-    std::optional<bool> gpu_evidence_crop, gpu_geometry, profile, profile_ccl;
+    std::optional<bool> cpu_fast_blackhat, large_dark_mask, reflection_damage, rgb_stain, rgb_stain_downsample;
+    std::optional<bool> fast_blackhat, fused_fast_blackhat, batch_ccl, batch_component_masks;
+    std::optional<bool> gpu_evidence_crop, gpu_geometry, cpu_mono_before_upload;
+    std::optional<bool> cpu_mono_parallel, cpu_mono_avx2, profile, profile_ccl;
     std::optional<bool> warmup;
     std::optional<int> max_evidence_images;
     std::optional<bool> save_full_frame_on_evidence_limit;
     std::optional<bool> skip_on_fallback;
     std::optional<bool> save_ok_original;
+    std::optional<bool> save_ok_images;
 };
 
 struct PipelineLimits {
@@ -44,7 +49,8 @@ struct EngineContext {
     std::function<void(const cv::Mat&, std::uint64_t)> save_reference_sample;
     const std::atomic_bool* cancelled = nullptr;
     int cuda = -1;
-    bool trial_transmitted = false;
+    std::optional<int> detect_threads, writer_threads;
+    std::filesystem::path current_reference;
     DetectionOptions options;
     PipelineLimits limits;
 };

@@ -116,9 +116,10 @@ Configuration read_configuration(const fs::path& data)
         if (!id.empty()) selected.emplace(id, number(get(assignments.get(), id.c_str())));
     }
     const int default_group = config.groups.empty() ? 1 : config.groups.begin()->first;
-    db.select("SELECT id, camera_number, enabled, json_extract(config, '$.name') "
-              "FROM cameras WHERE archived=0 AND json_extract(config, '$.mode') <> 'virtual_line' "
+    db.select("SELECT id, camera_number, enabled, json_extract(config, '$.name'), json_extract(config, '$.mode') "
+              "FROM cameras WHERE archived=0 "
               "ORDER BY camera_number", [&](sqlite3_stmt* row) {
+        if (config.layout_id.empty() && column(row, 4) == "virtual_line") return;
         const auto id = column(row, 0);
         int group = default_group;
         if (!config.layout_id.empty()) {

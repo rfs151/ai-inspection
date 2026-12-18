@@ -28,11 +28,11 @@ void upload_pinned(const cv::Mat& src, cv::cuda::GpuMat& dst, cv::cuda::HostMem&
     dst.upload(memory, stream);
 }
 
-// Damage and stain masks can contain far more than a few thousand isolated
-// regions. Keep enough room for noisy production frames while bounding the
-// per-pixel linear-probe work in summarize().
-constexpr int slots_count = 65536;
-constexpr int max_summary_probes = 512;
+// Damage and stain masks can contain many isolated regions on textured/color
+// frames. Keep the hash table sparsely loaded to avoid false GPU fallback on
+// noisy masks, while bounding the per-pixel linear-probe work in summarize().
+constexpr int slots_count = 262144;
+constexpr int max_summary_probes = 1024;
 
 struct Summary {
     int label, area, reverse_x, reverse_y, max_x, max_y;
@@ -63,6 +63,10 @@ void check_cuda(cudaError_t status) {
 void record_event(cudaEvent_t& event, cudaStream_t stream) {
     if (!event) check_cuda(cudaEventCreate(&event));
     check_cuda(cudaEventRecord(event, stream));
+}
+
+constexpr bool supports_fast_blackhat(int size) {
+    return size == 5 || size == 7 || size == 11 || size == 15 || size == 21;
 }
 
 bool fast_blackhat_enabled() {
@@ -271,6 +275,7 @@ void fused_fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& ma
 void fused_fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& mask,
                               int size, int contrast, cv::cuda::Stream& stream) {
     switch (size) {
+        case 5: fused_fast_blackhat_mask<2, 3>(luma, mask, contrast, stream); break;
         case 7: fused_fast_blackhat_mask<3, 3>(luma, mask, contrast, stream); break;
         case 11: fused_fast_blackhat_mask<5, 4>(luma, mask, contrast, stream); break;
         case 15: fused_fast_blackhat_mask<7, 4>(luma, mask, contrast, stream); break;
@@ -282,6 +287,7 @@ void fused_fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& ma
 void fast_blackhat_mask(const cv::cuda::GpuMat& luma, cv::cuda::GpuMat& dilated, cv::cuda::GpuMat& mask,
                         int size, int contrast, cv::cuda::Stream& stream) {
     switch (size) {
+        case 5: fast_blackhat_mask<2, 3>(luma, dilated, mask, contrast, stream); break;
         case 7: fast_blackhat_mask<3, 3>(luma, dilated, mask, contrast, stream); break;
         case 11: fast_blackhat_mask<5, 4>(luma, dilated, mask, contrast, stream); break;
         case 15: fast_blackhat_mask<7, 4>(luma, dilated, mask, contrast, stream); break;
@@ -297,10 +303,8 @@ __global__ void summarize(cv::cuda::PtrStepSz<int> labels, cv::cuda::PtrStepSz<f
     if (x >= labels.cols || y >= labels.rows) return;
     const int label = labels(y, x);
     if (label == 0) return;
-    // Hash into the full 65536-slot table. The previous 13-bit shift left
-    // every initial bucket in the first 8192 slots, creating long clusters
-    // and false overflow even when most of the enlarged table was empty.
-    unsigned slot = (unsigned(label) * 2654435761u) >> 16;
+    // Hash across the full 262144-slot table.
+    unsigned slot = (unsigned(label) * 2654435761u) >> 14;
     for (int probe = 0; probe < max_summary_probes; ++probe, slot = (slot + 1) & (slots_count - 1)) {
         auto& summary = slots[slot];
         const int current = atomicCAS(&summary.label, 0, label);
@@ -413,8 +417,92 @@ __global__ void color_difference(cv::cuda::PtrStepSz<unsigned char> frame, int c
     mask(y, x) = value >= static_cast<float>(threshold) ? 255 : 0;
 }
 
+__global__ void rgb_color_difference(cv::cuda::PtrStepSz<unsigned char> frame, int channels,
+                                     cv::cuda::PtrStepSz<unsigned char> reference,
+                                     cv::cuda::PtrStepSz<float> delta,
+                                     cv::cuda::PtrStepSz<unsigned char> mask, int threshold) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= reference.cols || y >= reference.rows) return;
+    const auto* current = frame.ptr(y) + x * channels;
+    const auto* paper = reference.ptr(y) + x * channels;
+    const int d0 = int(current[0]) - int(paper[0]);
+    const int d1 = int(current[1]) - int(paper[1]);
+    const int d2 = int(current[2]) - int(paper[2]);
+    const int spread = max(d0, max(d1, d2)) - min(d0, min(d1, d2));
+    const int paper_level = max(32, max(int(paper[0]), max(int(paper[1]), int(paper[2]))));
+    delta(y, x) = static_cast<float>(spread);
+    mask(y, x) = spread >= threshold && spread >= 0.02 * paper_level ? 255 : 0;
+}
+
 dim3 grid_for(int width, int height) {
     return {static_cast<unsigned>((width + 31) / 32), static_cast<unsigned>((height + 7) / 8)};
+}
+
+__global__ void downsample_area(cv::cuda::PtrStepSz<unsigned char> source,
+                                cv::cuda::PtrStepSz<unsigned char> destination) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= destination.cols || y >= destination.rows) return;
+    const int x0 = x * source.cols / destination.cols;
+    const int x1 = max(x0 + 1, (x + 1) * source.cols / destination.cols);
+    const int y0 = y * source.rows / destination.rows;
+    const int y1 = max(y0 + 1, (y + 1) * source.rows / destination.rows);
+    int sum = 0, count = 0;
+    for (int sy = y0; sy < y1; ++sy)
+        for (int sx = x0; sx < x1; ++sx) {
+            sum += source(sy, sx);
+            ++count;
+        }
+    destination(y, x) = static_cast<unsigned char>((sum + count / 2) / count);
+}
+
+__global__ void upsample_nearest(cv::cuda::PtrStepSz<unsigned char> source,
+                                 cv::cuda::PtrStepSz<unsigned char> destination) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < destination.cols && y < destination.rows)
+        destination(y, x) = source(y * source.rows / destination.rows,
+                                   x * source.cols / destination.cols);
+}
+
+__global__ void downsample_color8(cv::cuda::PtrStepSz<uchar3> source,
+                                  cv::cuda::PtrStepSz<uchar3> destination) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= destination.cols || y >= destination.rows) return;
+    const int x0 = x * source.cols / destination.cols;
+    const int x1 = max(x0 + 1, (x + 1) * source.cols / destination.cols);
+    const int y0 = y * source.rows / destination.rows;
+    const int y1 = max(y0 + 1, (y + 1) * source.rows / destination.rows);
+    int b = 0, g = 0, r = 0, count = 0;
+    for (int sy = y0; sy < y1; ++sy)
+        for (int sx = x0; sx < x1; ++sx) {
+            const auto pixel = source(sy, sx);
+            b += pixel.x; g += pixel.y; r += pixel.z; ++count;
+        }
+    destination(y, x) = make_uchar3((b + count / 2) / count,
+                                    (g + count / 2) / count,
+                                    (r + count / 2) / count);
+}
+
+__global__ void downsample_color32(cv::cuda::PtrStepSz<float3> source,
+                                   cv::cuda::PtrStepSz<float3> destination) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= destination.cols || y >= destination.rows) return;
+    const int x0 = x * source.cols / destination.cols;
+    const int x1 = max(x0 + 1, (x + 1) * source.cols / destination.cols);
+    const int y0 = y * source.rows / destination.rows;
+    const int y1 = max(y0 + 1, (y + 1) * source.rows / destination.rows);
+    float c0 = 0, c1 = 0, c2 = 0;
+    int count = 0;
+    for (int sy = y0; sy < y1; ++sy)
+        for (int sx = x0; sx < x1; ++sx) {
+            const auto pixel = source(sy, sx);
+            c0 += pixel.x; c1 += pixel.y; c2 += pixel.z; ++count;
+        }
+    destination(y, x) = make_float3(c0 / count, c1 / count, c2 / count);
 }
 }
 
@@ -483,9 +571,17 @@ void CudaDetection::read_profile(CudaTimings& timings, CudaLabelTimings* label_t
     }
 }
 
+cv::Mat CudaDetection::mono_input_buffer(cv::Size size) {
+    host_input_.create(size, CV_8UC1);
+    return host_input_.createMatHeader();
+}
+
 const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame, CudaDetection* color) {
-    host_input_.create(frame.size(), frame.type());
-    frame.copyTo(host_input_.createMatHeader());
+    // CPU conversion can write directly into the pinned upload buffer.
+    if (frame.data != host_input_.data) {
+        host_input_.create(frame.size(), frame.type());
+        frame.copyTo(host_input_.createMatHeader());
+    }
     start_phase(CudaPhase::upload);
     input_.upload(host_input_, stream_);
     end_phase(CudaPhase::upload);
@@ -502,16 +598,6 @@ const cv::cuda::GpuMat& CudaDetection::gray(const cv::Mat& frame, CudaDetection*
     return luma_;
 }
 
-const cv::cuda::GpuMat& CudaDetection::static_mask(const cv::Mat& mask) {
-    // The recipe and pipeline masks are immutable. Keep a reference to their storage.
-    if (roi_image_.data != mask.data || roi_image_.size() != mask.size() ||
-        roi_image_.step[0] != mask.step[0]) {
-        upload_pinned(mask, roi_, host_roi_, stream_);
-        roi_image_ = mask;
-    }
-    return roi_;
-}
-
 void CudaDetection::capture_stage(const ImageStageSink& stages, const char* name, const cv::cuda::GpuMat& image) {
     if (!stages) return;
     stream_.waitForCompletion();
@@ -521,22 +607,19 @@ void CudaDetection::capture_stage(const ImageStageSink& stages, const char* name
 }
 
 const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const cv::Mat& kernel,
-                                           const cv::Mat& search_area, const cv::Mat& observed, int contrast,
-                                           int close_radius,
-                                           bool separate_hair, const ImageStageSink& stages) {
+                                           int contrast, int close_radius,
+                                           bool separate_hair,
+                                           const cv::cuda::GpuMat* additional_gpu_mask,
+                                           const ImageStageSink& stages) {
     if (luma.cols < kernel.cols || luma.rows < kernel.rows) throw CudaFrameFallback{"small_frame"};
     auto& filters = separate_hair ? hair_filters_ : spot_filters_;
-    const bool fast = fast_blackhat_enabled() &&
-                      (kernel.cols == 7 || kernel.cols == 11 || kernel.cols == 15 || kernel.cols == 21);
+    const bool fast = fast_blackhat_enabled() && supports_fast_blackhat(kernel.cols);
     if (filters.size != kernel.size()) {
         filters.blackhat.release();
-        filters.erode.release();
         filters.size = kernel.size();
     }
     if (!fast && !filters.blackhat)
         filters.blackhat = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
-    if (!search_area.empty() && !filters.erode)
-        filters.erode = cv::cuda::createMorphologyFilter(cv::MORPH_ERODE, CV_8UC1, kernel);
     if (close_radius && close_radius != close_radius_) {
         const int width = 2 * close_radius + 1;
         close_ = cv::cuda::createMorphologyFilter(cv::MORPH_CLOSE, CV_8UC1,
@@ -561,27 +644,78 @@ const cv::cuda::GpuMat& CudaDetection::dark(const cv::cuda::GpuMat& luma, const 
     end_phase(blackhat_phase);
     start_phase(mask_phase);
     if (!fast) cv::cuda::threshold(residual_, mask_, contrast, 255, cv::THRESH_BINARY, stream_);
-    if (!search_area.empty() || close_radius) capture_stage(stages, "threshold", mask_);
-    if (!search_area.empty()) {
-        const auto& roi = static_mask(search_area);
-        upload_pinned(observed, observed_, host_observed_, stream_);
-        cv::cuda::bitwise_and(roi, observed_, roi_overlap_, cv::noArray(), stream_);
-        filters.erode->apply(roi_overlap_, residual_, stream_);
-        cv::cuda::bitwise_and(mask_, residual_, mask_, cv::noArray(), stream_);
-        if (close_radius) capture_stage(stages, "roi-filtered", mask_);
+    if (additional_gpu_mask && !additional_gpu_mask->empty()) {
+        if (additional_gpu_mask->size() != luma.size() || additional_gpu_mask->type() != CV_8UC1)
+            throw std::runtime_error("Large dark GPU mask dimensions do not match the camera frame");
+        cv::cuda::bitwise_or(mask_, *additional_gpu_mask, mask_, cv::noArray(), stream_);
     }
+    if (close_radius) capture_stage(stages, "threshold", mask_);
     if (close_radius) close_->apply(mask_, residual_, stream_);
     end_phase(mask_phase);
     capture_stage(stages, "candidate-mask", close_radius ? residual_ : mask_);
     return close_radius ? residual_ : mask_;
 }
 
+const cv::cuda::GpuMat& CudaDetection::large_dark_mask(const cv::cuda::GpuMat& luma, int contrast,
+                                                     const ImageStageSink& stages) {
+    constexpr double scale = 0.25;
+    constexpr double sigma = 25.0 * scale / 1.4142135623730951;
+    constexpr int blur_size = 27; // Two passes approximate the original 6.25 px sigma.
+    const cv::Size reduced_size(std::max(1, cvRound(luma.cols * scale)),
+                                std::max(1, cvRound(luma.rows * scale)));
+    if (!large_dark_blur_) {
+        large_dark_blur_ = cv::cuda::createGaussianFilter(CV_8UC1, CV_8UC1, {blur_size, blur_size},
+                                                         sigma, sigma, cv::BORDER_REPLICATE);
+        large_dark_blur_second_ = cv::cuda::createGaussianFilter(CV_8UC1, CV_8UC1, {blur_size, blur_size},
+                                                                sigma, sigma, cv::BORDER_REPLICATE);
+    }
+    reduced_luma_.create(reduced_size, CV_8UC1);
+    start_phase(CudaPhase::large_dark_mask);
+    downsample_area<<<grid_for(reduced_size.width, reduced_size.height), dim3(32, 8), 0,
+                      cv::cuda::StreamAccessor::getStream(stream_)>>>(luma, reduced_luma_);
+    check_cuda(cudaGetLastError());
+    large_dark_blur_->apply(reduced_luma_, blur_intermediate_, stream_);
+    large_dark_blur_second_->apply(blur_intermediate_, paper_level_, stream_);
+    cv::cuda::subtract(paper_level_, reduced_luma_, large_dark_difference_, cv::noArray(), -1, stream_);
+    cv::cuda::threshold(large_dark_difference_, reduced_dark_mask_, contrast, 255, cv::THRESH_BINARY, stream_);
+
+    // Most frames have little foreground, so avoid a CPU round trip entirely.
+    // Only run exact component filtering when total foreground could contain an
+    // over-limit component. This preserves the original per-component rule.
+    const int max_area = std::max(1, cvRound(reduced_size.area() * 0.10));
+    // countNonZero's scalar overload uses the default stream. Finish our nonblocking
+    // stream first so the foreground count always belongs to the current frame.
+    stream_.waitForCompletion();
+    if (cv::cuda::countNonZero(reduced_dark_mask_) > max_area) {
+        host_reduced_dark_mask_.create(reduced_size, CV_8UC1);
+        reduced_dark_mask_.download(host_reduced_dark_mask_, stream_);
+        stream_.waitForCompletion();
+        cv::Mat reduced_mask = host_reduced_dark_mask_.createMatHeader();
+        cv::Mat labels, stats, centers;
+        const int count = cv::connectedComponentsWithStats(reduced_mask, labels, stats, centers);
+        for (int label = 1; label < count; ++label) {
+            if (stats.at<int>(label, cv::CC_STAT_AREA) > max_area)
+                reduced_mask.setTo(0, labels == label);
+        }
+        reduced_dark_mask_.upload(host_reduced_dark_mask_, stream_);
+    }
+    full_dark_mask_.create(luma.size(), CV_8UC1);
+    upsample_nearest<<<grid_for(luma.cols, luma.rows), dim3(32, 8), 0,
+                       cv::cuda::StreamAccessor::getStream(stream_)>>>(reduced_dark_mask_, full_dark_mask_);
+    check_cuda(cudaGetLastError());
+    end_phase(CudaPhase::large_dark_mask);
+    capture_stage(stages, "candidate-mask", full_dark_mask_);
+    return full_dark_mask_;
+}
+
 int blackhat_mask_differences(const cv::Mat& image, int size, int contrast, bool fused) {
-    if ((size != 7 && size != 11 && size != 15 && size != 21) || image.type() != CV_8UC1 ||
+    if (!supports_fast_blackhat(size) || image.type() != CV_8UC1 ||
         image.cols < size || image.rows < size ||
         contrast < 0 || contrast > 255)
-        throw std::runtime_error("Blackhat verification needs Mono8, kernel 7, 11, 15 or 21, and contrast 0–255");
-    cv::cuda::Stream stream(cudaStreamNonBlocking);
+        throw std::runtime_error("Blackhat verification needs Mono8, kernel 5, 7, 11, 15 or 21, and contrast 0–255");
+    // Keep OpenCV's reference filter, its internal uploads and the test kernels
+    // ordered on the default stream. Verification does not need concurrency.
+    auto& stream = cv::cuda::Stream::Null();
     cv::cuda::GpuMat luma(image), dilated, residual, expected, actual;
     const auto kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {size, size});
     auto filter = cv::cuda::createMorphologyFilter(cv::MORPH_BLACKHAT, CV_8UC1, kernel);
@@ -596,47 +730,94 @@ int blackhat_mask_differences(const cv::Mat& image, int size, int contrast, bool
     return cv::countNonZero(expected_mask != actual_mask);
 }
 
-const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, const cv::Mat& reference,
-                                             const cv::Mat& observed, bool transmitted, int min_gray,
+const cv::cuda::GpuMat& CudaDetection::damage(const cv::cuda::GpuMat& luma, int min_gray,
                                              const ImageStageSink& stages) {
     start_phase(CudaPhase::damage_mask);
-    if (transmitted) cv::cuda::threshold(luma, mask_, min_gray - 1, 255, cv::THRESH_BINARY, stream_);
-    else {
-        upload_pinned(observed, observed_, host_observed_, stream_);
-        const auto& roi = static_mask(reference);
-        cv::cuda::bitwise_not(observed_, residual_, cv::noArray(), stream_);
-        cv::cuda::bitwise_and(residual_, roi, mask_, cv::noArray(), stream_);
-    }
+    cv::cuda::threshold(luma, mask_, min_gray - 1, 255, cv::THRESH_BINARY, stream_);
     end_phase(CudaPhase::damage_mask);
     capture_stage(stages, "candidate-mask", mask_);
     return mask_;
 }
 
 const cv::cuda::GpuMat& CudaDetection::stain(const cv::Mat& frame, const cv::Mat& reference,
-                                            const cv::Mat& search_area, double threshold, double min_chroma, bool shared_input,
+                                            double threshold, double min_chroma, bool shared_input,
+                                            bool rgb_mode, bool downsample,
                                             const ImageStageSink& stages) {
     if (reference.empty() || frame.size() != reference.size()) throw CudaFrameFallback{"color_reference"};
+    if (rgb_mode && (frame.type() != CV_8UC3 || reference.type() != CV_8UC3))
+        throw CudaFrameFallback{"rgb_color_format"};
     start_phase(CudaPhase::stain_mask);
-    if (palette_.empty()) palette_ = lab_palette();
-    if (reference_image_.data != reference.data) {
+    if (!rgb_mode && palette_.empty()) palette_ = lab_palette();
+    const bool reference_changed = reference_image_.data != reference.data || reference_is_rgb_ != rgb_mode ||
+                                   reference_image_.size() != reference.size();
+    if (reference_changed) {
         upload_pinned(reference, reference_, host_reference_, stream_);
         reference_image_ = reference;
+        reference_is_rgb_ = rgb_mode;
+        reference_downsampled_ = false;
     }
     if (!shared_input) upload_pinned(frame, input_, host_input_, stream_);
-    mask_.create(frame.size(), CV_8UC1);
-    delta_.create(frame.size(), CV_32FC1);
+    const cv::Size process_size = downsample
+        ? cv::Size(std::max(1, cvRound(frame.cols * 0.5)), std::max(1, cvRound(frame.rows * 0.5)))
+        : frame.size();
+    const cv::cuda::GpuMat* frame_gpu = &input_;
+    const cv::cuda::GpuMat* reference_gpu = &reference_;
+    if (downsample) {
+        if (!stain_input_.empty() && stain_input_.size() != process_size) stain_input_.release();
+        if (stain_input_.empty()) stain_input_.create(process_size, frame.type());
+        if (frame.type() == CV_8UC3) {
+            downsample_color8<<<grid_for(process_size.width, process_size.height), dim3(32, 8), 0,
+                                cv::cuda::StreamAccessor::getStream(stream_)>>>(input_, stain_input_);
+        } else {
+            throw CudaFrameFallback{"stain_downsample_format"};
+        }
+        check_cuda(cudaGetLastError());
+        if (!reference_downsampled_ || reference_changed || stain_reference_size_ != process_size) {
+            if (!stain_reference_.empty() &&
+                (stain_reference_.size() != process_size || stain_reference_.type() != reference.type()))
+                stain_reference_.release();
+            if (stain_reference_.empty()) stain_reference_.create(process_size, reference.type());
+            if (reference.type() == CV_8UC3) {
+                downsample_color8<<<grid_for(process_size.width, process_size.height), dim3(32, 8), 0,
+                                    cv::cuda::StreamAccessor::getStream(stream_)>>>(reference_, stain_reference_);
+            } else if (reference.type() == CV_32FC3) {
+                downsample_color32<<<grid_for(process_size.width, process_size.height), dim3(32, 8), 0,
+                                     cv::cuda::StreamAccessor::getStream(stream_)>>>(reference_, stain_reference_);
+            } else {
+                throw CudaFrameFallback{"stain_reference_downsample_format"};
+            }
+            check_cuda(cudaGetLastError());
+            reference_downsampled_ = true;
+            stain_reference_size_ = process_size;
+        }
+        frame_gpu = &stain_input_;
+        reference_gpu = &stain_reference_;
+    }
+    mask_.create(process_size, CV_8UC1);
+    delta_.create(process_size, CV_32FC1);
     const auto raw = cv::cuda::StreamAccessor::getStream(stream_);
-    color_difference<<<grid_for(frame.cols, frame.rows), dim3(32, 8), 0, raw>>>(
-        input_, frame.channels(), palette_, reference_, delta_, mask_, threshold, min_chroma);
+    if (rgb_mode) {
+        rgb_color_difference<<<grid_for(process_size.width, process_size.height), dim3(32, 8), 0, raw>>>(
+            *frame_gpu, frame.channels(), *reference_gpu, delta_, mask_, std::max(1, cvRound(threshold)));
+    } else {
+        color_difference<<<grid_for(process_size.width, process_size.height), dim3(32, 8), 0, raw>>>(
+            *frame_gpu, frame.channels(), palette_, *reference_gpu, delta_, mask_, threshold, min_chroma);
+    }
     check_cuda(cudaGetLastError());
     capture_stage(stages, "delta-e", delta_);
-    if (!search_area.empty()) capture_stage(stages, "threshold", mask_);
-    if (!search_area.empty()) {
-        cv::cuda::bitwise_and(mask_, static_mask(search_area), mask_, cv::noArray(), stream_);
+    if (rgb_mode) {
+        // RGB channel spread is intentionally sensitive to small color changes.
+        // Remove isolated one- and two-pixel noise before the expensive CCL pass;
+        // the recipe's minimum stain area is much larger than this 3x3 footprint.
+        if (!rgb_noise_filter_)
+            rgb_noise_filter_ = cv::cuda::createMorphologyFilter(
+                cv::MORPH_OPEN, CV_8UC1, cv::getStructuringElement(cv::MORPH_RECT, {3, 3}));
+        rgb_noise_filter_->apply(mask_, residual_, stream_);
     }
     end_phase(CudaPhase::stain_mask);
-    capture_stage(stages, "candidate-mask", mask_);
-    return mask_;
+    const auto& candidates = rgb_mode ? residual_ : mask_;
+    capture_stage(stages, "candidate-mask", candidates);
+    return candidates;
 }
 
 size_t CudaDetection::label_index(CudaPhase phase) const {

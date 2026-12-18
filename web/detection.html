@@ -61,7 +61,6 @@ input[type="checkbox"]:disabled { opacity: .55 }
   <div class="bar">
     <button class="primary" type="button" id="start" disabled>启动全部组</button>
     <button type="button" id="stop" disabled>停止全部组</button>
-    <label><input type="checkbox" id="save-original"> 启动后保存 OK 和 NG 帧原图</label>
   </div>
   <p id="notice" role="status"></p>
 </section>
@@ -114,7 +113,6 @@ function updateControls() {
     camera.online && camera.enabled && !['stopped', 'stopping'].includes(camera.state));
   byId('start').disabled = !canStart(cameras);
   byId('stop').disabled = !canStop(cameras);
-  byId('save-original').disabled = operating;
   for (const element of byId('groups').children) {
     const members = cameras.filter(camera => camera.group === Number(element.dataset.group));
     element.querySelector('.primary').disabled = !canStart(members);
@@ -188,8 +186,7 @@ async function operate(action, group) {
     const result = await api('action', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action, group, layout_id: snapshot.layout_id,
-        save_ok_original: byId('save-original').checked})
+      body: JSON.stringify({action, group, layout_id: snapshot.layout_id})
     });
     actionNotice = result.recovery_required?.length
       ? '请在完整工作台解除 MVS 虚拟相机残留连接后再启动：' + result.recovery_required.join('、')

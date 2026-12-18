@@ -17,7 +17,7 @@ def mvs_color_height(width: int, production_height: int) -> int:
 class DemoThreads(BaseModel):
     capture_threads: int = Field(default=1, ge=1, le=4)
     detect_threads: int = Field(default=1, ge=1, le=4)
-    writer_threads: int = Field(default=1, ge=1, le=4)
+    writer_threads: int = Field(default=1, ge=1, le=10)
 
     def counts(self):
         return self.capture_threads, self.detect_threads, self.writer_threads

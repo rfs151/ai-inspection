@@ -342,7 +342,9 @@ Json publish_camera_sample(const fs::path& data, const fs::path& directory, cons
         db.execute("INSERT INTO reference_files VALUES(?,?)",
                    {id, "camera-" + camera + (activate ? "-reference.png" : "-upload.png")});
         if (activate) {
-            db.execute("UPDATE cameras SET config=json_set(config, '$.recipe.reference', ?), revision=revision+1 "
+            // A manually published mean must not replace an existing simulation base.
+            db.execute("UPDATE cameras SET config=json_set(config, '$.recipe.reference', "
+                       "COALESCE(NULLIF(json_extract(config,'$.recipe.reference'),''),?)), revision=revision+1 "
                        "WHERE camera_number=? AND archived=0", {id, camera});
         }
         if (fs::exists(current)) {
