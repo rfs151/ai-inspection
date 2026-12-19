@@ -805,6 +805,7 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
     constexpr size_t crop_budget = 16 * 1024 * 1024;
     size_t crop_bytes = 0;
     size_t evidence_images = 0;
+    std::vector<std::pair<cv::Rect, std::vector<cv::Point>>> detected_hairs;
     std::vector<size_t> pending_gpu_crops;
     auto record = [&](const char* kind, cv::Rect box, int area, double length, double width,
                       double measured_mm = 0, double delta = 0) {
@@ -984,9 +985,10 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                     const auto dimensions = cv::minAreaRect(physical).size;
                     measured = std::max(dimensions.width, dimensions.height);
                 }
-                if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : hair_length >= recipe.hair_length)
+                if (recipe.hair_mm > 0 ? measured >= recipe.hair_mm : hair_length >= recipe.hair_length) {
                     record("hair", box, area, hair_length, hair_width, measured);
-                else if (trace && result.trial_defect == 'h') {
+                    if (recipe.has('s')) detected_hairs.emplace_back(box, std::move(points));
+                } else if (trace && result.trial_defect == 'h') {
                     if (recipe.hair_mm > 0) reject("hair_mm", measured, ">=", recipe.hair_mm, box);
                     else reject("hair_length", hair_length, ">=", recipe.hair_length, box);
                 }
@@ -1046,6 +1048,37 @@ static void inspect_frame(Inspection& result, const cv::Mat& image, const Recipe
                 if (result.trial_defect == 's')
                     reject("stain_area_mm2", area_mm2, ">=", recipe.stain_area_mm2, box);
                 continue;
+            }
+            // Estimate strand thickness from occupied area, including diagonal strands.
+            const double span = std::hypot(box.width, box.height);
+            const double thickness = component.area * stain_scale_x * stain_scale_y / span;
+            if (!detected_hairs.empty() && thickness <= recipe.hair_max_width_px &&
+                span >= recipe.hair_min_aspect * thickness) {
+                // Allow two source pixels for antialiasing and mask alignment.
+                const int radius = cvCeil(2.0 / std::min(stain_scale_x, stain_scale_y));
+                cv::Mat nearby;
+                for (const auto& [hair_box, points] : detected_hairs) {
+                    if ((box & hair_box).empty()) continue;
+                    if (nearby.empty())
+                        nearby = cv::Mat::zeros(reduced_box.height + 2 * radius, reduced_box.width + 2 * radius, CV_8U);
+                    for (const auto& point : points) {
+                        const int x = cvFloor((point.x + hair_box.x) / stain_scale_x) - reduced_box.x;
+                        const int y = cvFloor((point.y + hair_box.y) / stain_scale_y) - reduced_box.y;
+                        if (x >= -radius && y >= -radius && x < reduced_box.width + radius && y < reduced_box.height + radius)
+                            nearby.at<uchar>(y + radius, x + radius) = 255;
+                    }
+                }
+                if (!nearby.empty()) {
+                    cv::dilate(nearby, nearby, cv::Mat(), {-1, -1}, radius);
+                    cv::Mat pixels;
+#ifdef WITH_OPENCV_CUDA
+                    if (gpu) pixels = (color_gpu ? *color_gpu : *gpu).component_mask(component, CudaPhase::stain_ccl, false);
+                    else
+#endif
+                    pixels = labels_color(reduced_box) == component.label;
+                    const auto aligned = nearby(cv::Rect(radius, radius, reduced_box.width, reduced_box.height));
+                    if (cv::countNonZero(pixels & aligned) >= 0.8 * component.area) continue;
+                }
             }
             double maximum = component.maximum;
             if (!gpu) cv::minMaxLoc(delta(reduced_box), nullptr, &maximum, nullptr, nullptr,

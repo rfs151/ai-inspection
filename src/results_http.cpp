@@ -291,6 +291,29 @@ Json inspection_analysis(Database& db, const Request& request)
         buckets[index][kind] += count;
         totals[kind] += count;
     }, {std::to_string(start), std::to_string(end)});
+    // The camera table spans all rolls and sessions sharing the displayed batch numbers.
+    const auto batch_count = request.get_param_value_count("batch");
+    if (batch_count) {
+        cameras.clear();
+        std::vector<std::string> batches;
+        std::string placeholders;
+        for (size_t i = 0; i < batch_count; ++i) {
+            batches.push_back(request.get_param_value("batch", i));
+            placeholders += i ? ",?" : "?";
+        }
+        db.select(R"(
+            SELECT i.camera_id, c.camera_number, COALESCE(json_extract(c.config, '$.name'), MAX(i.camera_name)),
+                   i.verdict, count(*)
+            FROM inspections i LEFT JOIN cameras c ON c.id = i.camera_id
+            WHERE json_extract(i.result, '$.batch_number') IN ()" + placeholders +
+            ") GROUP BY i.camera_id, i.verdict", [&](sqlite3_stmt* row) {
+            auto& camera = cameras[column(row, 0)];
+            camera.number = sqlite3_column_int64(row, 1);
+            camera.name = column(row, 2);
+            const auto verdict = column(row, 3);
+            camera.counts[verdict == "OK" ? 0 : verdict == "NG" ? 1 : 2] += sqlite3_column_int64(row, 4);
+        }, batches);
+    }
     auto time_rows = array();
     for (std::size_t i = 0; i < buckets.size(); ++i) {
         auto row = counts_json(buckets[i]);
@@ -301,6 +324,7 @@ Json inspection_analysis(Database& db, const Request& request)
     for (const auto& entry : cameras) {
         const auto& camera = entry.second;
         auto row = counts_json(camera.counts);
+        put(row.get(), "id", str(entry.first));
         put(row.get(), "name", str(camera.name));
         put(row.get(), "number", camera.number > 0 ? integer(camera.number) : copy(nullptr));
         push(camera_rows.get(), std::move(row));

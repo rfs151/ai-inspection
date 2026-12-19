@@ -238,12 +238,14 @@ Json detection_status(const fs::path& data)
         const auto* job = online ? find_job(group->second.snapshot.get(), camera.id) : nullptr;
         const auto* state = get(job, "public");
         auto row = object();
+        put(row.get(), "id", str(camera.id));
         put(row.get(), "number", num(camera.number));
         put(row.get(), "name", str(camera.name));
         put(row.get(), "group", camera.group >= 0 ? num(camera.group) : copy(nullptr));
         put(row.get(), "enabled", boolean(camera.enabled));
         put(row.get(), "online", boolean(online));
         put(row.get(), "state", state ? copy(get(state, "state")) : str("stopped"));
+        put(row.get(), "batch_number", copy(get(state, "batch_number")));
         put(row.get(), "error", copy(get(state, "error")));
         put(row.get(), "frame", copy(get(state, "frame")));
         put(row.get(), "actual_fps", copy(get(state, "actual_fps")));

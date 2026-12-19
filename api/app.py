@@ -486,6 +486,9 @@ def initialize():
             ON inspections(json_extract(result, '$.mvs_batch'), id)
             WHERE json_extract(result, '$.mvs_batch') IS NOT NULL""")
 
+        db.execute("""CREATE INDEX IF NOT EXISTS inspection_batch_camera_verdict
+            ON inspections(json_extract(result, '$.batch_number'), camera_id, verdict)
+            WHERE json_extract(result, '$.batch_number') IS NOT NULL""")
         db.execute("""CREATE INDEX IF NOT EXISTS inspection_mvs_position
             ON inspections(json_extract(result, '$.mvs_batch'), camera_id, json_extract(result, '$.roll_y_mm'))
             WHERE json_extract(result, '$.roll_y_mm') IS NOT NULL""")

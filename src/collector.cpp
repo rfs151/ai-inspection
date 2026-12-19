@@ -533,6 +533,7 @@ private:
         put(state.get(), "average_fps", job.average_fps < 0 ? copy(nullptr) : num(job.average_fps));
         put(state.get(), "average_detect_fps", job.average_detect < 0 ? copy(nullptr) : num(job.average_detect));
         put(state.get(), "average_output_fps", job.average_output < 0 ? copy(nullptr) : num(job.average_output));
+        put(state.get(), "batch_number", copy(get(job.specification.get(), "batch_number")));
         put(result.get(), "public", std::move(state));
         put(result.get(), "active", boolean(active));
         put(result.get(), "stopping", boolean(job.cancelled && active));
