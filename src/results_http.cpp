@@ -679,6 +679,13 @@ void register_result_routes(Server& server, const fs::path& data)
     server.Get("/api/results", [database](const Request& request, Response& response) {
         json_route(response, [&] {
             auto query = filter(request);
+            if (boolean_parameter(request, "latest_per_camera", false)) {
+                query.add(R"(id IN (
+                    SELECT (SELECT i.id FROM inspections i WHERE i.camera_id = c.id
+                            AND json_extract(i.result, ?) IS NOT NULL ORDER BY i.id DESC LIMIT 1)
+                    FROM cameras c
+                ))", "$.mvs_batch");
+            }
             const Id before = parameter(request, "before", 0, 0);
             if (before) query.add("id < ?", std::to_string(before));
             Database db(database);

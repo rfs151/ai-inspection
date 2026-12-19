@@ -246,6 +246,7 @@ Json detection_status(const fs::path& data)
         put(row.get(), "online", boolean(online));
         put(row.get(), "state", state ? copy(get(state, "state")) : str("stopped"));
         put(row.get(), "batch_number", copy(get(state, "batch_number")));
+        put(row.get(), "session", copy(get(job, "session")));
         put(row.get(), "error", copy(get(state, "error")));
         put(row.get(), "frame", copy(get(state, "frame")));
         put(row.get(), "actual_fps", copy(get(state, "actual_fps")));

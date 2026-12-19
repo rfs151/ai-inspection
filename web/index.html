@@ -421,10 +421,15 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   .operator-images[data-overflow] { position: static }
 }
 .operator-images .ng-viewer { flex: none }
-#operator-ng-title { display: flex; align-items: center; gap: 12px; margin: 0 0 10px; min-height: 26px }
-#operator-verdict { padding: 2px 14px; border-radius: 5px; font-size: 16px; line-height: 22px; color: white; background: #795414 }
-#operator-verdict[data-verdict="OK"] { background: #207741 }
-#operator-verdict[data-verdict="NG"] { background: #c12e40 }
+#operator-ng-title { display: flex; align-items: center; gap: 10px; margin: 0; min-height: 26px }
+.operator-view-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap }
+#operator-camera-tabs span { padding: 5px 9px; font-size: 13px; white-space: nowrap; flex: none;
+  background: var(--control); border-radius: 5px; border: 1px solid var(--control-border) }
+#operator-camera-tabs { display: flex; gap: 6px; min-width: 0; flex: 1 1 160px; overflow-x: auto; padding: 2px; scrollbar-width: thin }
+#operator-camera-tabs span[aria-current="true"] { outline: 2px solid #fff }
+#operator-camera-tabs [data-state="OK"] { background: #205738; color: #d5ffc9 }
+#operator-camera-tabs [data-state="NG"] { background: #922b3c; color: white }
+#operator-camera-tabs [data-state="INCOMPLETE"] { background: #795414; color: white }
 .ok-placeholder { display: grid; width: 100%; height: 100%; place-items: center; background: #0c2024 }
 .ok-placeholder > * { grid-area: 1 / 1 }
 .ok-placeholder img { max-width: 100cqw; max-height: 100cqh; opacity: .22; object-fit: contain }
@@ -766,7 +771,10 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
     </div>
   </section>
   <section class="operator-images" aria-labelledby="operator-ng-title">
-    <h2 id="operator-ng-title">最近检测图<span id="operator-verdict" hidden></span></h2>
+    <div class="operator-view-controls">
+      <h2 id="operator-ng-title">最近检测图</h2>
+      <div id="operator-camera-tabs" role="group" aria-label="各相机检测状态"></div>
+    </div>
     <div class="ng-viewer" id="operator-ng-viewer">
       <div class="panel ng-main">
         <button type="button" id="operator-ng-preview" aria-haspopup="dialog" aria-label="查看检测详情" disabled></button>
@@ -1257,6 +1265,11 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   </fieldset>
   <p id="run-options-status" role="status" hidden></p>
   <form id="release-settings">
+    <fieldset>
+      <legend>发布模式检测图</legend>
+      <label><input type="checkbox" id="show-ng-only" disabled> 只显示 NG 图</label>
+      <p>开启后保留最近一张 NG 图。关闭后优先显示 NG，正常时显示最新 OK 图或参考底图。</p>
+    </fieldset>
     <fieldset>
       <legend>检测整帧图片</legend>
       <label><input type="checkbox" id="save-ok-images" disabled> 保存 OK 图</label>
@@ -2347,10 +2360,11 @@ function cameraEnableSwitch(target, camera) {
       toggle.disabled = false;
     }
   }
-  bindDragSwitch(toggle, camera.enabled, change, dragging => { draggingCameraSwitch = dragging; });
+  bindDragSwitch(toggle, change, dragging => { draggingCameraSwitch = dragging; });
 }
 
-function bindDragSwitch(toggle, enabled, change, onDrag = () => {}) {
+function bindDragSwitch(toggle, change, onDrag = () => {}) {
+  const enabled = () => toggle.getAttribute('aria-checked') === 'true';
   let startX, skipClick = false;
   toggle.addEventListener('pointerdown', event => {
     if (!event.isPrimary || event.button !== 0) return;
@@ -2362,7 +2376,7 @@ function bindDragSwitch(toggle, enabled, change, onDrag = () => {}) {
   });
   toggle.addEventListener('pointermove', event => {
     if (startX == null) return;
-    const offset = (enabled ? 20 : 0) + event.clientX - startX;
+    const offset = (enabled() ? 20 : 0) + event.clientX - startX;
     toggle.style.setProperty('--switch-offset', Math.max(0, Math.min(20, offset)) + 'px');
   });
   toggle.addEventListener('pointerup', event => {
@@ -2386,7 +2400,7 @@ function bindDragSwitch(toggle, enabled, change, onDrag = () => {}) {
       skipClick = false;
       return;
     }
-    change(!enabled);
+    change(!enabled());
   });
 }
 
@@ -5551,7 +5565,7 @@ function renderLayoutList() {
     toggle.setAttribute('aria-label', '启用布局 ' + layout.name);
     toggle.setAttribute('aria-checked', String(layout.selected));
     state.append(toggle, ' ', layout.selected ? '已启用' : bound < layout.cameras.length ? '未配齐' : '未启用');
-    bindDragSwitch(toggle, layout.selected, enabled => {
+    bindDragSwitch(toggle, enabled => {
       changeActiveLayout(layout, enabled).catch(error => notice(error.message));
     });
     const actions = cell(row, '');
@@ -5919,22 +5933,67 @@ function ngDescription(result) {
   };
 }
 
+const cameraTabs = byId('operator-camera-tabs');
+let showNgOnly = false;
+let previousLatestId = 0;
+let previousViewSession;
+
+function updateCameraViews(snapshot, frames, history) {
+  const running = operatorCollectionActive(snapshot);
+  const cameras = [...snapshot.cameras].sort((a, b) => a.number - b.number);
+  const session = JSON.stringify([snapshot.layout_id, cameras.map(camera => [camera.id, camera.session])]);
+  const sameSession = session === previousViewSession;
+  previousViewSession = session;
+  const active = camera => camera.enabled && camera.online && !['stopped', 'stopping'].includes(camera.state);
+  const sources = new Map(cameras.filter(camera => !running || active(camera)).map(camera => [camera.id, camera]));
+  const matches = frame => {
+    const camera = sources.get(frame.camera_id);
+    return camera && (!camera.session || camera.session === frame.session);
+  };
+  // Both result feeds are newest first. Include NG frames superseded between polls.
+  const current = frames.filter(matches);
+  const ng = current.find(frame => frame.verdict === 'NG');
+  const recent = history.find(matches);
+  const incoming = recent && sameSession && recent.id > previousLatestId;
+  let selected = ng;
+  if (recent && (showNgOnly || incoming) && (!ng || recent.id > ng.id)) selected = recent;
+  if (showNgOnly && !selected && sameSession && latestInspection?.verdict === 'NG' &&
+      matches(latestInspection) && frames.length) selected = latestInspection;
+  if (!selected && !showNgOnly) selected = current[0];
+  if (!running && sameSession && latestInspection && matches(latestInspection) &&
+      (!showNgOnly || latestInspection.verdict === 'NG')) selected = latestInspection;
+  previousLatestId = Math.max(current[0]?.id || 0, recent?.id || 0);
+
+  const latest = new Map(current.map(frame => [frame.camera_id, frame]));
+  for (const [index, camera] of cameras.entries()) {
+    let tab = cameraTabs.children[index];
+    if (!tab) {
+      tab = document.createElement('span');
+      cameraTabs.append(tab);
+    }
+    const frame = latest.get(camera.id);
+    const state = !camera.enabled ? '未启用' : !camera.online ? '离线' : !active(camera) ? '已停止' :
+      frame?.verdict || '等待中';
+    tab.dataset.state = state;
+    tab.textContent = camera.name + ' · ' + (state === 'INCOMPLETE' ? '未完成' : state);
+    tab.setAttribute('aria-current', String(selected?.camera_id === camera.id));
+  }
+  while (cameraTabs.children.length > cameras.length) cameraTabs.lastElementChild.remove();
+  renderLatestInspection(selected);
+}
+
 let latestInspection;
 let displayedReference;
 function renderLatestInspection(current, failed = false) {
   if (current && latestInspection?.id === current.id) return;
   latestInspection = current;
-  const badge = byId('operator-verdict');
   const status = byId('operator-ng-status');
   const verdict = current?.verdict;
-  badge.hidden = !current;
-  badge.dataset.verdict = verdict || '';
-  badge.textContent = verdict === 'OK' || verdict === 'NG' ? verdict : '未完成';
   status.hidden = !!current;
   ngPreview.disabled = true;
   if (!current) {
     ngPreview.replaceChildren();
-    status.textContent = failed ? '检测记录读取失败，正在重试。' : '暂无检测记录';
+    status.textContent = failed ? '检测记录读取失败，正在重试。' : showNgOnly ? '暂无 NG 检测记录' : '暂无检测记录';
     return;
   }
   const url = current.ok_original_image || current.ng_original_image || current.full_frame_image;
@@ -6000,7 +6059,7 @@ ngPreview.addEventListener('click', () => {
   if (!result) return;
   if (result.verdict === 'NG') return showOperatorNgDetails(result);
   const image = result.ok_original_image || result.full_frame_image;
-  const name = byId('operator-verdict').textContent + ' · ' + ngDescription(result).label;
+  const name = (result.verdict === 'OK' ? 'OK' : '未完成') + ' · ' + ngDescription(result).label;
   if (image) showReferencePreview([{image, name}], 0);
 });
 
@@ -6229,7 +6288,7 @@ async function refreshOperator() {
       statusRequest,
       api('/api/camera-run?whole_roll=true', {signal}),
       api('/api/results?scope=mvs&verdict=NG&limit=18', {signal}),
-      api('/api/results?scope=mvs&limit=1', {signal}),
+      api('/api/results?scope=mvs&latest_per_camera=true&limit=100', {signal}),
       statusRequest.then(snapshot => {
         // Load an existing batch once when opening the page while stopped.
         if (!operatorCollectionActive(snapshot) &&
@@ -6280,7 +6339,10 @@ async function refreshOperator() {
       else byId('analysis-status').textContent = '分析数据读取失败，等待重试。';
     }
     if (images.status === 'fulfilled') renderOperatorGallery(images.value);
-    renderLatestInspection(latest.value?.[0], latest.status === 'rejected');
+    if (!workspaceSettingsLoaded) return;
+    if (operatorSnapshot && latest.status === 'fulfilled')
+      updateCameraViews(operatorSnapshot, latest.value, images.value || []);
+    else if (!latestInspection) renderLatestInspection(null, true);
   } finally {
     operatorPolling = false;
     updateOperatorButtons();
@@ -6405,7 +6467,7 @@ function plcToggle(target, checked, label, action) {
   toggle.setAttribute('aria-label', label);
   toggle.setAttribute('aria-checked', String(checked));
   target.append(toggle, ' ', checked ? '已启用' : '未启用');
-  bindDragSwitch(toggle, checked, selected => {
+  bindDragSwitch(toggle, selected => {
     if (selected !== checked && !plcBusy) action(selected).catch(error => { plcStatus.textContent = error.message; });
   });
 }
@@ -6784,10 +6846,12 @@ async function loadWorkspaceSettings() {
   try {
     const settings = await api('/api/system-settings', {cache:'no-store', signal:AbortSignal.timeout(5000)});
     releaseMenus = new Set(settings.visible_menus ?? defaultReleaseMenus);
+    showNgOnly = settings.show_ng_only ?? false;
+    byId('show-ng-only').checked = showNgOnly;
     byId('save-ok-images').checked = settings.save_ok_images ?? false;
     byId('save-original').checked = settings.save_original ?? false;
     for (const input of releaseInputs) input.checked = releaseMenus.has(input.value);
-    byId('save-ok-images').disabled = byId('save-original').disabled = releaseOptions.disabled = releaseMenuSave.disabled = false;
+    byId('show-ng-only').disabled = byId('save-ok-images').disabled = byId('save-original').disabled = releaseOptions.disabled = releaseMenuSave.disabled = false;
     releaseMenuStatus.textContent = '';
   } catch (error) {
     releaseMenuRetry.hidden = false;
@@ -6811,18 +6875,21 @@ byId('release-settings').addEventListener('submit', async event => {
   event.preventDefault();
   if (releaseMenuSave.disabled) return;
   const visible_menus = releaseInputs.filter(input => input.checked).map(input => input.value);
-  byId('save-ok-images').disabled = byId('save-original').disabled = releaseOptions.disabled = releaseMenuSave.disabled = true;
+  byId('show-ng-only').disabled = byId('save-ok-images').disabled = byId('save-original').disabled = releaseOptions.disabled = releaseMenuSave.disabled = true;
   releaseMenuStatus.textContent = '正在保存…';
   try {
-    const settings = await api('/api/system-settings', {...json('PUT', {visible_menus, save_ok_images:byId('save-ok-images').checked, save_original:byId('save-original').checked}), signal:AbortSignal.timeout(8000)});
+    const settings = await api('/api/system-settings', {...json('PUT', {visible_menus, show_ng_only:byId('show-ng-only').checked, save_ok_images:byId('save-ok-images').checked, save_original:byId('save-original').checked}), signal:AbortSignal.timeout(8000)});
     releaseMenus = new Set(settings.visible_menus);
+    showNgOnly = settings.show_ng_only;
+    previousViewSession = undefined;
+    if (showNgOnly && latestInspection?.verdict !== 'NG') renderLatestInspection(null);
     syncWorkspace();
     showPage();
     releaseMenuStatus.textContent = '系统设置已保存';
   } catch (error) {
     releaseMenuStatus.textContent = error.message;
   } finally {
-    byId('save-ok-images').disabled = byId('save-original').disabled = releaseOptions.disabled = releaseMenuSave.disabled = false;
+    byId('show-ng-only').disabled = byId('save-ok-images').disabled = byId('save-original').disabled = releaseOptions.disabled = releaseMenuSave.disabled = false;
   }
 });
 

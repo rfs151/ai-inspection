@@ -89,18 +89,23 @@ void system_settings(httplib::Server& server, const std::filesystem::path& data)
                 }
                 const auto* original = get(input.get(), "save_original");
                 const auto* save_ok = get(input.get(), "save_ok_images");
-                if (!valid || (original && !cJSON_IsTrue(original) && !cJSON_IsFalse(original)) ||
+                const auto* ng_only = get(input.get(), "show_ng_only");
+                if (!valid || (ng_only && !cJSON_IsTrue(ng_only) && !cJSON_IsFalse(ng_only)) ||
+                    (original && !cJSON_IsTrue(original) && !cJSON_IsFalse(original)) ||
                     (save_ok && !cJSON_IsTrue(save_ok) && !cJSON_IsFalse(save_ok))) {
                     response.status = 422;
                     put(result.get(), "detail", str("系统配置无效"));
                 } else {
                     web_database::Database db(database, web_database::Mode::write);
-                    db.execute("INSERT INTO workbench_settings(id,visible_menus,save_original,save_ok_images) "
-                               "VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET visible_menus=excluded.visible_menus, "
+                    db.execute("INSERT INTO workbench_settings(id,visible_menus,save_original,save_ok_images,show_ng_only) "
+                               "VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET visible_menus=excluded.visible_menus, "
                                "save_original=CASE WHEN ? THEN excluded.save_original ELSE save_original END, "
-                               "save_ok_images=CASE WHEN ? THEN excluded.save_ok_images ELSE save_ok_images END",
+                               "save_ok_images=CASE WHEN ? THEN excluded.save_ok_images ELSE save_ok_images END, "
+                               "show_ng_only=CASE WHEN ? THEN excluded.show_ng_only ELSE show_ng_only END",
                                {dump(menus), cJSON_IsTrue(original) ? "1" : "0", cJSON_IsTrue(save_ok) ? "1" : "0",
-                                original ? "1" : "0", save_ok ? "1" : "0"});
+                                cJSON_IsTrue(ng_only) ? "1" : "0", original ? "1" : "0", save_ok ? "1" : "0",
+                                ng_only ? "1" : "0"});
+                    if (ng_only) put(result.get(), "show_ng_only", copy(ng_only));
                     if (original) put(result.get(), "save_original", copy(original));
                     if (save_ok) put(result.get(), "save_ok_images", copy(save_ok));
                     put(result.get(), "visible_menus", copy(menus));
@@ -111,16 +116,18 @@ void system_settings(httplib::Server& server, const std::filesystem::path& data)
                 db.select("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                           [&](sqlite3_stmt*) { available = true; }, {table});
                 auto menus = copy(nullptr);
-                bool save_ok = false;
+                bool save_ok = false, ng_only = false;
                 if (available) {
-                    db.select("SELECT visible_menus,save_original,save_ok_images FROM workbench_settings WHERE id=1",
+                    db.select("SELECT visible_menus,save_original,save_ok_images,show_ng_only FROM workbench_settings WHERE id=1",
                               [&](sqlite3_stmt* row) {
                                   save_ok = sqlite3_column_int64(row, 2) != 0;
+                                  ng_only = sqlite3_column_int64(row, 3) != 0;
                                   menus = parse(web_database::column(row, 0));
                                   put(result.get(), "save_original", boolean(sqlite3_column_int64(row, 1) != 0));
                               });
                 }
                 put(result.get(), "save_ok_images", boolean(save_ok));
+                put(result.get(), "show_ng_only", boolean(ng_only));
                 put(result.get(), "visible_menus", std::move(menus));
             }
         } catch (const std::exception& error) {

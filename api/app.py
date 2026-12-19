@@ -459,7 +459,7 @@ def initialize():
         columns = {row["name"] for row in db.execute("PRAGMA table_info(cameras)")}
         with db:
             workbench_columns = {row["name"] for row in db.execute("PRAGMA table_info(workbench_settings)")}
-            for name in ("save_original", "save_ok_images"):
+            for name in ("save_original", "save_ok_images", "show_ng_only"):
                 if name not in workbench_columns:
                     db.execute(f"ALTER TABLE workbench_settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
             if "camera_number" not in columns:
