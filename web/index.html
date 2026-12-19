@@ -127,9 +127,12 @@ h2 { font-size: 18px }
 .reference-samples-action[hidden] { display: inline-block !important; visibility: hidden }
 #reference-samples-select-all { min-inline-size: calc(4em + 18px); white-space: nowrap }
 .reference-source-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
-.injection-options { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: wrap }
-.injection-options > .row { margin: 0 }
-.injection-options #mvs-injection-rates { margin-inline-start: auto }
+.run-options { min-width: 0; margin: 0 0 16px; padding: 10px 16px 14px; border: 1px solid var(--border); border-radius: 6px }
+.run-options legend { font-weight: 600; padding: 0 6px }
+.run-options .row { gap: 12px 20px }
+.run-options select { min-width: 130px }
+#mvs-injection-rates { width: 100%; margin: 0; display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)) }
+#mvs-injection-rates label { display: grid; min-width: 0 }
 label { display: grid; gap: 4px }
 .row label { display: flex; align-items: center; gap: 6px }
 #recipe fieldset { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 6px }
@@ -140,7 +143,7 @@ label { display: grid; gap: 4px }
 .recipe-source[data-source="preset"] { color: var(--success); background: var(--success-bg) }
 .recipe-source[data-source="reference"] { color: var(--reference); background: var(--reference-bg) }
 .recipe-source[data-source="program"] { color: var(--badge-text); background: var(--badge-bg) }
-input, select, button, #image-preview-download { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--control-border); border-radius: 5px; padding: 6px 8px; min-width: 0 }
+input, select, button, :is(#image-preview-download, #operator-ng-download) { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--control-border); border-radius: 5px; padding: 6px 8px; min-width: 0 }
 label[data-sdk-status="write"] { color: var(--success) }
 label[data-sdk-status="write"] > input,
 label[data-sdk-status="write"] > select { background: var(--write-bg); border-color: var(--write-border); color: var(--text) }
@@ -151,30 +154,40 @@ label[data-sdk-status="write"] .sdk-status::before { content: "↥"; font-size: 
 label[data-sdk-status="keep"] .sdk-status { color: var(--sdk-keep); background: var(--sdk-keep-bg) }
 label[data-sdk-status="keep"] .sdk-status::before { content: "○"; font-size: 12px }
 button { cursor: pointer }
-button:hover, #image-preview-download:hover { background: var(--hover) }
-#image-preview-download { text-decoration: none }
+button:hover, :is(#image-preview-download, #operator-ng-download):hover { background: var(--hover) }
+:is(#image-preview-download, #operator-ng-download) { text-decoration: none }
 button:disabled { opacity: .55; cursor: default }
-#camera-dialog, #layout-dialog, #confirm-dialog, #trial-detail { width: min(960px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto;
-  padding: 18px; color: inherit; background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px }
-#camera-dialog::backdrop, #layout-dialog::backdrop, #confirm-dialog::backdrop, #trial-detail::backdrop { background: #080e16b3 }
-#confirm-dialog { width: min(480px, calc(100% - 28px)); padding: 20px }
+#batch-dialog, #camera-dialog, #layout-dialog, #confirm-dialog, #trial-detail, #image-preview-dialog {
+  color: inherit; background: var(--surface); border: 1px solid var(--control-border); border-radius: 9px;
+  box-shadow: 0 18px 60px #0005
+}
+#camera-dialog, #layout-dialog, #confirm-dialog { width: min(960px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto; padding: 18px }
+#trial-detail[open], #image-preview-dialog[open] { width: min(1120px, calc(100vw - 32px)); height: min(900px, calc(100dvh - 32px));
+  max-width: none; max-height: none; overflow: hidden; padding: 16px; display: flex; flex-direction: column; gap: 10px }
+#camera-dialog::backdrop, #layout-dialog::backdrop, #confirm-dialog::backdrop, #trial-detail::backdrop,
+#image-preview-dialog::backdrop, #release-ng-dialog::backdrop { background: #080e16b3 }
+#trial-detail > .reference-samples-heading, #image-preview-dialog > header, #release-ng-dialog > .row:first-child {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
+  margin: -16px -16px 0; padding: 12px 16px; background: var(--control); border-bottom: 1px solid var(--border)
+}
+#trial-detail > .reference-samples-heading form, #image-preview-dialog header form { display: flex; gap: 8px; flex: none }
+#trial-detail-title, #image-preview-title, #release-ng-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#trial-detail-summary { flex: none; margin: 0; color: var(--muted); overflow-wrap: anywhere }
+#batch-dialog, #confirm-dialog { width: min(480px, calc(100% - 28px)); padding: 20px }
 #confirm-message { line-height: 1.55; overflow-wrap: anywhere }
 #confirm-dialog .row { justify-content: flex-end; margin: 18px 0 0 }
-#image-preview-dialog { width: 50vw; height: 50dvh; max-width: none; max-height: none; overflow: hidden }
-#image-preview-dialog[open] { display: flex; flex-direction: column }
-#image-preview-dialog.maximized { width: 100vw; height: 100dvh }
-#image-preview-dialog::backdrop { background: #080e16b3 }
-#image-preview-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px }
-#image-preview-dialog header form { display: flex; flex: none; gap: 8px; white-space: nowrap }
-#image-preview-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-#image-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
-#image-preview-navigation { display: flex; align-items: center; gap: 8px }
-#image-preview-viewport { flex: 1; min-height: 0; overflow: auto; margin-top: 12px; container-type: size }
+#image-preview-dialog.maximized { width: 100vw; height: 100dvh; border-radius: 0 }
+#image-preview-toolbar, .image-preview-toolbar { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 }
+#image-preview-viewport, .ng-detail-frame { background: #080d16; border: 1px solid var(--border); border-radius: 6px }
+#image-preview-viewport { margin: 0 }
+#image-preview-toolbar, .image-preview-toolbar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 }
+#image-preview-navigation, .image-preview-navigation { display: flex; align-items: center; gap: 8px }
+#image-preview-viewport { flex: 1 1 220px; min-height: 140px; overflow: auto; margin: 0; container-type: size }
 #image-preview-stage { --ruler-height: 0px; position: relative; width: fit-content; margin: auto }
 #image-preview-stage.calibrated { --ruler-height: 23px; padding: var(--ruler-height) 0 0 48px }
 /* Leave enough scroll space to center even a defect touching a frame edge. */
 #image-preview-viewport.roi-focused, .ng-detail-frame.roi-focused { overflow: scroll; overflow-anchor: none }
-.roi-focused > :is(#image-preview-stage, .ng-image-wrap) {
+.roi-focused > #image-preview-stage {
   width: max-content; max-width: none; border: solid transparent; border-width: 50cqh 50cqw;
 }
 .image-ruler { position: absolute; color: inherit; font: 11px system-ui; pointer-events: none }
@@ -193,7 +206,7 @@ button:disabled { opacity: .55; cursor: default }
 #image-preview-boxes span { position: absolute; box-sizing: border-box; border: 2px solid #ff3d37 }
 #image-preview-boxes span.active { border: 3px solid #ffe45c; z-index: 1; animation: image-preview-box-pulse .55s ease-in-out 3 }
 @keyframes image-preview-box-pulse { 50% { opacity: .25; box-shadow: 0 0 0 5px #ffe45c99 } }
-#image-preview-rois { display: flex; flex: none; gap: 8px; overflow-x: auto; margin-top: 8px; padding: 4px 2px 8px }
+#image-preview-rois { display: flex; flex: none; gap: 8px; overflow-x: auto; margin: 0; padding: 6px 2px 8px; border-top: 1px solid var(--border) }
 #image-preview-rois[hidden] { display: none }
 .image-preview-roi { flex: 0 0 112px; display: grid; gap: 4px; padding: 5px; text-align: left; cursor: pointer }
 .image-preview-roi img, .image-preview-roi-placeholder { display: grid; place-items: center; width: 100px; height: 64px; object-fit: contain; background: #080e16; border-radius: 3px }
@@ -240,6 +253,30 @@ td, th { padding: 8px; border-bottom: 1px solid var(--border); text-align: left;
 .reference-sample-name, .reference-sample-hash-value { overflow-wrap: anywhere; font-variant-ligatures: none }
 .reference-hash { overflow-wrap: anywhere; font-size: 12px }
 #edit-reference-details { overflow-wrap: anywhere }
+#service-deployment-dialog {
+  width: min(540px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); padding: 0;
+  background: var(--surface); color: var(--text); border: 1px solid var(--control-border);
+  border-radius: 10px; box-shadow: 0 18px 60px #0004;
+}
+#service-deployment-dialog::backdrop { background: #080e16b3 }
+#service-deployment-form > * { margin: 0; padding: 16px 20px }
+#service-deployment-form > h3 { font-size: 18px; background: var(--control) }
+#service-deployment-form > section { display: grid; gap: 9px; border-bottom: 1px solid var(--border) }
+#service-deployment-form select { width: 100%; padding: 9px; text-overflow: ellipsis }
+#service-deployment-form small { color: var(--muted); line-height: 1.55; overflow-wrap: anywhere }
+#service-deployment-form label { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer }
+#deployment-interfaces { max-height: 180px; overflow: auto; border: 1px solid var(--border); border-radius: 6px }
+#deployment-interfaces label { padding: 10px 12px; overflow-wrap: anywhere }
+#deployment-interfaces label + label { border-top: 1px solid var(--border) }
+#deployment-interfaces label:hover { background: var(--control) }
+#deployment-interfaces label:has(:checked) { background: var(--write-bg) }
+#deployment-interfaces:empty { display: none }
+#service-deployment-status { color: var(--warning); overflow-wrap: anywhere }
+#service-deployment-status:empty { display: none }
+#service-deployment-form .row { justify-content: flex-end; position: sticky; bottom: 0; background: var(--surface); z-index: 1 }
+#service-deployment-form button { padding: 8px 18px }
+#service-deployment-form button[type="submit"] { background: #126b60; color: white; border-color: #228a7e }
+#service-deployment-form button[type="submit"]:hover { background: #137c70 }
 #service-history-dialog { width: min(760px, calc(100vw - 36px)) }
 #service-history-dialog canvas { display: block; width: 100%; height: auto; margin: 6px 0 12px }
 .scroll { overflow-x: auto }
@@ -253,7 +290,6 @@ a { color: var(--link) }
   .sidebar { position: static; min-height: auto; padding: 16px; border-right: 0; border-bottom: 1px solid var(--border) }
   .sidebar nav { display: flex; flex-wrap: wrap }
   .content { padding: 8px 14px 14px }
-  .injection-options #mvs-injection-rates { margin-inline-start: 0 }
 }
 .coverage-band { position: relative; height: 2em; margin: 6px 0; background: var(--coverage) }
 .coverage-band span { position: absolute; text-align: center; line-height: 2em; overflow: hidden; border: 1px solid #949dae; color: white }
@@ -289,18 +325,22 @@ html[data-workspace-mode="release"] {
 }
 html[data-workspace-mode="release"] .shell { display: block }
 html[data-workspace-mode="release"] .sidebar {
-  display: flex; position: sticky; z-index: 2; align-items: center; flex-wrap: wrap; gap: 8px 22px;
+  display: flex; position: sticky; z-index: 2; align-items: center; flex-wrap: nowrap; gap: 8px 14px;
   min-height: 0; padding: 10px 150px 10px 22px; background: #101c35; border: 0; border-bottom: 1px solid #3f5738;
 }
 html[data-workspace-mode="release"] .sidebar h1 { margin: 0; padding: 0; font-size: 19px }
-.workbench-logo { display: none }
+.workbench-logo-frame { display: none }
 html[data-workspace-mode="release"] .sidebar h1 { display: none }
-html[data-workspace-mode="release"] .workbench-logo { display: block; width: 145px; height: 44px; object-fit: contain; object-position: left center }
-html[data-workspace-mode="release"] .sidebar nav { display: flex; flex-wrap: wrap; gap: 5px }
-html[data-workspace-mode="release"] .sidebar nav a { min-height: 42px; padding: 8px 14px }
+html[data-workspace-mode="release"] .workbench-logo-frame {
+  display: block; flex: 0 0 105px; width: 105px; height: 39px; overflow: hidden;
+  border-radius: 7px 7px 7px 7px; clip-path: inset(0 round 7px)
+}
+html[data-workspace-mode="release"] .workbench-logo { display: block; width: 100%; height: 100%; object-fit: contain; object-position: left center }
+html[data-workspace-mode="release"] .sidebar nav { display: flex; flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; gap: 2px; overflow-x: auto; scrollbar-width: thin }
+html[data-workspace-mode="release"] .sidebar nav a { flex: none; min-height: 42px; padding: 8px 8px; white-space: nowrap }
 html[data-workspace-mode="release"] .menu-icon { display: none }
-html[data-workspace-mode="release"] :is(#sidebar-toggle, .theme-switch, #mvs-workcell, .injection-options,
-  #camera-run-grid .mvs-detail, #mvs-group-actions, #mvs-capture-reference-samples, #mvs-clear-history) { display: none }
+html[data-workspace-mode="release"] :is(#sidebar-toggle, .theme-switch, #mvs-workcell,
+  #camera-run-grid .mvs-detail, #mvs-group-actions, #mvs-capture-reference-samples) { display: none }
 html[data-workspace-mode="release"] .page-toolbar { min-height: 24px; margin-bottom: 10px; border-bottom: 3px solid #7eb846 }
 html[data-workspace-mode="release"] .content { padding-top: 8px }
 html[data-workspace-mode="release"] .panel > h2:first-child {
@@ -332,7 +372,8 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
 .operator-connections span[data-state="waiting"]::before { background: #f2bc60 }
 .operator-connections span[data-state="fault"]::before { background: #ff7582 }
 #operator-state[data-running="true"] { color: #aade83 }
-#operator-controls button { min-height: 42px; font-weight: 650 }
+#operator-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(298px, 100%) }
+#operator-controls button { width: 100%; height: 56px; font-size: 20px; font-weight: 650; white-space: nowrap }
 #operator-controls #release-start:enabled { background: #406923; border-color: #8ab85b; color: #fff }
 #operator-controls #release-stop:enabled { background: #8d2938; border-color: #d87988; color: #fff }
 .operator-analysis { display: grid; gap: 10px; margin-top: 14px; --chart-ok: #74ba48; --chart-ng: #f26979; --chart-incomplete: #a5abc4 }
@@ -365,22 +406,74 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
 .analysis-table { font-size: 13px; font-variant-numeric: tabular-nums }
 .analysis-table :is(td,th) { padding: 5px 7px }
 .analysis-table tfoot th, .analysis-table tfoot td { font-weight: 700 }
-.ng-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px }
-.ng-card { display: grid; gap: 6px; min-width: 0; width: 100%; text-align: left; padding: 7px }
-.ng-card :is(img,.ng-missing) { display: grid; place-items: center; width: 100%; height: 116px; object-fit: contain; background: #0a1020; border-radius: 3px }
-.ng-card small { color: var(--muted); overflow-wrap: anywhere }
-#release-ng-dialog { width: min(980px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 16px;
-  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px }
-#release-ng-dialog > .row:first-child { justify-content: space-between }
-.ng-detail-frame { display: grid; place-items: center; min-height: 100px; background: #080d16; border-radius: 4px }
-.ng-detail-frame.roi-focused { display: block; place-items: start; height: min(55dvh, 560px); container-type: size }
-.ng-image-wrap { position: relative; max-width: 100% }
-.ng-image-wrap img { display: block; max-width: 100%; max-height: min(55dvh, 560px); height: auto; width: auto }
-.roi-focused .ng-image-wrap img { max-width: none; max-height: none }
+.ng-viewer { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 14px; height: clamp(300px, 100dvh - 510px, 800px) }
+#operator-roll { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border) }
+#operator-roll .row { margin: 0 0 8px }
+#operator-roll label { margin-left: auto }
+.operator-map-wrap { position: relative }
+#operator-map-status { position: absolute; inset: 8px 22px 24px 48px; display: grid; place-items: center; margin: 0 }
+#operator-roll canvas { display: block; width: 100%; height: clamp(120px, 16dvh, 190px) }
+.ng-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 13px; color: var(--muted) }
+.ng-legend span::before { content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 50%; background: var(--dot) }
+.ng-main, .ng-history { display: grid; min-width: 0; min-height: 0; gap: 10px }
+.ng-main { grid-template-rows: minmax(0, 1fr) auto }
+.ng-history { grid-template-rows: auto minmax(0, 1fr); container-type: inline-size }
+.ng-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap }
+.ng-heading span { color: var(--focus); font-size: 13px; padding: 4px 8px }
+#operator-ng-preview { display: grid; place-items: center; container-type: size; padding: 0; background: #080d16; cursor: zoom-in; overflow: hidden }
+.ng-preview-image { display: block; position: relative; width: min(100cqw, 100cqh * var(--ratio)) }
+.ng-preview-image img { display: block; width: 100% }
+.ng-caption { display: grid; gap: 4px; overflow-wrap: anywhere }
+.ng-gallery { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--control-border) transparent }
+.ng-card { display: grid; grid-template-columns: 30% minmax(0, 1fr); gap: 4px 9px; align-items: center; width: 100%;
+  text-align: left; padding: 8px; background: transparent; border-color: transparent; border-bottom-color: var(--border); font-size: 14px }
+.ng-card:first-child { border-color: var(--focus); background: var(--selected) }
+.ng-card :is(img,.ng-missing) { grid-row: 1 / 4; width: 100%; height: 62px; object-fit: contain; background: #0a1020; border-radius: 3px; font-size: 12px }
+.ng-card :is(strong,small,span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.ng-kind { color: #ffabab; font-size: 13px }
+.ng-viewer small { color: var(--muted); font-variant-numeric: tabular-nums }
+@container (max-width: 230px) {
+  .ng-card { grid-template-columns: minmax(0, 1fr) }
+  .ng-card :is(img,.ng-missing) { display: none }
+}
+@media (min-width: 721px) and (max-height: 820px) {
+  #operator-roll { margin-top: 8px; padding-top: 6px }
+  #operator-roll canvas { height: 100px }
+  .ng-viewer { height: clamp(260px, 100dvh - 475px, 345px) }
+}
+@media (max-width: 600px) {
+  .ng-viewer { grid-template-columns: minmax(0, 1fr); grid-template-rows: 42dvh 280px; height: auto }
+}
+#release-ng-dialog[open] { width: min(1120px, calc(100vw - 32px)); height: min(900px, calc(100dvh - 32px));
+  max-width: none; max-height: none; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--control-border); border-radius: 9px;
+  box-shadow: 0 18px 60px #0005 }
+#release-ng-dialog .row .row { margin: 0 }
+#release-ng-zoom { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 }
+#operator-ng-scale { min-width: 6ch; text-align: center; font-variant-numeric: tabular-nums }
+#operator-ng-navigation { margin-left: auto }
+.ng-detail-frame { display: flex; flex: 1 1 220px; min-height: 160px; overflow: auto;
+  overflow-anchor: none; overscroll-behavior: contain }
+.ng-detail-frame > * { margin: auto }
+.ng-image-wrap { position: relative; flex: none; overflow: clip }
+.ng-image-wrap img { display: block; cursor: grab; user-select: none }
+.ng-detail-frame.dragging img { cursor: grabbing }
 .ng-box-layer { position: absolute; inset: 0; pointer-events: none }
 .ng-defect-box { position: absolute; border: 2px solid #ff4545; box-shadow: 0 0 0 1px #16070a }
 .ng-defect-box.highlight { z-index: 1; border-color: #ffdb64; border-width: 3px; animation: image-preview-box-pulse .55s ease-in-out 3 }
-.ng-roi-row { display: flex; gap: 8px; overflow-x: auto; padding: 6px 2px }
+#release-ng-dialog > h3 { flex: none; margin: 0 }
+.ng-roi-row, .trial-roi-strip, #image-preview-rois { display: flex; flex: none; gap: 8px; overflow-x: auto;
+  margin: 0; padding: 6px 2px 8px; border-top: 1px solid var(--border) }
+#trial-results { flex: 1; min-height: 0; overflow: auto; align-content: start }
+#trial-results > div { padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface) }
+#trial-results > div > h3 { margin: 0 0 8px }
+#image-preview-rois { flex: none }
+@media (max-width: 600px) {
+  #trial-detail, #image-preview-dialog, #release-ng-dialog { width: calc(100vw - 16px); height: calc(100dvh - 16px); padding: 12px }
+  #trial-detail > .reference-samples-heading, #image-preview-dialog > header, #release-ng-dialog > .row:first-child {
+    margin: -12px -12px 0; padding: 10px 12px
+  }
+}
 .ng-roi { flex: 0 0 118px; min-width: 0; padding: 4px; text-align: center }
 .ng-roi img { display: block; width: 100%; height: 66px; object-fit: contain; background: #080d16 }
 .ng-roi[aria-pressed="true"] { border-color: #ffdb64 }
@@ -399,7 +492,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
 </div>
 <aside class="sidebar" id="sidebar">
   <h1>相机缺陷检测</h1>
-  <img class="workbench-logo" src="/workbench-logo.png" alt="SHIBO 图像工作台">
+  <div class="workbench-logo-frame"><img class="workbench-logo" src="/workbench-logo.png" alt="SHIBO 图像工作台"></div>
   <nav id="main-nav" aria-label="主菜单">
     <a href="#camera-run-page" aria-current="page"><span class="menu-icon" aria-hidden="true">◉</span>采集检测</a>
     <a href="#cameras-page"><span class="menu-icon" aria-hidden="true">📷︎</span>设备配置</a>
@@ -561,22 +654,10 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
     <button id="mvs-start-all" type="button" disabled>启动全部组</button>
     <button id="mvs-stop-all" type="button" disabled>停止全部组</button>
     <button id="mvs-capture-reference-samples" type="button">采集参考图</button>
+    <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
     <span id="mvs-reference-capture-progress" role="status"></span>
   </div>
   <div id="mvs-group-actions"></div>
-  <div class="row injection-options">
-    <label>缺陷注入<select id="mvs-injection-mode">
-      <option value="off" selected>不注入</option>
-      <option value="automatic">自动注入</option>
-      <option value="manual">手动注入</option>
-    </select></label>
-    <label id="mvs-injection-limits-field"><input id="mvs-injection-limits" type="checkbox">按缺陷检测配置生成</label>
-    <div class="row" id="mvs-injection-kinds" hidden></div>
-    <div class="row" id="mvs-injection-rates" hidden></div>
-    <button id="mvs-toggle-view" type="button" aria-controls="mvs-camera-table" hidden>切换为简略模式</button>
-  </div>
-  <p id="mvs-injection-status" role="status" hidden></p>
-  <p id="mvs-injection-skipped" role="status" hidden></p>
   <p id="camera-run-empty" hidden>暂无已启用的相机。请先到<a href="#cameras-page">设备配置</a>启用。</p>
   <div id="mvs-coverage"></div>
   <div id="camera-run-grid" hidden>
@@ -600,17 +681,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   </dialog>
   <h3>本次检测结果</h3>
   <div class="row">
-    <label>换纸方式<select id="mvs-paper-mode">
-      <option value="manual">手动换纸</option>
-      <option value="automatic">自动换纸</option>
-    </select></label>
-    <label id="mvs-paper-length-field" hidden>每卷长度<select id="mvs-paper-length">
-      <option value="15">15 米</option>
-      <option value="30">30 米</option>
-      <option value="50" selected>50 米</option>
-    </select></label>
     <button id="mvs-change-paper" type="button" disabled>换纸</button>
-    <button id="mvs-clear-history" type="button" class="danger">清空检测历史</button>
   </div>
   <p id="mvs-batch"></p>
   <p>面阵卷长按主机收帧时间和设定速度估算，彩色排扣除下游距离。重复观测保留各自的记录。</p>
@@ -674,25 +745,69 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   <section class="panel" aria-labelledby="operator-ng-title">
     <h2 id="operator-ng-title">最近 NG 图</h2>
     <p id="operator-ng-status" role="status">正在读取检测记录…</p>
-    <div class="ng-gallery" id="operator-ng-gallery"></div>
+    <div class="ng-viewer" id="operator-ng-viewer" hidden>
+      <div class="ng-main">
+        <button type="button" id="operator-ng-preview" aria-haspopup="dialog" aria-label="查看 NG 详情"></button>
+        <div class="ng-caption">
+          <strong id="operator-ng-label"></strong>
+          <small id="operator-ng-meta"></small>
+        </div>
+      </div>
+      <div class="ng-history">
+        <div class="ng-heading">
+          <strong>NG 历史</strong>
+          <span>跟随最新</span>
+        </div>
+        <div class="ng-gallery" id="operator-ng-gallery" role="group" aria-label="最近 NG 记录"></div>
+      </div>
+    </div>
+    <section id="operator-roll" aria-labelledby="operator-roll-title">
+      <div class="row">
+        <strong id="operator-roll-title">本卷缺陷图</strong>
+        <div class="ng-legend">
+          <span style="--dot:var(--defect-black-spot)">黑点</span>
+          <span style="--dot:var(--defect-hair)">头发丝</span>
+          <span style="--dot:var(--defect-damage)">破损</span>
+          <span style="--dot:var(--defect-color-stain)">异色脏污</span>
+        </div>
+        <label>范围<select id="operator-map-length">
+          <option value="0">整卷</option>
+          <option value="15">最近 15 米</option>
+          <option value="30">最近 30 米</option>
+          <option value="50">最近 50 米</option>
+        </select></label>
+      </div>
+      <div class="operator-map-wrap">
+        <canvas id="operator-map" role="img" aria-label="本卷缺陷位置，横轴为卷长，纵轴为幅宽"></canvas>
+        <p id="operator-map-status" class="recipe-note" role="status">正在读取卷长数据…</p>
+      </div>
+    </section>
   </section>
 </section>
 <section class="panel" id="service-management-page" aria-labelledby="service-management-title" data-page-loading hidden>
   <h2 id="service-management-title" tabindex="-1">服务管理</h2>
   <div class="row"><button id="services-refresh" type="button">刷新状态</button><span id="services-layout"></span></div>
-  <dialog id="service-deployment-dialog">
+  <dialog id="service-deployment-dialog" aria-labelledby="service-deployment-title">
     <form id="service-deployment-form">
       <h3 id="service-deployment-title"></h3>
-      <label><input name="inherit_gpu" type="checkbox" checked>继承主进程 GPU（默认）</label>
-      <label>GPU 设备<select name="gpu"><option value="">CPU（不使用 GPU）</option></select></label>
-      <label>采集卡接口<select name="interfaces" multiple size="5" aria-describedby="service-interface-hint"></select></label>
-      <small id="service-interface-hint">按住 Ctrl 或 Command 可多选接口。</small>
-      <label><input name="resume" type="checkbox">异常退出后恢复采集</label>
-      <div class="row">
-        <button type="submit">保存部署</button>
-        <button id="service-deployment-cancel" type="button">取消</button>
-      </div>
+      <section>
+        <label for="deployment-gpu"><strong>GPU 设备</strong></label>
+        <select id="deployment-gpu" name="gpu" aria-describedby="deployment-gpu-hint"></select>
+        <small id="deployment-gpu-hint"></small>
+      </section>
+      <section>
+        <strong id="deployment-interface-title">采集卡接口</strong>
+        <small id="service-interface-hint"></small>
+        <div id="deployment-interfaces" role="group" aria-labelledby="deployment-interface-title"></div>
+      </section>
+      <section>
+        <label><strong>异常退出后恢复采集</strong><input name="resume" type="checkbox"></label>
+      </section>
       <p id="service-deployment-status" role="status"></p>
+      <div class="row">
+        <button id="service-deployment-cancel" type="button">取消</button>
+        <button type="submit">保存部署</button>
+      </div>
     </form>
   </dialog>
   <dialog id="service-history-dialog" aria-labelledby="service-history-title">
@@ -835,6 +950,7 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
           <label>横向搭接（mm）<input name="overlap_mm" type="number" min="0" max="1000" step=".1" value="2" required></label>
           <label>纵向搭接（%）<input name="overlap_percent" type="number" min="0" max="75" step=".1" value="10" required></label>
         </div>
+        <p class="recipe-note">采集组号仅列出其他布局未占用的编号（0–9）。本布局内选择相同组号的相机共用一个采集进程。</p>
         <div id="layout-rows"></div>
         <button id="layout-add-row" type="button">添加一排</button>
         <p>同一排可混用黑白和彩色相机。第一个绑定的相机决定布局使用面阵还是线阵。同一布局内每台相机只能使用一次。可先保存未配齐的布局，接齐相机后再应用。采集期间不能切换布局。</p>
@@ -854,11 +970,9 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
       <button id="reference-samples-toggle-view" type="button">列表显示</button>
     </div>
   </div>
-  <p>可一次上传多张尺寸、位深和通道数相同的图片，生成一张均值参考图。均值处理的结果保存在均值子目录中，并作为当前生效参考图；更换时旧结果会加上 # 前缀保留。</p>
+  <p>在相机设备编辑界面上传参考图。可选择多张尺寸、位深和通道数相同的采集样图生成均值参考图；均值结果保存在均值子目录中，并作为当前生效参考图。</p>
   <div class="row">
     <label>相机<select id="reference-samples-camera"></select></label>
-    <input type="file" id="reference-samples-upload-file" accept="image/*" multiple hidden>
-    <button id="reference-samples-upload" type="button">上传参考图</button>
     <button id="reference-samples-refresh" type="button">刷新</button>
   </div>
   <div class="row">
@@ -971,9 +1085,14 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
 </section>
 <section class="panel" id="results-page" aria-labelledby="results-title" data-page-loading hidden>
   <h2 id="results-title" tabindex="-1">检测结果</h2>
-  <div class="row"><select id="camera-filter" aria-label="相机筛选"><option value="">所有来源</option></select>
+  <div class="row">
+    <label>开始日期<input id="result-start-date" type="date"></label>
+    <label>结束日期<input id="result-end-date" type="date"></label>
+    <label>批次<input id="result-batch" type="search" placeholder="输入批次号"></label>
+    <select id="camera-filter" aria-label="相机筛选"><option value="">所有来源</option></select>
     <select id="verdict" aria-label="判定筛选"><option value="">全部判定</option><option>OK</option><option selected>NG</option><option value="INCOMPLETE">未完成</option></select>
-    <button id="refresh">刷新</button><button id="clear-results" class="danger">清除全部历史</button></div>
+    <button id="refresh">查询</button><button id="download-results">全部下载</button><button id="clear-results" class="danger">清除全部历史</button></div>
+  <p id="result-download-status" role="status" hidden></p>
   <p class="stats" id="stats"></p>
   <div class="scroll"><table><thead><tr><th>检测时间</th><th>来源 / 帧</th><th>判定</th><th>检测计时</th><th>整帧图</th><th>缺陷与证据</th></tr></thead><tbody id="results"></tbody></table></div>
   <div class="row" aria-label="结果分页">
@@ -1087,6 +1206,41 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
     <button type="button" id="workspace-release">发布模式</button>
     <button type="button" id="workspace-debug">调试模式</button>
   </div>
+  <fieldset class="run-options">
+    <legend>换纸设置</legend>
+    <div class="row">
+      <label>换纸方式<select id="mvs-paper-mode" disabled>
+        <option value="manual">手动换纸</option>
+        <option value="automatic">自动换纸</option>
+      </select></label>
+      <label id="mvs-paper-length-field" hidden>每卷长度<select id="mvs-paper-length" disabled>
+        <option value="15">15 米</option>
+        <option value="30">30 米</option>
+        <option value="50" selected>50 米</option>
+      </select></label>
+    </div>
+    <small class="recipe-note">更改后自动保存。自动换纸时，达到设定长度后开始新卷。</small>
+  </fieldset>
+  <fieldset class="run-options">
+    <legend>缺陷注入</legend>
+    <div class="row">
+      <label>注入方式<select id="mvs-injection-mode">
+        <option value="off" selected>不注入</option>
+        <option value="automatic">自动注入</option>
+        <option value="manual">手动注入</option>
+      </select></label>
+      <label id="mvs-injection-limits-field"><input id="mvs-injection-limits" type="checkbox">按缺陷检测配置生成</label>
+      <div class="row" id="mvs-injection-rates" hidden></div>
+    </div>
+    <div id="mvs-injection-manual" hidden>
+      <div class="row" id="mvs-injection-kinds"></div>
+      <div class="row" id="mvs-injection-actions"></div>
+    </div>
+    <small class="recipe-note">当前窗口的调试模式和发布模式共用此设置。更改后对支持注入的仿真相机生效。</small>
+    <p id="mvs-injection-status" role="status" hidden></p>
+    <p id="mvs-injection-skipped" role="status" hidden></p>
+  </fieldset>
+  <p id="run-options-status" role="status" hidden></p>
   <form id="release-settings">
     <fieldset>
       <legend>检测整帧图片</legend>
@@ -1138,14 +1292,39 @@ html[data-workspace-mode="release"][data-workspace-page="camera-run-page"] #oper
   </div>
   <time id="operator-clock"></time>
   <div id="operator-controls" class="row">
-    <button id="release-start" type="button" disabled>启动全部组</button>
-    <button id="release-stop" type="button" disabled>停止全部组</button>
+    <button id="release-start" type="button" disabled>启动</button>
+    <button id="release-stop" type="button" disabled>停止</button>
   </div>
 </footer>
 </div>
+<dialog id="batch-dialog" aria-labelledby="batch-title">
+  <form id="batch-form">
+    <h2 id="batch-title">启动检测</h2>
+    <label>批次号<input id="batch-number" required maxlength="100" autocomplete="off" autofocus></label>
+    <div class="row">
+      <button type="button" id="batch-clear">清空</button>
+      <button type="button" id="batch-last">上次批号</button>
+      <button type="button" id="batch-cancel" style="margin-left:auto">取消</button>
+      <button type="submit">启动</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="release-ng-dialog" aria-labelledby="release-ng-title">
-  <div class="row"><h2 id="release-ng-title">NG 详情</h2><div class="row"><button id="operator-ng-fit" type="button" hidden>查看全图</button><button id="operator-ng-previous" type="button">上一张</button><output id="operator-ng-position" aria-live="polite"></output><button id="operator-ng-next" type="button">下一张</button><form method="dialog"><button autofocus>关闭</button></form></div></div>
-  <div class="ng-detail-frame">
+  <div class="row"><h2 id="release-ng-title">NG 详情</h2><form method="dialog"><button autofocus>关闭</button></form></div>
+  <div class="image-preview-toolbar" id="operator-ng-zoom" role="group" aria-label="图片预览操作">
+    <button id="operator-ng-original" type="button">原始比例</button>
+    <button id="operator-ng-enlarge" type="button">放大</button>
+    <button id="operator-ng-reduce" type="button">缩小</button>
+    <output id="operator-ng-scale"></output>
+    <button id="operator-ng-fit" type="button">查看全图</button>
+    <div id="operator-ng-navigation" class="image-preview-navigation" role="group" aria-label="图片切换">
+      <a id="operator-ng-download" download hidden>下载图片</a>
+      <button id="operator-ng-previous" type="button">上一张</button>
+      <output id="operator-ng-position" aria-live="polite"></output>
+      <button id="operator-ng-next" type="button">下一张</button>
+    </div>
+  </div>
+  <div class="ng-detail-frame" tabindex="0">
     <p id="release-ng-frame-status" role="status"></p>
     <div class="ng-image-wrap" id="release-ng-image-wrap" hidden>
       <img id="release-ng-frame" alt="NG 整帧检测图">
@@ -1530,31 +1709,6 @@ on('reference-samples-mean', 'click', async () => {
     await api('/api/reference-samples/' + encodeURIComponent(number) + '/mean', json('POST', {paths}));
     await refreshReferenceSamples();
   } finally { updateReferenceSampleSelection(); }
-});
-on('reference-samples-upload', 'click', () => { byId('reference-samples-upload-file').value = ''; byId('reference-samples-upload-file').click(); });
-on('reference-samples-upload-file', 'change', async event => {
-  const files = Array.from(event.target.files), number = referenceSamplesCamera.value;
-  if (!files.length) return;
-  if (!number) throw new Error('请先选择相机');
-  const status = byId('reference-samples-status'), button = byId('reference-samples-upload');
-  let body = files[0];
-  if (files.length > 1) {
-    body = new FormData();
-    for (const file of files) body.append('images', file);
-  }
-  button.disabled = true;
-  status.textContent = files.length > 1 ? `正在上传 ${files.length} 张图片并生成均值参考图…` : '正在上传参考图…';
-  try {
-    await api('/api/reference-samples/' + encodeURIComponent(number) + '/upload', {method:'POST', body});
-    if (files.length > 1 && number === referenceSamplesCamera.value) {
-      document.querySelector('[name="reference-samples-view"][value="mean"]').checked = true;
-      updateReferenceSampleActions();
-    }
-    await refreshReferenceSamples();
-  } catch (error) {
-    status.textContent = error.message;
-    throw error;
-  } finally { button.disabled = false; }
 });
 function openReferenceSamples() {
   if (byId('reference-samples-page').hidden) return;
@@ -2433,6 +2587,11 @@ async function refresh() {
   const camera = byId('camera-filter').value;
   const filter = new URLSearchParams({camera_id:camera, verdict:byId('verdict').value,
     page:resultPage, limit:byId('page-size').value, include_total:false});
+  const startDate = byId('result-start-date').value, endDate = byId('result-end-date').value;
+  const batchFilter = byId('result-batch').value.trim();
+  if (startDate) filter.set('start_date', startDate);
+  if (endDate) filter.set('end_date', endDate);
+  if (batchFilter) filter.set('batch', batchFilter);
   if (snapshot !== null) filter.set('through', snapshot);
   pendingCameraRefresh ??= api('/api/cameras', {signal: AbortSignal.timeout(10000)})
     .finally(() => { pendingCameraRefresh = null; });
@@ -2484,7 +2643,7 @@ async function refresh() {
       if (r.session && r.frame !== undefined) {
         const session = document.createElement('div');
         session.className = 'defect-position';
-        session.textContent = '会话 ' + r.session.slice(0, 8);
+        session.textContent = r.batch_number ? '批次 ' + r.batch_number : '会话 ' + r.session.slice(0, 8);
         session.title = r.session;
         origin.append(session);
       }
@@ -3331,7 +3490,8 @@ async function selectEditorReference(file, filename, version) {
   return true;
 }
 
-for (const [id, event] of [['refresh','click'], ['verdict','change'], ['camera-filter','change'], ['page-size','change']]) {
+for (const [id, event] of [['refresh','click'], ['verdict','change'], ['camera-filter','change'], ['page-size','change'],
+  ['result-start-date','change'], ['result-end-date','change'], ['result-batch','change']]) {
   on(id, event, () => { resetPage(); return refresh(); });
 }
 on('previous-page', 'click', () => {
@@ -3343,6 +3503,80 @@ on('next-page', 'click', () => {
   snapshot ??= pageInfo.through;
   resultPage++;
   return refresh();
+});
+on('download-results', 'click', async event => {
+  if (!window.showDirectoryPicker) {
+    notice('当前浏览器不支持选择下载目录，请使用新版 Chrome 或 Edge。');
+    return;
+  }
+  const button = event.currentTarget;
+  const status = byId('result-download-status');
+  let directory;
+  try {
+    directory = await window.showDirectoryPicker({mode:'readwrite'});
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    notice('无法访问下载目录：' + error.message);
+    return;
+  }
+  button.disabled = true;
+  status.hidden = false;
+  try {
+    const params = new URLSearchParams({camera_id:byId('camera-filter').value,
+      verdict:byId('verdict').value, page:'1', limit:'100'});
+    if (byId('result-start-date').value) params.set('start_date', byId('result-start-date').value);
+    if (byId('result-end-date').value) params.set('end_date', byId('result-end-date').value);
+    if (byId('result-batch').value.trim()) params.set('batch', byId('result-batch').value.trim());
+    let page = await api('/api/results/page?' + params);
+    params.set('through', page.through);
+    const records = [...page.items];
+    for (let number = 2; number <= page.pages; number++) {
+      params.set('page', String(number));
+      page = await api('/api/results/page?' + params);
+      records.push(...page.items);
+    }
+    const failures = [];
+    const saveFile = async (folder, filename, url) => {
+      try {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const handle = await folder.getFileHandle(filename, {create:true});
+        const writable = await handle.createWritable();
+        await writable.write(await response.blob());
+        await writable.close();
+      } catch (error) { failures.push(filename + '：' + error.message); }
+    };
+    const manifest = [];
+    for (const [index, record] of records.entries()) {
+      status.textContent = '正在下载 ' + (index + 1) + ' / ' + records.length + ' 条…';
+      const folder = await directory.getDirectoryHandle(String(record.id), {create:true});
+      const files = [['整帧图', record.full_frame_image || record.ng_original_image || record.ok_original_image]];
+      record.defects.forEach((defect, defectIndex) => {
+        if (defect.original_image) files.push(['缺陷' + (defectIndex + 1) + '-原图', defect.original_image]);
+        if (defect.image) files.push(['缺陷' + (defectIndex + 1) + '-局部图', defect.image]);
+      });
+      for (const [label, url] of files) {
+        if (!url) continue;
+        const extension = url.includes('.png') ? '.png' : '.jpg';
+        await saveFile(folder, label + extension, url + (url.includes('?') ? '&' : '?') + 'download=true');
+      }
+      const metadata = await folder.getFileHandle('检测记录.json', {create:true});
+      const writable = await metadata.createWritable();
+      await writable.write(JSON.stringify(record, null, 2));
+      await writable.close();
+      manifest.push({id:record.id, camera:record.camera_name, created_at:record.created_at});
+    }
+    const handle = await directory.getFileHandle('查询结果清单.json', {create:true});
+    const writable = await handle.createWritable();
+    await writable.write(JSON.stringify(manifest, null, 2));
+    await writable.close();
+    status.textContent = '下载完成，共 ' + records.length + ' 条记录' +
+      (failures.length ? '，' + failures.length + ' 个图片文件失败：' + failures.slice(0, 5).join('；') : '。');
+  } catch (error) {
+    status.textContent = '下载中断：' + error.message;
+  } finally {
+    button.disabled = false;
+  }
 });
 async function clearInspectionHistory(scope) {
   let job = await api('/api/results?' + new URLSearchParams({confirm: 'true', scope}), {method:'DELETE'});
@@ -3578,33 +3812,35 @@ on('image-preview-original', 'click', () => setImagePreviewScale(1));
 on('image-preview-enlarge', 'click', () => zoomImagePreview(1.25));
 on('image-preview-reduce', 'click', () => zoomImagePreview(0.8));
 
-const imagePreviewViewport = byId('image-preview-viewport');
-let imagePreviewDrag;
-imagePreviewViewport.addEventListener('pointerdown', event => {
-  if (event.pointerType !== 'mouse' || event.button !== 0 ||
-      event.target !== byId('image-preview-content')) return;
-  event.preventDefault();
-  imagePreviewViewport.focus({preventScroll: true});
-  imagePreviewViewport.setPointerCapture(event.pointerId);
-  imagePreviewDrag = {
-    pointerId: event.pointerId,
-    x: event.clientX,
-    y: event.clientY,
-    left: imagePreviewViewport.scrollLeft,
-    top: imagePreviewViewport.scrollTop,
-  };
-  imagePreviewViewport.classList.add('dragging');
-});
-imagePreviewViewport.addEventListener('pointermove', event => {
-  if (imagePreviewDrag?.pointerId !== event.pointerId) return;
-  imagePreviewViewport.scrollLeft = imagePreviewDrag.left + imagePreviewDrag.x - event.clientX;
-  imagePreviewViewport.scrollTop = imagePreviewDrag.top + imagePreviewDrag.y - event.clientY;
-});
-imagePreviewViewport.addEventListener('lostpointercapture', event => {
-  if (imagePreviewDrag?.pointerId !== event.pointerId) return;
-  imagePreviewDrag = undefined;
-  imagePreviewViewport.classList.remove('dragging');
-});
+function bindImagePan(viewport, image) {
+  let drag;
+  viewport.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'mouse' || event.button !== 0 ||
+        event.target !== image) return;
+    event.preventDefault();
+    viewport.focus({preventScroll: true});
+    viewport.setPointerCapture(event.pointerId);
+    drag = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      left: viewport.scrollLeft,
+      top: viewport.scrollTop,
+    };
+    viewport.classList.add('dragging');
+  });
+  viewport.addEventListener('pointermove', event => {
+    if (drag?.pointerId !== event.pointerId) return;
+    viewport.scrollLeft = drag.left + drag.x - event.clientX;
+    viewport.scrollTop = drag.top + drag.y - event.clientY;
+  });
+  viewport.addEventListener('lostpointercapture', event => {
+    if (drag?.pointerId !== event.pointerId) return;
+    drag = undefined;
+    viewport.classList.remove('dragging');
+  });
+}
+bindImagePan(byId('image-preview-viewport'), byId('image-preview-content'));
 
 on('image-preview-window-toggle', 'click', event => {
   const maximized = byId('image-preview-dialog').classList.toggle('maximized');
@@ -3820,7 +4056,7 @@ function renderDemoGeometry(cameras, webWidth = cameras[0]?.web_width_mm ?? demo
 
 function drawDemoMap(defects, canvasId = 'demo-map', webWidth = demoWorkcell, range = null) {
   const canvas = byId(canvasId);
-  canvas.hidden = range ? range.end <= range.start : defects.length === 0;
+  canvas.hidden = range ? !range.keepEmpty && range.end <= range.start : defects.length === 0;
   if (canvas.hidden) return;
   const start = range?.start ?? defects[0].y;
   const end = range?.end ?? Math.max(defects.at(-1).y, start + 100);
@@ -3846,6 +4082,7 @@ function drawDemoMap(defects, canvasId = 'demo-map', webWidth = demoWorkcell, ra
   ctx.fillText(String(webWidth), 9, height - 24);
   const axisLabel = value => range ? (value / 1000).toFixed(2) + ' m' : value.toFixed(0) + ' mm';
   ctx.fillText(axisLabel(start), 48, height - 5);
+  if (end <= start) return;
   ctx.textAlign = 'right';
   ctx.fillText(axisLabel(end), width - 20, height - 5);
   ctx.textAlign = 'left';
@@ -4075,7 +4312,6 @@ try {
   }
 } catch (error) {}
 let injectionBusy = false;
-const appliedInjectionSettings = new Map();
 
 function injectionField(panel, title, properties) {
   const label = document.createElement('label');
@@ -4114,7 +4350,9 @@ async function sendInjection(camera, mode, kinds = []) {
   const settings = {mode, session:camera.session, kinds,
     use_detection_limits: mode !== 'off' && injectionLimits.checked};
   if (mode === 'automatic') settings.rates = injectionRates;
-  camera.defect_injection = await api(path, {...json('POST', settings), signal:AbortSignal.timeout(6000)});
+  const result = await api(path, {...json('POST', settings), signal:AbortSignal.timeout(6000)});
+  const current = injectionCameras.find(item => item.id === camera.id && item.session === camera.session);
+  if (current) current.defect_injection = result;
 }
 
 function injectionSettingsSignature(mode) {
@@ -4130,21 +4368,15 @@ async function syncInjectionSettings() {
   const pending = injectionCameras.filter(camera => {
     const current = camera.defect_injection;
     if (camera.state !== 'capturing' || !current) return false;
-    const applied = appliedInjectionSettings.get(camera.id);
-    if (applied?.session === camera.session && applied.signature === signature) return false;
     const matches = current.mode === mode && Boolean(current.use_detection_limits) === useLimits && (mode !== 'automatic' ||
       String(current.rates) === String(injectionRates));
-    if (matches) appliedInjectionSettings.set(camera.id, {session:camera.session, signature});
     return !matches;
   });
   if (!pending.length) return;
   injectionBusy = true;
   updateInjectionButtons();
   try {
-    const results = await Promise.allSettled(pending.map(async camera => {
-      await sendInjection(camera, mode);
-      appliedInjectionSettings.set(camera.id, {session:camera.session, signature});
-    }));
+    const results = await Promise.allSettled(pending.map(camera => sendInjection(camera, mode)));
     const errors = results.flatMap((result, index) => result.status === 'rejected'
       ? [pending[index].name + '：' + result.reason.message] : []);
     showInjectionStatus(errors.join('；'));
@@ -4155,22 +4387,28 @@ async function syncInjectionSettings() {
   }
 }
 
-injectionMode.addEventListener('change', () => {
+function showInjectionFields() {
   byId('mvs-injection-limits-field').hidden = injectionMode.value === 'off';
   injectionRatesPanel.hidden = injectionMode.value !== 'automatic';
-  injectionKindsPanel.hidden = injectionMode.value !== 'manual';
-  appliedInjectionSettings.clear();
+  byId('mvs-injection-manual').hidden = injectionMode.value !== 'manual';
+}
+function changeInjectionSettings() {
+  showInjectionFields();
+  try {
+    sessionStorage.setItem('inspection-injection', JSON.stringify({mode:injectionMode.value, limits:injectionLimits.checked}));
+  } catch {}
   showInjectionStatus('');
   updateInjectionButtons();
   void syncInjectionSettings();
-});
-injectionLimits.addEventListener('change', () => {
-  showInjectionStatus('');
-  void syncInjectionSettings();
-});
-byId('mvs-injection-limits-field').hidden = injectionMode.value === 'off';
-injectionRatesPanel.hidden = injectionMode.value !== 'automatic';
-injectionKindsPanel.hidden = injectionMode.value !== 'manual';
+}
+try {
+  const saved = JSON.parse(sessionStorage.getItem('inspection-injection'));
+  if (['automatic', 'manual'].includes(saved?.mode)) injectionMode.value = saved.mode;
+  injectionLimits.checked = saved?.limits === true;
+} catch {}
+showInjectionFields();
+injectionMode.addEventListener('change', changeInjectionSettings);
+injectionLimits.addEventListener('change', changeInjectionSettings);
 injectionRatesPanel.addEventListener('change', () => {
   const invalid = injectionRateInputs.find(input => !input.validity.valid);
   if (invalid) {
@@ -4185,7 +4423,8 @@ injectionRatesPanel.addEventListener('change', () => {
 });
 injectionKindsPanel.addEventListener('change', updateInjectionButtons);
 
-function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
+function renderInjectionCameras(cameras, layoutId) {
+  injectionLayoutId = layoutId;
   injectionCameras = cameras;
   const skipped = byId('mvs-injection-skipped');
   const blockedInjections = injectionMode.value !== 'off' && injectionLimits.checked ? cameras
@@ -4194,7 +4433,39 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
   skipped.hidden = !blockedInjections.length;
   skipped.textContent = blockedInjections.length
     ? '未找到符合当前检测参数的缺陷，已跳过注入 · ' + blockedInjections.join('、') : '';
-  injectionLayoutId = layout?.id ?? '';
+  const actions = byId('mvs-injection-actions');
+  const active = cameras.filter(c => c.state === 'capturing' && c.defect_injection);
+  const key = JSON.stringify(active.map(c => [c.id, c.name, c.session]));
+  if (actions.dataset.key !== key) {
+    actions.dataset.key = key;
+    actions.replaceChildren();
+    if (!active.length) actions.textContent = '请先启动支持缺陷注入的仿真相机。';
+    for (const c of active) {
+      const inject = button(actions, '向「' + c.name + '」注入', async () => {
+        const kinds = selectedInjectionKinds(c);
+        if (injectionBusy || injectionMode.value !== 'manual' || !kinds.length) return;
+        injectionBusy = true;
+        updateInjectionButtons();
+        try {
+          await sendInjection(c, 'manual', kinds);
+          showInjectionStatus(c.name + '已排队注入：' + kinds.map(kind => types[kind]).join('、'));
+        } catch (error) {
+          showInjectionStatus(error.message);
+        } finally {
+          injectionBusy = false;
+          updateInjectionButtons();
+          void syncInjectionSettings();
+        }
+      });
+      inject.dataset.injectionCamera = c.id;
+    }
+  }
+  updateInjectionButtons();
+  void syncInjectionSettings();
+}
+
+function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
+  renderInjectionCameras(cameras, layout?.id ?? '');
   mvsRenderedLayoutId = layout?.id ?? '';
   mvsBlockedCameras = cameras.filter(camera => camera.access_blocked);
   byId('mvs-layout-name').textContent = layout
@@ -4285,7 +4556,7 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
       mvsNumber(p.position_x_mm) + '–' + mvsNumber(p.position_x_mm + p.fov_width_mm) + ' mm';
     const size = c.frame_size ?? (c.scan_type === 'line' ? [c.line_width, c.line_height] : [c.area_width, c.area_height]);
     cell(row, '#' + c.camera_number + ' · ' + c.name + (p.station_row ? ' · 第 ' + p.station_row + ' 排' : '') +
-      (c.capture_group ? ' · 组 ' + c.capture_group : ''));
+      (c.capture_group != null ? ' · 组 ' + c.capture_group : ''));
     const state = c.access_blocked ? '等待释放连接' :
       c.state === 'connecting' ? '启动中' : c.state === 'stopping' ? '停止中' : states[c.state];
     cell(row, [c.ip, c.interface, c.serial, state, c.error].filter(Boolean).join(' · '));
@@ -4326,28 +4597,7 @@ function renderMvsCameras(cameras, layout, unavailable, collectorGroups) {
     control.dataset.mvsAction = path;
     control.dataset.mvsActionLabel = control.textContent;
     control.dataset.mvsActionDisabled = String(control.disabled);
-    if (c.defect_injection || c.mvs_demo_slot) {
-      const inject = button(actions, '缺陷注入', async () => {
-        const kinds = selectedInjectionKinds(c);
-        if (injectionBusy || injectionMode.value !== 'manual' || !kinds.length) return;
-        injectionBusy = true;
-        updateInjectionButtons();
-        try {
-          await sendInjection(c, 'manual', kinds);
-          showInjectionStatus(c.name + '已排队注入：' + kinds.map(kind => types[kind]).join('、'));
-        } catch (error) {
-          showInjectionStatus(error.message);
-        } finally {
-          injectionBusy = false;
-          updateInjectionButtons();
-          void syncInjectionSettings();
-        }
-      });
-      inject.dataset.injectionCamera = c.id;
-    }
   }
-  updateInjectionButtons();
-  void syncInjectionSettings();
   updateMvsActionLabels();
 }
 
@@ -4385,11 +4635,8 @@ on('mvs-map-length', 'change', () => {
 function renderMvsResults(status) {
   const counts = status.recent_counts;
   mvsRoll = status.batch;
-  mvsPaperSettings = status.paper_change;
   if (!mvsPaperSaving) {
-    byId('mvs-paper-mode').value = mvsPaperSettings.mode;
-    byId('mvs-paper-length').value = String(mvsPaperSettings.length_m);
-    byId('mvs-paper-length-field').hidden = mvsPaperSettings.mode !== 'automatic';
+    setPaperFields(status.paper_change);
   }
   updateMvsResultActions();
   byId('mvs-batch').textContent = status.batch ? '当前卷 ' + status.batch +
@@ -4419,12 +4666,18 @@ function renderMvsResults(status) {
   }
 }
 
+function setPaperFields(settings) {
+  mvsPaperSettings = settings;
+  byId('mvs-paper-mode').value = settings.mode;
+  byId('mvs-paper-length').value = String(settings.length_m);
+  byId('mvs-paper-length-field').hidden = settings.mode !== 'automatic';
+}
+
 function updateMvsResultActions() {
   byId('mvs-change-paper').hidden = byId('mvs-paper-mode').value !== 'manual';
   byId('mvs-change-paper').disabled = mvsResultAction || mvsPaperSaving || !mvsRoll;
-  byId('mvs-paper-mode').disabled = mvsPaperSaving;
-  byId('mvs-paper-length').disabled = mvsPaperSaving;
-  byId('mvs-clear-history').disabled = mvsResultAction;
+  byId('mvs-paper-mode').disabled = mvsPaperSaving || !mvsPaperSettings;
+  byId('mvs-paper-length').disabled = mvsPaperSaving || !mvsPaperSettings;
 }
 
 async function runMvsResultAction(callback) {
@@ -4450,20 +4703,43 @@ async function saveMvsPaperSettings() {
       mode: byId('mvs-paper-mode').value,
       length_m: Number(byId('mvs-paper-length').value)
     };
-    mvsPaperSettings = await api('/api/camera-run/paper-change', json('PUT', settings));
-    await refreshMvsCell();
+    setPaperFields(await api('/api/camera-run/paper-change', json('PUT', settings)));
   } catch (error) {
-    if (mvsPaperSettings) {
-      byId('mvs-paper-mode').value = mvsPaperSettings.mode;
-      byId('mvs-paper-length').value = String(mvsPaperSettings.length_m);
-      byId('mvs-paper-length-field').hidden = mvsPaperSettings.mode !== 'automatic';
-    }
+    if (mvsPaperSettings) setPaperFields(mvsPaperSettings);
     throw error;
   } finally {
     mvsPaperSaving = false;
     updateMvsResultActions();
   }
 }
+let runOptionsPending = false;
+async function refreshRunOptions() {
+  const systemOpen = !byId(systemPage).hidden;
+  const disabling = injectionCameras.some(c => c.defect_injection && c.defect_injection.mode !== 'off');
+  if (runOptionsPending || (!systemOpen && !byId('camera-run-page').hidden)) return;
+  if (!systemOpen && injectionMode.value === 'off' && !disabling) return;
+  runOptionsPending = true;
+  const status = byId('run-options-status');
+  const previousPaper = mvsPaperSettings;
+  try {
+    const data = await api('/api/camera-run/controls', {signal:AbortSignal.timeout(6000)});
+    if (systemOpen && !mvsPaperSaving && previousPaper === mvsPaperSettings) {
+      setPaperFields(data.paper_change);
+      updateMvsResultActions();
+    }
+    renderInjectionCameras(data.cameras, data.layout_id);
+    status.hidden = true;
+  } catch (error) {
+    status.hidden = false;
+    status.textContent = '读取采集设置失败，正在重试。' + error.message;
+  } finally {
+    runOptionsPending = false;
+  }
+}
+window.addEventListener('hashchange', refreshRunOptions);
+setInterval(() => { if (!document.hidden) refreshRunOptions(); }, 2000);
+refreshRunOptions();
+
 on('mvs-paper-mode', 'change', saveMvsPaperSettings);
 on('mvs-paper-length', 'change', saveMvsPaperSettings);
 
@@ -4472,16 +4748,6 @@ on('mvs-change-paper', 'click', () => runMvsResultAction(async () => {
   await api('/api/camera-run/change-paper?' + new URLSearchParams({batch:mvsRoll}), {method:'POST'});
   notice('已换纸，卷纸位置从 0 重新计算');
 }));
-
-on('mvs-clear-history', 'click', async () => {
-  if (!await confirmAction('清空 MVS 检测历史', '将删除所有卷的检测记录及关联证据图。此操作不可撤销。', '清空', true)) return;
-  return runMvsResultAction(async () => {
-    const result = await clearInspectionHistory('mvs');
-    resetPage();
-    notice(`已清除 ${result.deleted} 条 MVS 检测记录`);
-    await refresh();
-  });
-});
 
 async function refreshMvsCell() {
   if (byId('camera-run-page').hidden) return;
@@ -4713,50 +4979,77 @@ const deploymentDialog = byId('service-deployment-dialog');
 const deploymentForm = byId('service-deployment-form');
 let deploymentTarget = null;
 
-async function editServiceDeployment(layoutId, group) {
-  deploymentTarget = {layoutId, group: group.group};
-  byId('service-deployment-title').textContent = '采集组 ' + group.group + ' 部署';
-  byId('service-deployment-status').textContent = '正在读取可用 GPU 和采集卡…';
-  deploymentDialog.showModal();
-  const options = await api('/api/services/deployment-options?' + new URLSearchParams({layout_id:layoutId}));
-  const gpuSelect = deploymentForm.elements.gpu;
-  const interfaceSelect = deploymentForm.elements.interfaces;
-  gpuSelect.replaceChildren(new Option('CPU（不使用 GPU）', ''));
-  for (const gpu of options.gpus) gpuSelect.add(new Option(gpu.name + ' · ' + gpu.uuid, gpu.uuid));
-  interfaceSelect.replaceChildren();
-  for (const item of options.interfaces) {
-    const label = [item.name, item.model, item.serial, item.id].filter(Boolean).join(' · ');
-    interfaceSelect.add(new Option(label, item.id));
-  }
-  const savedGpu = group.deployment?.gpu ?? '';
-  if (savedGpu && ![...gpuSelect.options].some(option => option.value === savedGpu))
-    gpuSelect.add(new Option(savedGpu + '（当前不可用）', savedGpu));
-  const savedInterfaces = group.deployment?.interfaces ?? [];
-  for (const id of savedInterfaces) {
-    if (![...interfaceSelect.options].some(option => option.value === id))
-      interfaceSelect.add(new Option(id + '（当前不可用）', id));
-  }
-  gpuSelect.value = savedGpu;
-  deploymentForm.elements.inherit_gpu.checked = group.deployment?.inherit_gpu ?? true;
-  gpuSelect.disabled = deploymentForm.elements.inherit_gpu.checked;
-  for (const option of interfaceSelect.options) option.selected = savedInterfaces.includes(option.value);
-  deploymentForm.elements.resume.checked = group.deployment?.resume ?? false;
-  byId('service-deployment-status').textContent = '';
+const deploymentGpu = deploymentForm.elements.gpu;
+const deploymentInterfaces = byId('deployment-interfaces');
+const deploymentSave = deploymentForm.querySelector('button[type="submit"]');
+
+function updateDeploymentGpuHint() {
+  byId('deployment-gpu-hint').textContent = deploymentGpu.value === 'inherit'
+    ? '沿用主进程可用的 GPU。要使用 GPU 检测，请在采集组配置中选择 GPU（CUDA）。'
+    : deploymentGpu.value ? '本组仅可使用所选显卡。请在采集组配置中启用 GPU（CUDA）。'
+    : '本组禁用 GPU。请将采集组的检测模式设为 CPU。';
 }
-deploymentForm.elements.inherit_gpu.addEventListener('change', () => {
-  deploymentForm.elements.gpu.disabled = deploymentForm.elements.inherit_gpu.checked;
-});
+
+async function editServiceDeployment(layoutId, group) {
+  const target = {layoutId, group:group.group};
+  deploymentTarget = target;
+  const status = byId('service-deployment-status');
+  byId('service-deployment-title').textContent = '采集组 ' + group.group + ' · 部署配置';
+  status.textContent = '正在读取可用 GPU 和采集卡…';
+  deploymentSave.disabled = true;
+  deploymentGpu.disabled = true;
+  deploymentGpu.replaceChildren(new Option('继承主进程 GPU（默认）', 'inherit'), new Option('CPU（不使用 GPU）', ''));
+  const saved = group.deployment;
+  deploymentForm.elements.resume.checked = saved?.resume ?? false;
+  deploymentInterfaces.replaceChildren();
+  byId('service-interface-hint').textContent = '';
+  byId('deployment-gpu-hint').textContent = '';
+  deploymentDialog.showModal();
+  let options;
+  try {
+    options = await api('/api/services/deployment-options?' + new URLSearchParams({layout_id:layoutId}));
+  } catch (error) {
+    if (deploymentTarget === target) status.textContent = error.message;
+    return;
+  }
+  if (deploymentTarget !== target || !deploymentDialog.open) return;
+  for (const gpu of options.gpus) deploymentGpu.add(new Option(gpu.name + ' · ' + gpu.uuid, gpu.uuid));
+  if (saved?.gpu && !options.gpus.some(gpu => gpu.uuid === saved.gpu)) {
+    deploymentGpu.add(new Option(saved.gpu + '（当前不可用）', saved.gpu));
+  }
+  deploymentGpu.value = saved?.inherit_gpu === false ? saved.gpu ?? '' : 'inherit';
+  deploymentGpu.disabled = false;
+  updateDeploymentGpuHint();
+  const interfaces = new Map(options.interfaces.map(item => [item.id,
+    [item.name, item.model, item.serial, item.id].filter(Boolean).join(' · ')]));
+  const selected = new Set(saved?.interfaces);
+  for (const id of selected) {
+    if (!interfaces.has(id)) interfaces.set(id, id + '（当前不可用）');
+  }
+  for (const [id, name] of interfaces) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    Object.assign(input, {type:'checkbox', name:'interfaces', value:id, checked:selected.has(id)});
+    label.append(name, input);
+    deploymentInterfaces.append(label);
+  }
+  byId('service-interface-hint').textContent = interfaces.size
+    ? '可多选。未使用采集卡时无需选择。' : '未检测到可用接口。未使用采集卡时可直接保存。';
+  status.textContent = '';
+  deploymentSave.disabled = false;
+}
+deploymentGpu.addEventListener('change', updateDeploymentGpuHint);
 on('service-deployment-cancel', 'click', () => deploymentDialog.close());
 on('service-deployment-form', 'submit', async () => {
-  if (!deploymentTarget || serviceBusy) return;
+  if (!deploymentTarget || deploymentSave.disabled || serviceBusy) return;
   serviceBusy = true;
   const {layoutId, group} = deploymentTarget;
   const status = byId('service-deployment-status');
   try {
     const options = json('PUT', {
-      layout_id: layoutId, gpu: deploymentForm.elements.gpu.value.trim() || null,
-      inherit_gpu: deploymentForm.elements.inherit_gpu.checked,
-      interfaces: [...deploymentForm.elements.interfaces.selectedOptions].map(option => option.value),
+      layout_id: layoutId, gpu: deploymentGpu.value === 'inherit' ? null : deploymentGpu.value || null,
+      inherit_gpu: deploymentGpu.value === 'inherit',
+      interfaces: new FormData(deploymentForm).getAll('interfaces'),
       resume: deploymentForm.elements.resume.checked
     });
     options.headers['X-Inspection-Action'] = 'service';
@@ -5112,6 +5405,9 @@ function changeLayoutRows(change) {
 function renderLayoutRows() {
   const container = byId('layout-rows');
   container.replaceChildren();
+  const occupied = new Set(savedLayouts.filter(layout => layout.id !== layoutId)
+    .flatMap(layout => Object.values(layout.capture_groups ?? {})));
+  const available = Array.from({length:10}, (_, i) => i).filter(number => !occupied.has(number));
   const scanType = layoutRows.flatMap(row => row.cameras)
     .map(id => layoutCameras.find(camera => camera.id === id)?.scan_type).find(Boolean);
   let nextSlot = 0;
@@ -5153,12 +5449,22 @@ function renderLayoutRows() {
       const slot = document.createElement('div');
       const span = document.createElement('small');
       span.id = 'layout-span-' + rowIndex + '-' + ordinal;
-      const captureGroup = document.createElement('input');
-      Object.assign(captureGroup, {type:'number', min:'1', max:'99', step:'1', disabled:!id,
-        value:layoutCaptureGroups[id] ?? '', placeholder:'独立进程'});
-      captureGroup.addEventListener('input', () => { layoutCaptureGroups[id] = captureGroup.value; });
+      const captureGroup = document.createElement('select');
+      captureGroup.disabled = !id;
+      captureGroup.required = !!id;
+      const current = layoutCaptureGroups[id];
+      const prompt = !id ? '请先选择相机' : !available.length ? '暂无可用组号' :
+        current != null && !available.includes(current) ? '原组号 ' + current + ' 不可用，请重选' : '请选择采集组号';
+      captureGroup.append(new Option(prompt, ''));
+      if (id) {
+        for (const number of available) captureGroup.append(new Option('采集组 ' + number, number));
+        if (available.includes(current)) captureGroup.value = String(current);
+        captureGroup.addEventListener('change', () => {
+          layoutCaptureGroups[id] = captureGroup.value === '' ? undefined : Number(captureGroup.value);
+        });
+      }
       slot.append(layoutRowLabel('相机位 ' + (ordinal + 1), select), span,
-        layoutRowLabel('采集组（同组号共用进程）', captureGroup));
+        layoutRowLabel('采集组号（必选）', captureGroup));
       if (row.cameras.length > 1) {
         button(slot, '移除相机位', () => changeLayoutRows(() => row.cameras.splice(ordinal, 1))).type = 'button';
       }
@@ -5312,6 +5618,9 @@ function confirmDiscardLayout() {
 
 async function openLayoutEditor(id = '') {
   if (layoutBusy || !await confirmDiscardLayout()) return;
+  await refreshLayouts();
+  if (layoutBusy || layoutDialog.open || byId('camera-layout-page').hidden) return;
+  if (id && !savedLayouts.some(layout => layout.id === id)) return notice('该布局已被删除');
   layoutId = id;
   layoutEditing = true;
   layoutDirty = false;
@@ -5350,7 +5659,7 @@ on('layout-form', 'submit', async () => {
   const body = {name:layoutForm.elements.name.value,
     rows:layoutRows.map(row => ({...row, offset_mm:Number(row.offset_mm)})),
     capture_groups:Object.fromEntries(layoutRows.flatMap(row => row.cameras)
-      .filter(id => id && layoutCaptureGroups[id]).map(id => [id, Number(layoutCaptureGroups[id])])),
+      .filter(id => id && layoutCaptureGroups[id] != null).map(id => [id, Number(layoutCaptureGroups[id])])),
     ...Object.fromEntries(layoutGeometryFields.map(key => [key, Number(layoutForm.elements[key].value)]))};
   layoutBusy = true;
   updateLayoutEditorControls();
@@ -5425,6 +5734,7 @@ const operatorDate = new Intl.DateTimeFormat('zh-CN', {month:'2-digit', day:'2-d
 let operatorSnapshot;
 let operatorPolling = false;
 let operatorAction = '';
+let operatorStateVersion = 0;
 let operatorGalleryKey;
 let operatorNgImages = [];
 let operatorNgIndex = -1;
@@ -5515,6 +5825,11 @@ function renderOperatorConnections(snapshot) {
   plcLabel.dataset.state = state[1];
 }
 
+function operatorCollectionActive(snapshot) {
+  return !!snapshot?.cameras.some(camera => camera.online &&
+    !['stopped', 'stopping'].includes(camera.state));
+}
+
 function updateOperatorButtons() {
   const cameras = operatorSnapshot?.cameras.filter(camera => camera.enabled) ?? [];
   const available = cameras.filter(camera => camera.online);
@@ -5525,8 +5840,8 @@ function updateOperatorButtons() {
     available.some(camera => camera.state === 'stopping');
   byId('release-stop').disabled = switching ||
     !available.some(camera => !['stopped', 'stopping'].includes(camera.state));
-  byId('release-start').textContent = operatorAction === 'start' ? '启动中…' : '启动全部组';
-  byId('release-stop').textContent = operatorAction === 'stop' ? '停止中…' : '停止全部组';
+  byId('release-start').textContent = operatorAction === 'start' ? '启动中…' : '启动';
+  byId('release-stop').textContent = operatorAction === 'stop' ? '停止中…' : '停止';
 }
 
 function operatorImage(url, alt) {
@@ -5544,59 +5859,166 @@ function operatorPlaceholder() {
   return placeholder;
 }
 
+let recentNg = [];
+const ngPreview = byId('operator-ng-preview');
+
+function ngDescription(result) {
+  const time = new Date(result.created_at);
+  return {
+    label:result.camera_name + (result.frame == null ? '' : ' · 帧 ' + result.frame),
+    date:Number.isNaN(time.getTime()) ? '' : operatorDate.format(time),
+    kinds:[...new Set(result.defects.map(defect => types[defect.type] || defect.type))].join('、') || 'NG'
+  };
+}
+
+function renderLatestNg(current) {
+  if (ngPreview.dataset.id === String(current.id)) return;
+  ngPreview.dataset.id = current.id;
+  const {label, date, kinds} = ngDescription(current);
+  byId('operator-ng-label').textContent = label;
+  byId('operator-ng-meta').textContent = [date, kinds, current.defects.length + ' 处缺陷'].filter(Boolean).join(' · ');
+  const url = current.ng_original_image || current.full_frame_image;
+  if (!url) {
+    ngPreview.replaceChildren(operatorPlaceholder());
+    return;
+  }
+  const wrap = document.createElement('span');
+  wrap.className = 'ng-preview-image';
+  const image = new Image();
+  image.alt = label;
+  image.onload = () => {
+    wrap.style.setProperty('--ratio', image.naturalWidth / image.naturalHeight);
+    const annotations = resultPreviewAnnotations({...current,
+      width:current.width || image.naturalWidth, height:current.height || image.naturalHeight});
+    annotations?.boxes.forEach((bounds, index) => {
+      const box = createPreviewBox(bounds, index);
+      box.className = 'ng-defect-box';
+      wrap.append(box);
+    });
+  };
+  image.onerror = () => wrap.replaceWith(operatorPlaceholder());
+  wrap.append(image);
+  ngPreview.replaceChildren(wrap);
+  image.src = url;
+}
+
+function showOperatorNgDetails(result) {
+  // Keep dialog navigation independent of incoming frames.
+  operatorNgImages = recentNg.filter(item => item.ng_original_image || item.full_frame_image);
+  openOperatorNg(result, operatorNgImages.findIndex(item => item.id === result.id));
+  operatorGallery.scrollTop = 0;
+}
+
+ngPreview.addEventListener('click', () => showOperatorNgDetails(recentNg[0]));
+
 function renderOperatorGallery(results) {
   const key = results.map(result => result.id).join(',');
   if (operatorGalleryKey === key) return;
   operatorGalleryKey = key;
-  const gallery = results.filter(result => result.ng_original_image || result.full_frame_image);
+  recentNg = results;
   byId('operator-ng-status').hidden = results.length > 0;
   byId('operator-ng-status').textContent = results.length ? '' : '暂无 NG 检测记录';
-  operatorGallery.replaceChildren(...results.map(result => {
+  byId('operator-ng-viewer').hidden = !results.length;
+  if (!results.length) {
+    operatorGallery.replaceChildren();
+    ngPreview.replaceChildren();
+    delete ngPreview.dataset.id;
+    return;
+  }
+  const cards = new Map([...operatorGallery.children].map(card => [card.dataset.id, card]));
+  const followLatest = operatorDialog.open || operatorGallery.scrollTop === 0;
+  for (const [index, result] of results.entries()) {
+    const existing = cards.get(String(result.id));
+    if (existing) {
+      cards.delete(existing.dataset.id);
+      if (existing !== operatorGallery.children[index]) operatorGallery.insertBefore(existing, operatorGallery.children[index]);
+      continue;
+    }
     const card = document.createElement('button');
     card.type = 'button';
     card.className = 'ng-card';
-    card.setAttribute('aria-label', '查看 NG 详情 · ' + result.camera_name + ' · 帧 ' + result.frame);
+    card.dataset.id = result.id;
     const url = result.ng_original_image || result.full_frame_image;
     if (url) {
-      const image = operatorImage(url + '?thumbnail=true', 'NG 整帧缩略图');
+      const image = operatorImage(url + '?thumbnail=true', '');
       image.addEventListener('error', () => image.replaceWith(operatorPlaceholder()), {once:true});
       card.append(image);
     } else {
       card.append(operatorPlaceholder());
     }
+    const description = ngDescription(result);
     const label = document.createElement('strong');
-    label.textContent = result.camera_name + (result.frame == null ? '' : ' · 帧 ' + result.frame);
+    label.textContent = description.label;
+    const kinds = document.createElement('span');
+    kinds.className = 'ng-kind';
+    kinds.textContent = description.kinds;
     const date = document.createElement('small');
-    const time = new Date(result.created_at);
-    date.textContent = Number.isNaN(time.getTime()) ? '' : operatorDate.format(time);
-    card.append(label, date);
-    card.addEventListener('click', () => {
-      // Keep the open dialog's frame order stable across live gallery refreshes.
-      operatorNgImages = gallery;
-      openOperatorNg(result, gallery.indexOf(result));
-    });
-    return card;
-  }));
+    date.textContent = description.date;
+    card.append(label, kinds, date);
+    card.setAttribute('aria-haspopup', 'dialog');
+    card.addEventListener('click', () => showOperatorNgDetails(result));
+    operatorGallery.insertBefore(card, operatorGallery.children[index] ?? null);
+  }
+  for (const card of cards.values()) card.remove();
+  if (followLatest) operatorGallery.scrollTop = 0;
+  renderLatestNg(results[0]);
 }
 
 const operatorViewport = operatorDialog.querySelector('.ng-detail-frame');
 let operatorFocus = null;
 
+let operatorZoom = null;
+const operatorDownload = byId('operator-ng-download');
+bindImagePan(operatorViewport, operatorFrame);
+
 function updateOperatorFocus() {
-  operatorViewport.classList.toggle('roi-focused', !!operatorFocus);
-  byId('operator-ng-fit').hidden = !operatorFocus;
-  if (!operatorFocus) {
-    operatorFrame.style.width = '';
-    return;
+  const ready = !operatorFrame.parentElement.hidden;
+  const autoFocus = operatorZoom === null && !!operatorFocus;
+  operatorViewport.classList.toggle('roi-focused', autoFocus);
+  operatorDownload.hidden = !ready;
+  byId('operator-ng-fit').disabled = !ready;
+  byId('operator-ng-original').disabled = !ready;
+  let scale = 0;
+  if (ready) {
+    const x = operatorViewport.clientWidth / operatorFrame.naturalWidth;
+    const y = operatorViewport.clientHeight / operatorFrame.naturalHeight;
+    // ROI focus fills the viewport and stops at image edges.
+    scale = operatorZoom ?? (autoFocus
+      ? Math.max(previewRoiScale(operatorViewport, operatorFrame, operatorFocus.bounds), x, y)
+      : Math.min(1, x, y));
+    operatorFrame.style.width = operatorFrame.naturalWidth * scale + 'px';
+    if (autoFocus) centerPreviewRoi(operatorViewport, operatorFocus.box);
   }
-  const {box, bounds} = operatorFocus;
-  const scale = previewRoiScale(operatorViewport, operatorFrame, bounds);
-  operatorFrame.style.width = operatorFrame.naturalWidth * scale + 'px';
-  centerPreviewRoi(operatorViewport, box);
+  byId('operator-ng-scale').textContent = ready ? Number((scale * 100).toFixed(1)) + '%' : '—';
+  byId('operator-ng-reduce').disabled = !ready || scale <= 0.01;
+  byId('operator-ng-enlarge').disabled = !ready || scale >= 8;
 }
 
+function zoomOperatorFrame(factor, event) {
+  if (operatorFrame.parentElement.hidden) return;
+  const before = operatorFrame.getBoundingClientRect();
+  const view = operatorViewport.getBoundingClientRect();
+  const x = event?.clientX ?? view.left + operatorViewport.clientWidth / 2;
+  const y = event?.clientY ?? view.top + operatorViewport.clientHeight / 2;
+  const scale = before.width / operatorFrame.naturalWidth;
+  if (factor !== null && ((factor > 1 && scale >= 8) || (factor < 1 && scale <= 0.01))) return;
+  operatorZoom = factor === null ? 1 : factor > 1 ? Math.min(8, scale * factor) : Math.max(0.01, scale * factor);
+  updateOperatorFocus();
+  const after = operatorFrame.getBoundingClientRect();
+  operatorViewport.scrollLeft += after.left + (x - before.left) * after.width / before.width - x;
+  operatorViewport.scrollTop += after.top + (y - before.top) * after.height / before.height - y;
+}
+
+on('operator-ng-reduce', 'click', () => zoomOperatorFrame(0.8));
+on('operator-ng-enlarge', 'click', () => zoomOperatorFrame(1.25));
+on('operator-ng-original', 'click', () => zoomOperatorFrame(null));
+operatorViewport.addEventListener('wheel', event => {
+  if (!event.deltaY || operatorFrame.parentElement.hidden) return;
+  event.preventDefault();
+  zoomOperatorFrame(event.deltaY < 0 ? 1.25 : 0.8, event);
+}, {passive:false});
 window.addEventListener('resize', () => {
-  if (operatorDialog.open && operatorFocus) updateOperatorFocus();
+  if (operatorDialog.open) updateOperatorFocus();
 });
 
 function openOperatorNg(result, index = -1) {
@@ -5615,6 +6037,7 @@ function openOperatorNg(result, index = -1) {
   let selected = -1;
   function selectRoi(index) {
     selected = index;
+    operatorZoom = null;
     operatorFocus?.box.classList.remove('highlight');
     operatorFocus = targets.get(index) ?? null;
     operatorFocus?.box.classList.add('highlight');
@@ -5626,10 +6049,13 @@ function openOperatorNg(result, index = -1) {
   wrap.hidden = true;
   operatorBoxes.replaceChildren();
   selectRoi(-1);
+  operatorDownload.removeAttribute('href');
   operatorFrame.removeAttribute('src');
   status.hidden = false;
   status.textContent = full ? '正在加载整帧图…' : '这条记录没有整帧图。';
   operatorFrame.onload = () => {
+    operatorDownload.href = full + '?download=true';
+    operatorDownload.download = result.ng_original_image ? '' : 'NG-' + result.id + '.jpg';
     status.hidden = true;
     wrap.hidden = false;
     const annotations = resultPreviewAnnotations({...result,
@@ -5672,15 +6098,30 @@ function moveOperatorNg(offset) {
 on('operator-ng-previous', 'click', () => moveOperatorNg(-1));
 on('operator-ng-next', 'click', () => moveOperatorNg(1));
 
+let operatorMapStatus;
+function drawOperatorMap() {
+  const end = operatorMapStatus?.map_end_mm ?? 0;
+  const length = Number(byId('operator-map-length').value);
+  const start = length ? Math.max(0, end - length * 1000) : 0;
+  const status = byId('operator-map-status');
+  status.hidden = !!operatorMapStatus;
+  if (operatorMapStatus === null) status.textContent = '缺陷图读取失败，正在重试。';
+  drawDemoMap(operatorMapStatus?.defects ?? [], 'operator-map', operatorMapStatus?.layout?.web_width_mm ?? 300,
+    {start, end, keepEmpty:true});
+}
+new ResizeObserver(drawOperatorMap).observe(byId('operator-roll'));
+on('operator-map-length', 'change', drawOperatorMap);
+
 async function refreshOperator() {
   if (operatorPage.hidden || operatorPolling || operatorAction) return;
+  const stateVersion = operatorStateVersion;
   operatorPolling = true;
   try {
     const signal = AbortSignal.timeout(8000);
     const minutes = analysisMinutes.value;
     const [native, stats, images, analysis] = await Promise.allSettled([
       api('/api/detection/status', {signal}),
-      api('/api/camera-run?include_map=false', {signal}),
+      api('/api/camera-run?whole_roll=true', {signal}),
       api('/api/results?scope=mvs&verdict=NG&limit=18', {signal}),
       api('/api/results/analysis?' + new URLSearchParams({minutes}), {signal})
     ]);
@@ -5702,9 +6143,14 @@ async function refreshOperator() {
       byId('operator-state').textContent = '采集状态暂不可用';
       byId('operator-state').dataset.running = 'false';
     }
-    const counts = stats.status === 'fulfilled' ? stats.value.recent_counts : {};
+    operatorMapStatus = stats.status === 'fulfilled' ? stats.value : null;
+    drawOperatorMap();
+    const counts = operatorMapStatus?.recent_counts ?? {};
     renderOperatorConnections(operatorSnapshot);
-    if (analysisMinutes.value === minutes) {
+    // Keep the last chart and per-camera summary visible while collection is stopped.
+    // The next active status poll refreshes them with the newly accumulated results.
+    if (stateVersion === operatorStateVersion && operatorCollectionActive(operatorSnapshot) &&
+        !operatorAction && analysisMinutes.value === minutes) {
       if (analysis.status === 'fulfilled') renderOperatorAnalysis(analysis.value);
       else byId('analysis-status').textContent = '分析数据读取失败，等待重试。';
     }
@@ -5723,20 +6169,34 @@ async function refreshOperator() {
   }
 }
 
-async function operateRelease(action) {
+let lastBatchNumber = '';
+try { lastBatchNumber = localStorage.getItem('inspection-last-batch') || ''; } catch {}
+const batchDialog = byId('batch-dialog');
+const batchNumber = byId('batch-number');
+function fillBatchNumber(value) {
+  batchNumber.value = value;
+  batchNumber.focus();
+  batchNumber.select();
+}
+async function operateRelease(action, batch_number) {
   if (!operatorSnapshot || operatorAction) return;
+  operatorStateVersion++;
   operatorAction = action;
   const detail = byId('operator-status-detail');
   detail.dataset.operatorAction = '';
-  detail.textContent = action === 'start' ? '正在启动全部组…' : '正在停止全部组…';
+  detail.textContent = action === 'start' ? '正在启动…' : '正在停止…';
   updateOperatorButtons();
   try {
     const result = await api('/api/detection/action',
-      {...json('POST', {action, layout_id:operatorSnapshot.layout_id}), signal:AbortSignal.timeout(30000)});
+      {...json('POST', {action, batch_number, layout_id:operatorSnapshot.layout_id}), signal:AbortSignal.timeout(30000)});
     if (result.recovery_required?.length) {
       await confirmMvsDisconnect(result.recovery_required);
       detail.textContent = '请核对相机状态后重新启动。';
     } else {
+      if (action === 'start' && result.count > 0) {
+        lastBatchNumber = batch_number;
+        try { localStorage.setItem('inspection-last-batch', batch_number); } catch {}
+      }
       detail.textContent = (action === 'start' ? '已启动 ' : '已停止 ') + result.count + ' 台相机';
     }
   } catch (error) {
@@ -5744,11 +6204,30 @@ async function operateRelease(action) {
   } finally {
     operatorAction = '';
     await refreshOperator();
+    void refreshRunOptions();
     updateOperatorButtons();
     setTimeout(() => { if (!operatorAction) delete detail.dataset.operatorAction; }, 3000);
   }
 }
-on('release-start', 'click', () => operateRelease('start'));
+on('release-start', 'click', () => {
+  byId('batch-last').disabled = !lastBatchNumber;
+  batchDialog.showModal();
+  fillBatchNumber(String(Math.floor(Date.now() / 1000)));
+});
+on('batch-clear', 'click', () => fillBatchNumber(''));
+on('batch-last', 'click', () => fillBatchNumber(lastBatchNumber));
+on('batch-cancel', 'click', () => batchDialog.close());
+on('batch-form', 'submit', event => {
+  event.preventDefault();
+  const value = batchNumber.value.trim();
+  if (!value) {
+    fillBatchNumber('');
+    batchNumber.reportValidity();
+    return;
+  }
+  batchDialog.close();
+  return operateRelease('start', value);
+});
 on('release-stop', 'click', () => operateRelease('stop'));
 window.addEventListener('hashchange', refreshOperator);
 analysisMinutes.addEventListener('change', () => {

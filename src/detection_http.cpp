@@ -81,8 +81,8 @@ Configuration read_configuration(const fs::path& data)
         for (int i = 0; i < cJSON_GetArraySize(members.get()); ++i) {
             const auto id = text(cJSON_GetArrayItem(members.get(), i));
             if (id.empty()) continue;
-            const int group = number(get(assignments.get(), id.c_str()));
-            if (group > 0) config.groups.emplace(group, false);
+            const int group = number(get(assignments.get(), id.c_str()), -1);
+            if (group >= 0) config.groups.emplace(group, false);
         }
         db.select("SELECT d.group_id FROM layout_collector_deployments d JOIN camera_layouts l "
                   "ON l.id=d.layout_id WHERE l.selected=1", [&](sqlite3_stmt* row) {
@@ -104,7 +104,7 @@ Configuration read_configuration(const fs::path& data)
             std::ostringstream buffer;
             buffer << file.rdbuf();
             const auto groups = parse(buffer.str());
-            for (int group = 1; group <= 99; ++group) {
+            for (int group = 0; group <= 9; ++group) {
                 if (get(groups.get(), std::to_string(group).c_str())) config.groups.emplace(group, true);
             }
         }
@@ -113,7 +113,7 @@ Configuration read_configuration(const fs::path& data)
     std::map<std::string, int> selected;
     for (int i = 0; i < cJSON_GetArraySize(members.get()); ++i) {
         const auto id = text(cJSON_GetArrayItem(members.get(), i));
-        if (!id.empty()) selected.emplace(id, number(get(assignments.get(), id.c_str())));
+        if (!id.empty()) selected.emplace(id, number(get(assignments.get(), id.c_str()), -1));
     }
     const int default_group = config.groups.empty() ? 1 : config.groups.begin()->first;
     db.select("SELECT id, camera_number, enabled, json_extract(config, '$.name'), json_extract(config, '$.mode') "
@@ -240,7 +240,7 @@ Json detection_status(const fs::path& data)
         auto row = object();
         put(row.get(), "number", num(camera.number));
         put(row.get(), "name", str(camera.name));
-        put(row.get(), "group", camera.group ? num(camera.group) : copy(nullptr));
+        put(row.get(), "group", camera.group >= 0 ? num(camera.group) : copy(nullptr));
         put(row.get(), "enabled", boolean(camera.enabled));
         put(row.get(), "online", boolean(online));
         put(row.get(), "state", state ? copy(get(state, "state")) : str("stopped"));
@@ -286,12 +286,12 @@ Json stop_detection(const fs::path& data, const cJSON* request)
         throw ApiError(409, "当前布局已变化，请刷新采集检测页面");
     }
     const auto* selected_group = get(request, "group");
-    const double selected = number(selected_group);
-    if (selected_group && !cJSON_IsNull(selected_group) &&
-        (selected < 1 || selected > 99 || std::floor(selected) != selected)) {
+    const bool single_group = selected_group && !cJSON_IsNull(selected_group);
+    const double selected = number(selected_group, -1);
+    if (single_group && (selected < 0 || selected > 9 || std::floor(selected) != selected)) {
         throw ApiError(422, "采集组参数无效");
     }
-    if (selected && !config.groups.count(static_cast<int>(selected))) {
+    if (single_group && !config.groups.count(static_cast<int>(selected))) {
         throw ApiError(404, "当前布局没有该采集组");
     }
 
@@ -299,10 +299,10 @@ Json stop_detection(const fs::path& data, const cJSON* request)
     std::exception_ptr failed;
     int count = 0;
     for (const auto& [group, deployed] : config.groups) {
-        if (selected && selected != group) continue;
+        if (single_group && selected != group) continue;
         try {
             if (!deployed) {
-                if (selected) throw ApiError(422, "当前采集组未部署");
+                if (single_group) throw ApiError(422, "当前采集组未部署");
                 continue;
             }
             const auto socket = collector_socket(data, prefix, group);

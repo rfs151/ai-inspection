@@ -31,8 +31,8 @@ def parse_groups(config):
     assigned_gpus, assigned_interfaces = set(), set()
     for key, value in config.items():
         group = int(key)
-        if not 1 <= group <= 99 or str(group) != key or not isinstance(value, dict):
-            raise ValueError("组号须为 1–99")
+        if not 0 <= group <= 9 or str(group) != key or not isinstance(value, dict):
+            raise ValueError("组号须为 0–9")
         if value.keys() - {"gpu", "interfaces", "resume", "inherit_gpu"}:
             raise ValueError(f"组 {group} 存在未知配置项")
         gpu, interfaces, resume = value.get("gpu"), value.get("interfaces", []), value.get("resume", False)

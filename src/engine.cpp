@@ -1945,13 +1945,12 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
                         const size_t slot = std::string_view("bhds").find(kind);
                         return injection.rates ? (*injection.rates)[slot] : injection.rate;
                     };
-                    std::vector<const char*> eligible;
+                    std::vector<char> eligible;
                     std::vector<double> weights;
-                    for (const auto& [kind, name] : {std::pair{'b', "contaminated"}, {'h', "hair"},
-                                                      {'d', "torn"}, {'s', "stained"}}) {
+                    for (char kind : std::string_view("bhds")) {
                         if (kind == 's' && !color) continue;
                         const double rate = enabled(kind);
-                        if (rate > 0) { eligible.push_back(name); weights.push_back(rate); }
+                        if (rate > 0) { eligible.push_back(kind); weights.push_back(rate); }
                     }
                     double total = 0;
                     for (double rate : weights) total += rate;
@@ -1959,7 +1958,7 @@ static void simulate_line(int width, int height, int line_rate, bool frame_trigg
                         double pick = rng.uniform(0., total);
                         size_t chosen = 0;
                         while (chosen + 1 < weights.size() && pick >= weights[chosen]) pick -= weights[chosen++];
-                        injected = eligible[chosen][0];
+                        injected = eligible[chosen];
                     }
             }
             if (injected) {

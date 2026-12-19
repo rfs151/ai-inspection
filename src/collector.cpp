@@ -624,6 +624,8 @@ private:
     }
     void record(const std::shared_ptr<Job>& job, const std::string& run, Json result) {
         tag(*job, result.get());
+        if (const auto* number = get(job->specification.get(), "batch_number"))
+            put(result.get(), "batch_number", copy(number));
         const auto* batch = get(job->specification.get(), "batch");
         const auto batch_id = text(get(batch, "id"));
         const auto captured = static_cast<long long>(number(get(result.get(), "captured_at_ms"), now_ms()));

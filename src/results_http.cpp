@@ -121,6 +121,13 @@ Filter filter(const Request& request)
         if (verdict != "OK" && verdict != "NG" && verdict != "INCOMPLETE") throw ValidationError("verdict");
         query.add("verdict = ?", verdict);
     }
+    const auto batch = request.get_param_value("batch");
+    if (!batch.empty())
+        query.add("coalesce(json_extract(result, '$.batch_number'), json_extract(result, '$.mvs_batch')) = ?", batch);
+    const auto start = request.get_param_value("start_date");
+    const auto end = request.get_param_value("end_date");
+    if (!start.empty()) query.add("created_at >= ?", start);
+    if (!end.empty()) query.add("created_at < date(?, '+1 day')", end);
     if (scope == "mvs") {
         query.add("json_extract(result, ?) IS NOT NULL", "$.mvs_batch");
     } else if (!scope.empty() && scope != "all") {

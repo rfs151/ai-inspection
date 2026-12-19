@@ -4,6 +4,7 @@ import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from functools import lru_cache
 import hashlib
 import hmac
@@ -339,13 +340,13 @@ class MigratedLayout(CameraLayout):
 
 class MigratedCollectorGroup(BaseModel):
     layout_id: MigrationId | None = None
-    group_id: int = Field(ge=1, le=99)
+    group_id: int = Field(ge=0, le=9)
     config: CollectorSettings
 
 
 class MigratedDeployment(BaseModel):
     layout_id: MigrationId
-    group_id: int = Field(ge=1, le=99)
+    group_id: int = Field(ge=0, le=9)
     config: dict
 
 
@@ -1119,6 +1120,8 @@ def import_migration_layouts(db, layouts):
                       cameras=excluded.cameras, selected=excluded.selected, parameters=excluded.parameters""",
                    (layout.id, layout.name, layout.profile, json.dumps(layout.cameras), layout.selected or keep_selected,
                     layout.json(exclude={"id", "selected", "name", "profile"})))
+    for layout in layouts:
+        validate_group_ownership(db, layout, layout.id)
 
 
 def import_migration_collection(db, collection):
@@ -1853,8 +1856,8 @@ def require_layout_scan_compatibility(db, camera_id, scan_type):
 
 def validate_layout(layout, rows, require_complete=False):
     bound = {camera for camera in layout.cameras if camera is not None}
-    if any(camera not in bound or not 1 <= number <= 99 for camera, number in layout.capture_groups.items()):
-        raise HTTPException(422, "采集组只支持已绑定的相机，组号须为 1 到 99")
+    if any(camera not in bound or not 0 <= number <= 9 for camera, number in layout.capture_groups.items()):
+        raise HTTPException(422, "采集组只支持已绑定的相机，组号须为 0 到 9")
     for number, group in enumerate(layout.rows, 1):
         if len(group.cameras) > 1 and layout.overlap_mm >= layout.web_width_mm / len(group.cameras):
             raise HTTPException(422, f"第 {number} 排的横向搭接必须小于单机名义覆盖宽度")
@@ -1894,9 +1897,23 @@ def list_camera_layouts():
     return {"layouts": layouts, "cameras": cameras}
 
 
+def validate_group_ownership(db, config, layout_id):
+    requested = set(config.capture_groups.values())
+    for row in db.execute("SELECT name, parameters FROM camera_layouts WHERE id IS NOT ?", (layout_id,)):
+        occupied = json.loads(row["parameters"]).get("capture_groups", {}).values()
+        conflicts = requested.intersection(occupied)
+        if conflicts:
+            numbers = "、".join(map(str, sorted(conflicts)))
+            raise HTTPException(409, f"采集组号 {numbers} 已被布局「{row['name']}」占用，请重新打开布局选择其他编号")
+
+
 def save_camera_layout(config, layout_id=None, stop_collectors=False):
     if not config.name.strip():
         raise HTTPException(422, "请输入布局名称")
+    for row_number, row in enumerate(config.rows, 1):
+        for slot, camera_id in enumerate(row.cameras, 1):
+            if camera_id is not None and camera_id not in config.capture_groups:
+                raise HTTPException(422, f"请选择第 {row_number} 排相机位 {slot} 的采集组号（0 到 9）")
     with camera_action_lock():
         with jobs_lock, collector_control_lock(), closing(connect_db()) as db:
             old = load_layout(db, layout_id) if layout_id else None
@@ -1906,6 +1923,7 @@ def save_camera_layout(config, layout_id=None, stop_collectors=False):
             if stop_collectors and not selected:
                 raise HTTPException(409, "当前布局已变化，请刷新后重试")
             validate_layout(config, layout_camera_rows(db), require_complete=selected)
+            validate_group_ownership(db, config, layout_id)
             needs_stop = selected and (
                 any(run.mvs_batch and run.is_active() for run in runs.values())
                 or (old["capture_groups"] != config.capture_groups and collectors_running())
@@ -2304,8 +2322,56 @@ def launch_camera(row, config, batch=None, layout=None, collection=None):
     runs[row["id"]] = run
 
 
+def operator_roll_map(db, roll, cameras):
+    end = 0
+    points = []
+    for camera in cameras:
+        height = camera["fov_height_mm"]
+        if not height:
+            continue
+        params = (roll, camera["id"])
+        latest = db.execute("""SELECT MAX(json_extract(result, '$.roll_y_mm')) FROM inspections
+            WHERE json_extract(result, '$.mvs_batch') = ? AND camera_id = ?
+            AND json_extract(result, '$.roll_y_mm') IS NOT NULL""", params).fetchone()[0]
+        if latest is not None:
+            end = max(end, latest + height)
+    positioned = {c["id"]: c for c in cameras if c["fov_height_mm"]}
+    if not positioned:
+        return {"map_end_mm": 0, "defects": []}
+    marks = ",".join("?" for _ in positioned)
+    params = (roll, *positioned)
+    # Virtual line frames are numbered from one per session, not per roll.
+    origins, lengths = {}, {}
+    if any(c["mode"] == "virtual_line" for c in positioned.values()):
+        sessions = db.execute(f"""SELECT camera_id, run_id, MIN(json_extract(result, '$.frame')),
+                MAX(json_extract(result, '$.frame')), json_extract(result, '$.fov_mm[1]')
+            FROM inspections WHERE json_extract(result, '$.mvs_batch') = ? AND camera_id IN ({marks})
+            AND json_extract(result, '$.position_scope') = 'simulation_session'
+            GROUP BY camera_id, run_id ORDER BY MIN(id)""", params)
+        for camera_id, session, first, last, height in sessions:
+            if positioned[camera_id]["mode"] != "virtual_line" or not height or first is None:
+                continue
+            offset = lengths.get(camera_id, 0)
+            origins[camera_id, session] = (first - 1) * height - offset
+            lengths[camera_id] = offset + (last - first + 1) * height
+            end = max(end, lengths[camera_id])
+    rows = db.execute(f"""SELECT camera_id, run_id, json_extract(result, '$.defects') FROM inspections
+        WHERE json_extract(result, '$.mvs_batch') = ? AND camera_id IN ({marks}) AND verdict = 'NG'
+        AND (json_extract(result, '$.roll_y_mm') IS NOT NULL
+             OR json_extract(result, '$.position_scope') = 'simulation_session')""", params)
+    for camera_id, session, defects in rows:
+        origin = origins.get((camera_id, session), 0)
+        for defect in json.loads(defects or "[]"):
+            x, y = defect.get("cross_mm"), defect.get("longitudinal_mm")
+            if x is None or y is None or y < origin:
+                continue
+            end = max(end, y - origin)
+            points.append({"x": x, "y": y - origin, "type": defect["type"]})
+    return {"map_end_mm": end, "defects": points}
+
+
 @app.get("/api/camera-run")
-def camera_run_status(map_length_m: int = 30, include_map: bool = True):
+def camera_run_status(map_length_m: int = 30, include_map: bool = True, whole_roll: bool = False):
     if map_length_m not in (15, 30, 50):
         raise HTTPException(422, "缺陷图长度请选择 15、30 或 50 米")
     with jobs_lock, closing(connect_db()) as db:
@@ -2363,7 +2429,7 @@ def camera_run_status(map_length_m: int = 30, include_map: bool = True):
             camera["capture_group"] = layout["capture_groups"].get(row["id"]) if layout else None
             run = runs.get(row["id"])
             camera["capture_pid"] = run.pid if run and run.is_active() else None
-            target = camera["capture_group"] or next(iter(groups), DEFAULT_GROUP)
+            target = camera["capture_group"] if camera["capture_group"] is not None else next(iter(groups), DEFAULT_GROUP)
             error = (group_errors.get(target) if target in groups
                      else f"部署配置中没有采集组 {target}")
             camera["collector_available"] = target in groups and not error
@@ -2384,6 +2450,9 @@ def camera_run_status(map_length_m: int = 30, include_map: bool = True):
                 (batch.current_roll, *ids))]
             for _, result in recent:
                 counts[result["verdict"]] += 1
+            if whole_roll:
+                return {"active": active, "batch": batch.current_roll, "layout": layout, "recent_counts": counts,
+                        **operator_roll_map(db, batch.current_roll, cameras)}
             if not include_map:
                 return {"active": active, "batch": batch.current_roll, "layout": layout, "recent_counts": counts}
             results = [result_row(row) for row in db.execute(
@@ -2424,6 +2493,22 @@ def camera_run_status(map_length_m: int = 30, include_map: bool = True):
             "results": results, "recent_counts": counts,
             "collector_groups": collector_groups, "map_end_mm": map_end_mm,
             "paper_change": paper_settings.dict(), **mapped}
+
+
+@app.get("/api/camera-run/controls")
+def camera_run_controls():
+    with jobs_lock, closing(connect_db()) as db:
+        layout, rows = selected_mvs_cameras(db)
+        cameras = []
+        for row in rows:
+            run = runs.get(row["id"])
+            if not row["enabled"] or not run or not run.state.get("defect_injection"):
+                continue
+            cameras.append({"id": row["id"], "name": run.config.name, "recipe": run.config.recipe.dict(),
+                            "session": run.session, "state": run.state.get("state"),
+                            "defect_injection": run.state["defect_injection"]})
+        return {"layout_id": layout["id"] if layout else "", "cameras": cameras,
+                "paper_change": read_paper_change_settings(db)}
 
 
 @app.put("/api/camera-run/paper-change")
@@ -2666,9 +2751,10 @@ def apply_camera_run_action(action, group, *, gpu_checked=False, plan_only=False
 
 
 class DetectionPlanRequest(BaseModel):
+    batch_number: str | None = Field(default=None, min_length=1, max_length=100)
     action: Literal["start"]
     layout_id: str
-    group: int | None = Field(default=None, ge=1, le=99)
+    group: int | None = Field(default=None, ge=0, le=9)
 
 
 def detection_target(run):
@@ -2693,11 +2779,14 @@ def build_detection_plan(plan):
         raise HTTPException(409, "当前布局已变化，请刷新采集检测页面")
     options = {"plan_only": True}
     result = apply_camera_run_action(plan.action, plan.group, **options)
-    if "count" in result:
-        return result
-    for target, settings in result.items():
-        validate_detection_backend(settings, target)
-    return apply_camera_run_action(plan.action, plan.group, gpu_checked=True, **options)
+    if "count" not in result:
+        for target, settings in result.items():
+            validate_detection_backend(settings, target)
+        result = apply_camera_run_action(plan.action, plan.group, gpu_checked=True, **options)
+    if plan.batch_number:
+        for target in result.get("jobs", []):
+            target["job"]["batch_number"] = plan.batch_number
+    return result
 
 
 @app.post("/api/cameras/{camera_id}/defect-injection")
@@ -3619,7 +3708,7 @@ def detection_trial_image(trial_id: str, variant: Literal["saved", "current"], d
     return FileResponse(path, media_type="image/jpeg")
 
 
-def result_filter(camera_id, verdict):
+def result_filter(camera_id, verdict, start_date="", end_date="", batch=""):
     terms, values = [], []
     if camera_id:
         terms.append("camera_id = ?")
@@ -3627,13 +3716,30 @@ def result_filter(camera_id, verdict):
     if verdict:
         terms.append("verdict = ?")
         values.append(verdict)
+    for date_value, operator, boundary in (
+        (start_date, ">=", " 00:00:00"), (end_date, "<", " 00:00:00"),
+    ):
+        if date_value:
+            try:
+                parsed = datetime.strptime(date_value, "%Y-%m-%d").date()
+            except ValueError as exc:
+                raise HTTPException(422, "检测日期格式无效") from exc
+            if date_value != parsed.isoformat():
+                raise HTTPException(422, "检测日期格式无效")
+            terms.append(f"created_at {operator} ?")
+            values.append(date_value + boundary if operator == ">=" else
+                          (parsed + timedelta(days=1)).isoformat() + boundary)
+    if batch:
+        terms.append("coalesce(json_extract(result, '$.batch_number'), json_extract(result, '$.mvs_batch')) = ?")
+        values.append(batch)
     return terms, values
 
 
 @app.get("/api/results")
 def results(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLETE"] = "",
-            before: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100)):
-    terms, values = result_filter(camera_id, verdict)
+            before: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100),
+            start_date: str = "", end_date: str = "", batch: str = ""):
+    terms, values = result_filter(camera_id, verdict, start_date, end_date, batch)
     if before:
         terms.append("id < ?")
         values.append(before)
@@ -3646,8 +3752,9 @@ def results(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLETE"] 
 @app.get("/api/results/page")
 def result_page(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLETE"] = "",
                 page: int = Query(1, ge=1), limit: int = Query(30, ge=1, le=100),
-                through: int | None = Query(None, ge=0), include_total: bool = True):
-    terms, values = result_filter(camera_id, verdict)
+                through: int | None = Query(None, ge=0), include_total: bool = True,
+                start_date: str = "", end_date: str = "", batch: str = ""):
+    terms, values = result_filter(camera_id, verdict, start_date, end_date, batch)
     with closing(connect_db()) as db, db:
         db.execute("BEGIN")
         if through is None:
@@ -3660,7 +3767,7 @@ def result_page(camera_id: str = "", verdict: Literal["", "OK", "NG", "INCOMPLET
                               (*values, limit + 1, (page - 1) * limit)).fetchall()
             return {"items": [result_row(row) for row in rows[:limit]], "page": page, "through": through,
                     "has_next": len(rows) > limit}
-        if camera_id or verdict:
+        if camera_id or verdict or start_date or end_date or batch:
             total = db.execute(f"SELECT count(*) FROM inspections{where}", values).fetchone()[0]
         else:
             # SQLite can count the narrowest index without reading result payloads.
